@@ -29,6 +29,12 @@ It is not pure Rust. Deflate goes through libdeflate (C, via noodles-bgzf's `lib
 `%g`, `strtod` and `regcomp`/`regexec` come from the platform's libc, so that output and `-e` expressions match
 samtools on the same platform.
 
+## CI
+
+`.github/workflows/ci.yml`: build and test on Linux and macOS, then the conformance harness against samtools 1.25 on
+macOS (required) and Linux (reported, allowed to fail). Pushes leave out the 1M-read BAM; the weekly run and a manual
+run (`full`) include it.
+
 ## Conformance
 
 The tests live in [hts-conformance](https://github.com/gecube/hts-conformance), which compares the port with samtools

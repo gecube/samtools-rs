@@ -1,0 +1,101 @@
+name: CI
+
+# Build and tests on Linux and macOS; then the conformance harness (gecube/hts-conformance at the commit pinned in
+# CONFORMANCE) against samtools 1.25. macOS is the reference platform and must pass; on Linux the run is reported but
+# allowed to fail. The 1M-read BAM and its lanes run weekly and on demand (full), not on every push.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "37 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Include the 1M-read BAM and its lanes
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
+
+  conformance:
+    name: Conformance (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            allowed-to-fail: false
+          - os: ubuntu-latest
+            allowed-to-fail: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.allowed-to-fail }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: zsh -e {0}
+    env:
+      FULL: ${{ github.event_name == 'schedule' || inputs.full == true }}
+    steps:
+      - name: zsh (Linux)
+        if: runner.os == 'Linux'
+        shell: sh
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends zsh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: samtools-rs
+          persist-credentials: false
+      - name: Pinned hts-conformance commit
+        id: pin
+        run: print "sha=$(awk '$1 == "commit" {print $2}' samtools-rs/CONFORMANCE)" >> $GITHUB_OUTPUT
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: gecube/hts-conformance
+          ref: ${{ steps.pin.outputs.sha }}
+          path: hts-conformance
+          persist-credentials: false
+      - uses: ./hts-conformance/.github/actions/oracle
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Build
+        working-directory: samtools-rs
+        run: time cargo build --release --locked
+      - name: Harness
+        working-directory: hts-conformance
+        run: |
+          args=(--jobs $(getconf _NPROCESSORS_ONLN))
+          [[ $FULL == true ]] || args+=(--file '^(?!synth/synth_big$|lanes/lanes_big$)')
+          python3 -I harness/diff.py --impl rs $args
+      - name: Failures
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failures-${{ runner.os }}
+          path: hts-conformance/harness/out
+          if-no-files-found: ignore
