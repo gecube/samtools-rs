@@ -564,14 +564,38 @@ pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
     }
     let Ok(fai_data) = std::fs::read(&fai_path) else { return load_fail() };
     let Ok(fai) = fai_read(&fai_data) else { return load_fail() };
-    let data = match load_bytes(&fasta) {
-        Ok((d, _)) => d,
-        Err(_) => return load_fail(),
+    // An uncompressed FASTA is read region by region (pread), as htslib does, so memory stays small; a BGZF one
+    // is decompressed whole.
+    let data = match detect_path(&fasta) {
+        Ok((_, Compression::None)) => match std::fs::File::open(&fasta) {
+            Ok(f) => Source::File(f),
+            Err(_) => return load_fail(),
+        },
+        _ => match load_bytes(&fasta) {
+            Ok((d, _)) => Source::Mem(d),
+            Err(_) => return load_fail(),
+        },
     };
-    if output.is_some() {
-        eprintln!("samtools faidx: -o with regions is not supported by this port");
-        return 1;
+    if let Some(o) = &output {
+        if o == &fasta {
+            eprintln!("[faidx] Same input/output : {o}");
+            return 1;
+        }
+        if [".gz", ".bgz", ".bgzf"].iter().any(|x| o.ends_with(x)) {
+            eprintln!("samtools faidx: -o with compressed output is not supported by this port");
+            return 1;
+        }
     }
+    let mut w = match open_out(output.as_deref()) {
+        Ok(w) => w,
+        Err(e) => {
+            match &output {
+                Some(o) => eprintln!("[faidx] Cannot open \"{o}\" for writing :{}.", strerror_of(&e)),
+                None => eprintln!("[faidx] Cannot open output for writing :{}.", strerror_of(&e)),
+            }
+            return 1;
+        }
+    };
     let mut out = Vec::new();
     let mut regions: Vec<Vec<u8>> = Vec::new();
     let mut status = 0;
@@ -594,13 +618,17 @@ pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
     if status == 0 {
         regions.extend(p.operands[1..].iter().cloned());
         for name in &regions {
-            if write_output(&fai, &data, &mut out, name, ignore, line_len, rev, &pos_name, &neg_name).is_err() {
+            let r = write_output(&fai, &data, &mut out, name, ignore, line_len, rev, &pos_name, &neg_name);
+            if w.write_all(&out).is_err() {
+                return 1;
+            }
+            out.clear();
+            if r.is_err() {
                 status = 1;
                 break;
             }
         }
     }
-    let mut w = open_out(None).unwrap();
     if w.write_all(&out).and_then(|_| w.flush()).is_err() {
         return 1;
     }
@@ -629,7 +657,53 @@ fn get_val(fai: &Fai, s: &[u8]) -> Result<(Ent, i64, i64), i64> {
 }
 
 /// fai_retrieve over the uncompressed bytes.
-fn retrieve(data: &[u8], v: &Ent, offset: u64, beg: i64, end: i64) -> Result<Vec<u8>, ()> {
+/// C's strerror text for an I/O error.
+fn strerror_of(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => {
+            unsafe extern "C" {
+                fn strerror(errnum: i32) -> *const std::ffi::c_char;
+            }
+            unsafe { std::ffi::CStr::from_ptr(strerror(code)) }.to_string_lossy().into_owned()
+        }
+        None => e.to_string(),
+    }
+}
+
+/// The FASTA's bytes: in memory (BGZF, decompressed), or the file itself, read where needed.
+enum Source {
+    Mem(Vec<u8>),
+    File(std::fs::File),
+}
+
+impl Source {
+    /// Appends up to n bytes from pos to out; the number appended.
+    fn read_at(&self, pos: usize, n: usize, out: &mut Vec<u8>) -> usize {
+        match self {
+            Source::Mem(d) => {
+                let avail = d.len().saturating_sub(pos).min(n);
+                out.extend_from_slice(&d[pos.min(d.len())..pos.min(d.len()) + avail]);
+                avail
+            }
+            Source::File(f) => {
+                use std::os::unix::fs::FileExt;
+                let start = out.len();
+                out.resize(start + n, 0);
+                let mut got = 0;
+                while got < n {
+                    match f.read_at(&mut out[start + got..], (pos + got) as u64) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => got += k,
+                    }
+                }
+                out.truncate(start + got);
+                got
+            }
+        }
+    }
+}
+
+fn retrieve(data: &Source, v: &Ent, offset: u64, beg: i64, end: i64) -> Result<Vec<u8>, ()> {
     if v.line_blen == 0 {
         eprintln!("[E::fai_retrieve] Invalid line length in index: {}", v.line_blen);
         return Err(());
@@ -639,8 +713,7 @@ fn retrieve(data: &[u8], v: &Ent, offset: u64, beg: i64, end: i64) -> Result<Vec
     let mut pos = (offset as i64 + beg / blen * line_len + beg % blen) as usize;
     let mut read = |n: i64, out: &mut Vec<u8>| -> bool {
         let n = n as usize;
-        let avail = data.len().saturating_sub(pos).min(n);
-        out.extend_from_slice(&data[pos.min(data.len())..pos.min(data.len()) + avail]);
+        let avail = data.read_at(pos, n, out);
         pos += avail;
         avail == n
     };
@@ -680,7 +753,7 @@ fn retrieve(data: &[u8], v: &Ent, offset: u64, beg: i64, end: i64) -> Result<Vec
 #[allow(clippy::too_many_arguments)]
 fn write_output(
     fai: &Fai,
-    data: &[u8],
+    data: &Source,
     out: &mut Vec<u8>,
     name: &[u8],
     ignore: bool,

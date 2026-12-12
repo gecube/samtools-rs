@@ -219,20 +219,36 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
         if out.write_all(&bgzf_blocks(&rem)).is_err() {
             return 1;
         }
-        let mut rest = Vec::new();
-        if raw.read_to_end(&mut rest).is_err() {
-            return 1;
-        }
+        // bam_cat copies the raw blocks a piece at a time and holds back the last 28 bytes (the EOF block).
         const ES: usize = 28;
-        if rest.len() < ES {
+        const PIECE: usize = 1 << 20;
+        let mut work = vec![0u8; ES + PIECE];
+        let (mut held, mut total) = (0usize, 0usize);
+        loop {
+            let n = match raw.read(&mut work[held..held + PIECE]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return 1,
+            };
+            if n == 0 {
+                break;
+            }
+            held += n;
+            total += n;
+            if held > ES {
+                if out.write_all(&work[..held - ES]).is_err() {
+                    return 1;
+                }
+                work.copy_within(held - ES..held, 0);
+                held = ES;
+            }
+        }
+        if total < ES {
             // The first raw read was shorter than an EOF block.
             eprintln!("[bam_cat] ERROR: truncated file?: '{f}'.");
             return 1;
         }
-        let (body, last) = rest.split_at(rest.len() - ES);
-        if out.write_all(body).is_err() {
-            return 1;
-        }
+        let last = &work[..ES];
         let isize = u32::from_le_bytes([last[24], last[25], last[26], last[27]]);
         if last[0] != 0x1f || last[1] != 0x8b || isize != 0 {
             eprintln!("[bam_cat] WARNING: Unexpected block structure in file '{f}'. Possible output corruption.");
