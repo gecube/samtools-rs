@@ -1,21 +1,30 @@
 //! samtools 1.25 (slice 1: view, index, idxstats, flagstat, quickcheck) over noodles.
 
+mod alnout;
 mod bam;
 mod catrh;
 mod cmds;
+mod collate;
 mod expr;
 mod faidx;
+mod fastq;
+mod fixmate;
 mod getopt;
 mod hrecs;
 mod hts;
+mod import;
 mod index;
 mod khash;
+mod markdup;
 mod numfmt;
 mod out;
 mod parsam;
+mod posixre;
 mod region;
 mod samfmt;
+mod samin;
 mod sort;
+mod textin;
 mod view;
 
 use std::os::unix::ffi::OsStrExt;
@@ -63,6 +72,11 @@ fn main() {
         b"faidx" => faidx::faidx_main(sub),
         b"reheader" => catrh::reheader_main(sub),
         b"merge" => sort::merge_main(sub),
+        b"fixmate" => fixmate::fixmate_main(sub),
+        b"collate" => collate::collate_main(sub),
+        b"fastq" | b"fasta" | b"bam2fq" => fastq::fastq_main(sub),
+        b"import" => import::import_main(sub),
+        b"markdup" => markdup::markdup_main(sub),
         b"version" | b"--version" => {
             println!("samtools 1.25 (Rust port over noodles)");
             0

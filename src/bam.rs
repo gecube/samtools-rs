@@ -519,6 +519,127 @@ impl Record {
         }
     }
 
+    /// bam_aux_get as samtools sees it: a corrupt aux block reads as "absent".
+    pub fn aux_find(&self, tag: [u8; 2]) -> Option<usize> {
+        self.aux_get(tag).ok().flatten()
+    }
+
+    /// bam_aux_del: `t` is the offset of the tag's type byte (as aux_get returns it).
+    pub fn aux_del(&mut self, t: usize) {
+        if let Some(end) = skip_aux(&self.data, t, self.data.len()) {
+            self.data.drain(t - 2..end);
+        }
+    }
+
+    /// bam_aux_append: the tag, its type and the value bytes (a Z value with its NUL).
+    pub fn aux_append(&mut self, tag: [u8; 2], ty: u8, val: &[u8]) {
+        self.data.extend_from_slice(&tag);
+        self.data.push(ty);
+        self.data.extend_from_slice(val);
+    }
+
+    pub fn qname(&self) -> &[u8] {
+        &self.data[..self.qname_len()]
+    }
+
+    /// bam_aux2Z: a Z/H tag's value (up to its NUL), None for other types; `s` is the type byte's offset.
+    pub fn aux_z(&self, s: usize) -> Option<&[u8]> {
+        let t = self.data[s];
+        if t != b'Z' && t != b'H' {
+            return None;
+        }
+        let e = self.data[s + 1..].iter().position(|&c| c == 0).map_or(self.data.len(), |x| s + 1 + x);
+        Some(&self.data[s + 1..e])
+    }
+
+    /// bam_aux_update_str(b, tag, strlen(val)+1, val): replace a Z tag's value or append the tag.
+    pub fn aux_update_str(&mut self, tag: [u8; 2], val: &[u8]) -> Result<(), ()> {
+        let mut v = val.to_vec();
+        v.push(0);
+        match self.aux_get(tag) {
+            Ok(Some(s)) => {
+                if self.data[s] != b'Z' {
+                    eprintln!("[E::bam_aux_update_str] Called bam_aux_update_str for type '{}' instead of 'Z'", self.data[s] as char);
+                    return Err(());
+                }
+                let e = self.data[s + 1..].iter().position(|&c| c == 0).map_or(self.data.len(), |x| s + 2 + x);
+                self.data.splice(s + 1..e, v);
+                Ok(())
+            }
+            Ok(None) => {
+                self.aux_append(tag, b'Z', &v);
+                Ok(())
+            }
+            Err(()) => Err(()),
+        }
+    }
+
+    /// bam_aux_update_int: a new tag takes the smallest integer type; an existing integer tag keeps its size when the
+    /// value fits (signedness from the value), else grows.
+    pub fn aux_update_int(&mut self, tag: [u8; 2], val: i64) -> Result<(), ()> {
+        if val < i32::MIN as i64 || val > u32::MAX as i64 {
+            return Err(());
+        }
+        let (mut sz, mut ty) = if val < 0 {
+            if val >= i8::MIN as i64 {
+                (1usize, b'c')
+            } else if val >= i16::MIN as i64 {
+                (2, b's')
+            } else {
+                (4, b'i')
+            }
+        } else if val <= u8::MAX as i64 {
+            (1, b'C')
+        } else if val <= u16::MAX as i64 {
+            (2, b'S')
+        } else {
+            (4, b'I')
+        };
+        let (at, old_sz) = match self.aux_get(tag) {
+            Ok(Some(s)) => {
+                let osz = match self.data[s] {
+                    b'c' | b'C' | b'A' => 1,
+                    b's' | b'S' => 2,
+                    b'i' | b'I' | b'f' => 4,
+                    _ => return Err(()),
+                };
+                (Some(s), osz)
+            }
+            Ok(None) => (None, 0),
+            Err(()) => return Err(()),
+        };
+        match at {
+            None => {
+                self.data.extend_from_slice(&tag);
+            }
+            Some(s) => {
+                if old_sz < sz {
+                    self.data.splice(s + 1..s + 1 + old_sz, std::iter::repeat_n(0u8, sz));
+                } else {
+                    sz = old_sz;
+                    ty = if val < 0 { b"\0cs\0i"[old_sz] } else { b"\0CS\0I"[old_sz] };
+                }
+                self.data[s] = ty;
+                let v = (val as u64).to_le_bytes();
+                self.data[s + 1..s + 1 + sz].copy_from_slice(&v[..sz]);
+                return Ok(());
+            }
+        }
+        self.data.push(ty);
+        let v = (val as u64).to_le_bytes();
+        self.data.extend_from_slice(&v[..sz]);
+        Ok(())
+    }
+
+    /// bam_tag2cigar(b, 1, 1) as the SAM parser calls it (bin recalculated).
+    pub fn tag2cigar_pub(&mut self) -> i32 {
+        let r = self.tag2cigar();
+        if r == 1 {
+            self.bin = reg2bin(self.pos, self.endpos(), 14, 5) as u16;
+        }
+        r
+    }
+
     /// bam_tag2cigar(b, 0, 0): 0 untouched, 1 replaced from CG, <0 error.
     fn tag2cigar(&mut self) -> i32 {
         let test_cg = BAM_CSOFT_CLIP | ((self.l_qseq as u32) << 4);
@@ -672,4 +793,18 @@ pub fn reg2bin(beg: i64, end: i64, min_shift: i32, n_lvls: i32) -> i32 {
         t -= 1 << ((l << 1) + l);
     }
     0
+}
+
+/// bam_aux2i: an integer tag's value (0 for other types); `s` is the type byte's offset.
+pub fn aux2i(d: &[u8], s: usize) -> i64 {
+    let g = |n: usize| &d[s + 1..s + 1 + n];
+    match d[s] {
+        b'c' => g(1)[0] as i8 as i64,
+        b'C' => g(1)[0] as i64,
+        b's' => i16::from_le_bytes([g(2)[0], g(2)[1]]) as i64,
+        b'S' => u16::from_le_bytes([g(2)[0], g(2)[1]]) as i64,
+        b'i' => i32::from_le_bytes([g(4)[0], g(4)[1], g(4)[2], g(4)[3]]) as i64,
+        b'I' => u32::from_le_bytes([g(4)[0], g(4)[1], g(4)[2], g(4)[3]]) as i64,
+        _ => 0,
+    }
 }

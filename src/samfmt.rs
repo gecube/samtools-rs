@@ -101,7 +101,7 @@ pub fn format1(h: &Header, b: &Record, out: &mut Vec<u8>) -> Result<(), ()> {
 
 /// sam_format_aux1: `key` at d[k], type at d[k+2], value from d[k+3]. Returns the offset after
 /// the value, None on bad aux.
-fn format_aux1(d: &[u8], k: usize, end: usize, out: &mut Vec<u8>) -> Option<usize> {
+pub fn format_aux1(d: &[u8], k: usize, end: usize, out: &mut Vec<u8>) -> Option<usize> {
     let ty = d[k + 2];
     let mut s = k + 3;
     out.extend_from_slice(&d[k..k + 2]);

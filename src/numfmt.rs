@@ -146,3 +146,22 @@ pub fn put_kputd(out: &mut Vec<u8>, mut d: f64) {
     out.extend_from_slice(&buf[cp..ep]);
 }
 
+
+
+unsafe extern "C" {
+    #[link_name = "strtod"]
+    fn libc_strtod(s: *const std::ffi::c_char, end: *mut *mut std::ffi::c_char) -> f64;
+}
+
+/// C strtod on a byte slice (stops at the first byte it cannot use): the value and the bytes consumed.
+pub fn c_strtod(s: &[u8]) -> (f64, usize) {
+    let n = s.iter().take(400).position(|&c| c == b'\t' || c == 0).unwrap_or(s.len().min(400));
+    let mut buf = Vec::with_capacity(n + 1);
+    buf.extend_from_slice(&s[..n]);
+    buf.push(0);
+    let mut end: *mut std::ffi::c_char = std::ptr::null_mut();
+    // SAFETY: buf is NUL-terminated; end points into it.
+    let v = unsafe { libc_strtod(buf.as_ptr() as *const std::ffi::c_char, &mut end) };
+    let used = (end as usize).wrapping_sub(buf.as_ptr() as usize);
+    (v, used.min(n))
+}

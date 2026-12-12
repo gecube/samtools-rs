@@ -450,6 +450,10 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
 }
 
 /// sam_index_build3 for BAM with a BAI.
+pub fn build_index_pub(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
+    build_index(fname, fn_idx, nthreads)
+}
+
 fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
     let (fmt, comp) = match detect_path(fname) {
         Ok(x) => x,

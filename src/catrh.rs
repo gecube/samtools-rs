@@ -40,7 +40,7 @@ pub fn read_header_file(path: &str) -> Result<Header, ()> {
 }
 
 /// sam_hdr_build_from_sam_file (no reference fai).
-fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
+pub fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
     let mut hr = Hrecs::new();
     let mut text = Vec::new();
     let mut lines = Vec::new();

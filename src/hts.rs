@@ -24,14 +24,72 @@ enum SrcKind {
 pub struct Src {
     kind: SrcKind,
     pos: Arc<AtomicU64>,
+    /// Bytes read ahead by peek() and not yet handed out.
+    pre: Vec<u8>,
+    pre_off: usize,
+}
+
+impl Src {
+    fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        Self::kind_read(&mut self.kind, buf)
+    }
+
+    fn kind_read(kind: &mut SrcKind, buf: &mut [u8]) -> io::Result<usize> {
+        match kind {
+            SrcKind::File(f) => f.read(buf),
+            SrcKind::Stdin(s) => s.read(buf),
+        }
+    }
+
+    pub(crate) fn fill_pre(&mut self, n: usize) -> io::Result<()> {
+        if self.pre_off > 0 {
+            self.pre.drain(..self.pre_off);
+            self.pre_off = 0;
+        }
+        while self.pre.len() < n {
+            let old = self.pre.len();
+            self.pre.resize(n, 0);
+            let k = loop {
+                match Self::kind_read(&mut self.kind, &mut self.pre[old..]) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    r => break r,
+                }
+            };
+            match k {
+                Ok(k) => {
+                    self.pre.truncate(old + k);
+                    if k == 0 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    self.pre.truncate(old);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pre_slice(&self) -> &[u8] {
+        &self.pre[self.pre_off..]
+    }
 }
 
 impl Read for Src {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = match &mut self.kind {
-            SrcKind::File(f) => f.read(buf),
-            SrcKind::Stdin(s) => s.read(buf),
-        }?;
+        let n = if self.pre_off < self.pre.len() {
+            let k = buf.len().min(self.pre.len() - self.pre_off);
+            buf[..k].copy_from_slice(&self.pre[self.pre_off..self.pre_off + k]);
+            self.pre_off += k;
+            if self.pre_off == self.pre.len() {
+                self.pre.clear();
+                self.pre_off = 0;
+            }
+            k
+        } else {
+            self.raw_read(buf)?
+        };
         self.pos.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
@@ -39,6 +97,12 @@ impl Read for Src {
 
 impl Seek for Src {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let pos = match pos {
+            SeekFrom::Current(d) => SeekFrom::Current(d - (self.pre.len() - self.pre_off) as i64),
+            p => p,
+        };
+        self.pre.clear();
+        self.pre_off = 0;
         let p = match &mut self.kind {
             SrcKind::File(f) => f.seek(pos),
             SrcKind::Stdin(_) => Err(io::Error::from(io::ErrorKind::Unsupported)),
@@ -50,7 +114,7 @@ impl Seek for Src {
 
 pub fn open_src(path: &str) -> io::Result<Src> {
     let kind = if path == "-" { SrcKind::Stdin(io::stdin()) } else { SrcKind::File(File::open(path)?) };
-    Ok(Src { kind, pos: Arc::new(AtomicU64::new(0)) })
+    Ok(Src { kind, pos: Arc::new(AtomicU64::new(0)), pre: Vec::new(), pre_off: 0 })
 }
 
 pub enum Rd {
