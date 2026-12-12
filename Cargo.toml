@@ -1,0 +1,21 @@
+[package]
+name = "samtools-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "samtools"
+path = "src/main.rs"
+
+[dependencies]
+noodles-bgzf = { version = "0.54", features = ["libdeflate"] }
+noodles-bam = "0.100"
+noodles-sam = "0.95"
+noodles-csi = "0.64"
+noodles-core = "0.21"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

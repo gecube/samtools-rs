@@ -1,0 +1,642 @@
+//! samtools view (sam_view.c main_samview, process_aln, adjust_tags, stream_view,
+//! multi_region_view) for BAM input.
+
+use std::collections::HashSet;
+
+use crate::bam::{Header, ReadErr, Record, skip_aux};
+use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, longopt, parse_int};
+use crate::hts::{Bgzf, open_src};
+use crate::index::Index;
+use crate::out::{BgzfOut, TextOut, open_out};
+use crate::parsam::ParSam;
+use crate::region::parse_region;
+use crate::samfmt::format1;
+
+struct Settings {
+    flag_on: u16,
+    flag_off: u16,
+    flag_anyon: u16,
+    flag_alloff: u16,
+    min_mapq: i64,
+    min_qlen: i64,
+    keep_tag: Option<HashSet<u16>>,
+    remove_tag: Option<HashSet<u16>>,
+    add_flag: u16,
+    remove_flag: u16,
+    is_count: bool,
+    count: i64,
+}
+
+/// bam_str2flag
+pub fn str2flag(s: &[u8]) -> i64 {
+    let (v, n) = crate::getopt::strtol(s, 0);
+    if n > 0 {
+        return v as i32 as i64;
+    }
+    let mut flag = 0i64;
+    for name in s.split(|&c| c == b',') {
+        // STRNCMP(literal, beg, end-beg): a prefix of the name matches (empty matches PAIRED).
+        let names: [(&[u8], i64); 12] = [
+            (b"PAIRED", 1),
+            (b"PROPER_PAIR", 2),
+            (b"UNMAP", 4),
+            (b"MUNMAP", 8),
+            (b"REVERSE", 16),
+            (b"MREVERSE", 32),
+            (b"READ1", 64),
+            (b"READ2", 128),
+            (b"SECONDARY", 256),
+            (b"QCFAIL", 512),
+            (b"DUP", 1024),
+            (b"SUPPLEMENTARY", 2048),
+        ];
+        match names.iter().find(|(n, _)| n.starts_with(name)) {
+            Some((_, f)) => flag |= f,
+            None => return -1,
+        }
+    }
+    flag
+}
+
+fn parse_aux_list(set: &mut Option<HashSet<u16>>, arg: &[u8]) -> bool {
+    let h = set.get_or_insert_with(HashSet::new);
+    let mut a = arg;
+    while a.len() >= 2 {
+        h.insert(((a[0] as i8 as i32) << 8 | (a[1] as i8 as i32)) as u16);
+        a = &a[2..];
+        if a.first() == Some(&b',') {
+            a = &a[1..];
+        } else if !a.is_empty() {
+            break;
+        }
+    }
+    if !a.is_empty() {
+        eprintln!("main_samview: Error parsing option, auxiliary tags should be exactly two characters long.");
+        return false;
+    }
+    true
+}
+
+fn usage_err() -> i32 {
+    eprintln!("Usage: samtools view [options] <in.bam>|<in.sam>|<in.cram> [region ...]");
+    1
+}
+
+enum Out {
+    Sam(TextOut),
+    SamPar(ParSam),
+    Bam(BgzfOut, Vec<u8>),
+    None,
+}
+
+impl Out {
+    /// sam_write1. Err(()) on a formatting or writing failure.
+    #[inline]
+    fn write(&mut self, h: &Header, b: &mut Record) -> Result<(), ()> {
+        match self {
+            Out::SamPar(p) => p.push(b),
+            Out::Sam(t) => {
+                format1(h, b, &mut t.buf)?;
+                t.buf.push(b'\n');
+                t.maybe_flush().map_err(|_| ())
+            }
+            Out::Bam(w, buf) => {
+                b.write_bam(buf)?;
+                if buf.len() >= 1 << 20 {
+                    let r = w.write_all(buf);
+                    buf.clear();
+                    r.map_err(|_| ())?;
+                }
+                Ok(())
+            }
+            Out::None => Ok(()),
+        }
+    }
+
+    fn close(self) -> bool {
+        match self {
+            Out::Sam(mut t) => t.flush().is_ok(),
+            Out::SamPar(p) => p.finish(),
+            Out::Bam(mut w, buf) => {
+                let ok = w.write_all(&buf).is_ok();
+                w.finish().is_ok() && ok
+            }
+            Out::None => true,
+        }
+    }
+}
+
+fn process_aln(s: &Settings, b: &Record) -> bool {
+    if s.min_qlen > 0 {
+        let mut qlen = 0i64;
+        for k in 0..b.n_cigar as usize {
+            let c = b.cigar(k);
+            let op = c & 0xf;
+            if crate::bam::cigar_type(op) & 1 != 0 || op == 5 {
+                qlen += (c >> 4) as i64;
+            }
+        }
+        if qlen < s.min_qlen {
+            return false;
+        }
+    }
+    if (b.qual as i64) < s.min_mapq || (b.flag & s.flag_on) != s.flag_on || (b.flag & s.flag_off) != 0 {
+        return false;
+    }
+    if s.flag_alloff != 0 && (b.flag & s.flag_alloff) == s.flag_alloff {
+        return false;
+    }
+    if s.flag_anyon != 0 && (b.flag & s.flag_anyon) == 0 {
+        return false;
+    }
+    true
+}
+
+/// adjust_tags: --keep-tag / -x. Err on malformed aux.
+fn adjust_tags(s: &Settings, b: &mut Record) -> Result<(), ()> {
+    let (set, keep) = match (&s.keep_tag, &s.remove_tag) {
+        (Some(k), _) => (k, true),
+        (None, Some(r)) => (r, false),
+        _ => return Ok(()),
+    };
+    let end = b.data.len();
+    let mut from = b.aux_off();
+    let mut to = from;
+    while from < end {
+        let x = ((b.data[from] as i32) << 8 | *b.data.get(from + 1).unwrap_or(&0) as i32) as u16;
+        let Some(next) = skip_aux(&b.data, from + 2, end) else {
+            eprintln!(
+                "[view] malformed aux data for record \"{}\"",
+                String::from_utf8_lossy(&b.data[..b.qname_len()])
+            );
+            return Err(());
+        };
+        if set.contains(&x) == keep {
+            if to != from {
+                b.data.copy_within(from..next, to);
+            }
+            to += next - from;
+        }
+        from = next;
+    }
+    b.data.truncate(to);
+    Ok(())
+}
+
+/// process_one_record: Err(()) stops the run.
+#[inline]
+fn process_one(s: &mut Settings, h: &Header, b: &mut Record, out: &mut Out) -> Result<(), ()> {
+    if process_aln(s, b) {
+        if !s.is_count {
+            if s.add_flag != 0 {
+                b.flag |= s.add_flag;
+            }
+            if s.remove_flag != 0 {
+                b.flag &= !s.remove_flag;
+            }
+            adjust_tags(s, b)?;
+            if out.write(h, b).is_err() {
+                eprintln!("samtools view: writing to standard output failed");
+                return Err(());
+            }
+        }
+        s.count += 1;
+    }
+    Ok(())
+}
+
+/// sam_read1 for BAM: bam_read1 plus the tid/mtid range check.
+#[inline]
+pub fn sam_read1(r: &mut Bgzf, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
+    let ok = b.read(r)?;
+    if ok && (b.tid >= h.n_targets() || b.tid < -1 || b.mtid >= h.n_targets() || b.mtid < -1) {
+        return Err(ReadErr::Invalid);
+    }
+    Ok(ok)
+}
+
+pub fn main(args: &[Vec<u8>]) -> i32 {
+    let longs = [
+        lo("input-fmt", Required, longopt(b'-') + 1000),
+        lo("input-fmt-option", Required, 1001),
+        lo("output-fmt", Required, b'O' as i32),
+        lo("output-fmt-option", Required, 1002),
+        lo("reference", Required, b'T' as i32),
+        lo("threads", Required, b'@' as i32),
+        lo("write-index", No, 1003),
+        lo("verbosity", Required, 1004),
+        lo("add-flags", Required, longopt(b'a')),
+        lo("bam", No, b'b' as i32),
+        lo("count", No, b'c' as i32),
+        lo("excl-flags", Required, b'F' as i32),
+        lo("exclude-flags", Required, b'F' as i32),
+        lo("fast", No, b'1' as i32),
+        lo("header-only", No, b'H' as i32),
+        lo("help", No, longopt(b'?')),
+        lo("incl-flags", Required, longopt(b'g')),
+        lo("include-flags", Required, longopt(b'g')),
+        lo("rf", Required, longopt(b'g')),
+        lo("keep-tag", Required, longopt(b'x')),
+        lo("min-MQ", Required, b'q' as i32),
+        lo("min-mq", Required, b'q' as i32),
+        lo("min-qlen", Required, b'm' as i32),
+        lo("no-header", No, longopt(b'H')),
+        lo("no-PG", No, longopt(b'P')),
+        lo("output", Required, b'o' as i32),
+        lo("remove-flags", Required, longopt(b'r')),
+        lo("remove-tag", Required, b'x' as i32),
+        lo("require-flags", Required, b'f' as i32),
+        lo("uncompressed", No, b'u' as i32),
+        lo("with-header", No, b'h' as i32),
+    ];
+    let parsed = match getopt_long(args, "SbBcCt:h1Ho:O:q:f:F:G:ul:r:T:R:N:d:D:L:s:@:m:x:U:MXe:pPz:n", &longs) {
+        Ok(p) => p,
+        Err(GetoptError::Unknown(c, s)) => {
+            if c != 0 {
+                eprintln!("samtools view: invalid option -- '{}'", c as u8 as char);
+            } else {
+                eprintln!("samtools view: unrecognised option '{s}'");
+            }
+            return usage_err();
+        }
+        Err(GetoptError::MissingArg) => return usage_err(),
+    };
+    let mut s = Settings {
+        flag_on: 0,
+        flag_off: 0,
+        flag_anyon: 0,
+        flag_alloff: 0,
+        min_mapq: 0,
+        min_qlen: 0,
+        keep_tag: None,
+        remove_tag: None,
+        add_flag: 0,
+        remove_flag: 0,
+        is_count: false,
+        count: 0,
+    };
+    let mut is_header = false;
+    let mut is_header_only = false;
+    let mut out_format: u8 = 0;
+    let mut compress_level: i32 = -1;
+    let mut fn_out: Option<String> = None;
+    let mut nthreads: usize = 0;
+    for (c, arg) in parsed.opts {
+        let a = arg.unwrap_or_default();
+        let flag = |a: &[u8]| -> Option<u16> {
+            let f = str2flag(a);
+            if f < 0 {
+                eprintln!("samtools view: Unknown flag '{}'", String::from_utf8_lossy(a));
+                None
+            } else {
+                Some(f as u16)
+            }
+        };
+        match c {
+            c if c == b'c' as i32 => s.is_count = true,
+            c if c == b'S' as i32 => {}
+            c if c == b'b' as i32 => out_format = b'b',
+            c if c == b'h' as i32 => is_header = true,
+            c if c == b'H' as i32 => is_header_only = true,
+            c if c == longopt(b'H') => {
+                is_header = false;
+                is_header_only = false
+            }
+            c if c == b'o' as i32 => fn_out = Some(String::from_utf8_lossy(&a).into_owned()),
+            c if c == b'f' as i32 => match flag(&a) {
+                Some(f) => s.flag_on |= f,
+                None => return 1,
+            },
+            c if c == b'F' as i32 => match flag(&a) {
+                Some(f) => s.flag_off |= f,
+                None => return 1,
+            },
+            c if c == longopt(b'g') => match flag(&a) {
+                Some(f) => s.flag_anyon |= f,
+                None => return 1,
+            },
+            c if c == b'G' as i32 => match flag(&a) {
+                Some(f) => s.flag_alloff |= f,
+                None => return 1,
+            },
+            c if c == longopt(b'r') => match flag(&a) {
+                Some(f) => s.remove_flag |= f,
+                None => return 1,
+            },
+            c if c == longopt(b'a') => match flag(&a) {
+                Some(f) => s.add_flag |= f,
+                None => return 1,
+            },
+            c if c == b'q' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
+                Some(v) => s.min_mapq = v,
+                None => {
+                    eprintln!("samtools view: Incorrect min_mapQ \"{}\"", String::from_utf8_lossy(&a));
+                    return 0;
+                }
+            },
+            c if c == b'm' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
+                Some(v) => s.min_qlen = v,
+                None => {
+                    eprintln!("samtools view: Incorrect min_qlen \"{}\"", String::from_utf8_lossy(&a));
+                    return 0;
+                }
+            },
+            c if c == b'u' as i32 => compress_level = 0,
+            c if c == b'1' as i32 => compress_level = 1,
+            c if c == b'x' as i32 => {
+                let ok = if a.first() == Some(&b'^') {
+                    parse_aux_list(&mut s.keep_tag, &a[1..])
+                } else {
+                    parse_aux_list(&mut s.remove_tag, &a)
+                };
+                if !ok {
+                    return usage_err();
+                }
+            }
+            c if c == longopt(b'x') => {
+                if !parse_aux_list(&mut s.keep_tag, &a) {
+                    return usage_err();
+                }
+            }
+            c if c == longopt(b'P') => {}
+            c if c == b'@' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
+                Some(v) => nthreads = v.max(0) as usize,
+                None => {
+                    eprintln!("Invalid threads value.");
+                    return usage_err();
+                }
+            },
+            c if c == b'O' as i32 => {
+                let f = a.to_ascii_lowercase();
+                out_format = match f.as_slice() {
+                    b"sam" => b's',
+                    b"bam" => b'b',
+                    _ => {
+                        eprintln!("samtools view: output format \"{}\" not supported by this port", String::from_utf8_lossy(&a));
+                        return 1;
+                    }
+                };
+            }
+            c if c == longopt(b'?') => {
+                eprintln!("Usage: samtools view [options] <in.bam>|<in.sam>|<in.cram> [region ...]");
+                return 0;
+            }
+            _ => {
+                eprintln!("samtools view: option not supported by this port");
+                return 1;
+            }
+        }
+    }
+    if is_header_only {
+        is_header = true;
+    }
+    // Output mode: explicit format, else -u/-1 imply BAM unless the name says .sam, else from the
+    // file name extension (sam_open_mode), else SAM.
+    let ext_fmt = fn_out.as_deref().and_then(|f| {
+        let l = f.to_ascii_lowercase();
+        if l.ends_with(".bam") {
+            Some(b'b')
+        } else if l.ends_with(".sam") {
+            Some(b's')
+        } else {
+            None
+        }
+    });
+    let bam_out = if out_format == b'b' {
+        true
+    } else if out_format == b's' {
+        false
+    } else if compress_level >= 0 {
+        ext_fmt != Some(b's')
+    } else {
+        ext_fmt == Some(b'b')
+    };
+
+    let operands = parsed.operands;
+    let fn_in = operands.first().map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_else(|| "-".to_string());
+    let src = match open_src(&fn_in) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("samtools view: failed to open \"{fn_in}\" for reading: {e}");
+            return 1;
+        }
+    };
+    let mut rd = Bgzf::new(src, nthreads);
+    let mut h = match Header::read(&mut rd) {
+        Ok(h) => h,
+        Err(_) => {
+            eprintln!("[main_samview] fail to read the header from \"{fn_in}\".");
+            return 1;
+        }
+    };
+
+    let mut out = if s.is_count {
+        Out::None
+    } else {
+        let w = match open_out(fn_out.as_deref()) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("samtools view: failed to open \"{}\" for writing: {e}", fn_out.as_deref().unwrap_or("standard output"));
+                return 1;
+            }
+        };
+        if bam_out {
+            let lvl = if compress_level >= 0 { Some(compress_level as u8) } else { None };
+            Out::Bam(BgzfOut::new(w, lvl, nthreads), Vec::with_capacity(1 << 20 | 1 << 16))
+        } else {
+            Out::Sam(TextOut::new(w))
+        }
+    };
+    let mut ret = 0;
+    if !s.is_count && (is_header || bam_out) {
+        let ok = match &mut out {
+            Out::Sam(t) => {
+                h.write_sam(&mut t.buf);
+                t.flush().is_ok()
+            }
+            Out::Bam(w, _) => {
+                let mut b = Vec::new();
+                h.write_bam(&mut b).is_ok() && w.write_all(&b).is_ok() && w.flush_block().is_ok()
+            }
+            Out::SamPar(_) => true,
+            Out::None => true,
+        };
+        if !ok {
+            eprintln!("[main_samview] failed to write the SAM header");
+            ret = 1;
+        }
+    }
+
+    if nthreads > 0 && ret == 0 && !is_header_only && matches!(out, Out::Sam(_)) {
+        // Formatting on nthreads workers, as htslib's threaded SAM writer.
+        if let Out::Sam(t) = std::mem::replace(&mut out, Out::None) {
+            out = Out::SamPar(ParSam::new(&h, t.into_inner(), nthreads));
+        }
+    }
+    if ret == 0 && !is_header_only {
+        let regs = &operands[operands.len().min(1)..];
+        let mut b = Record::default();
+        if regs.is_empty() {
+            // stream_view
+            loop {
+                match sam_read1(&mut rd, &h, &mut b) {
+                    Ok(true) => {
+                        if process_one(&mut s, &h, &mut b, &mut out).is_err() {
+                            eprintln!("samtools view: error reading file \"{fn_in}\"");
+                            ret = 1;
+                            break;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(_) => {
+                        eprintln!("samtools view: error reading file \"{fn_in}\"");
+                        ret = 1;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let idx = if fn_in == "-" { None } else { Index::load_for(&fn_in) };
+            match idx {
+                None => {
+                    eprintln!("samtools view: Random alignment retrieval only works for indexed SAM.gz, BAM or CRAM files.");
+                    ret = 1;
+                }
+                Some(idx) => {
+                    for reg in regs {
+                        let it = query_region(&idx, &mut h, reg);
+                        let Some(it) = it else {
+                            eprintln!(
+                                "[main_samview] region \"{}\" specifies an invalid region or unknown reference. Continue anyway.",
+                                String::from_utf8_lossy(reg)
+                            );
+                            continue;
+                        };
+                        if region_view(&mut s, &mut h, &mut rd, it, &mut b, &mut out).is_err() {
+                            ret = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !out.close() && ret == 0 {
+        eprintln!("samtools view: error closing output");
+        ret = 1;
+    }
+    if s.is_count && ret == 0 {
+        let line = format!("{}\n", s.count);
+        let mut w = match open_out(fn_out.as_deref()) {
+            Ok(w) => w,
+            Err(_) => return 1,
+        };
+        if w.write_all(line.as_bytes()).is_err() {
+            ret = 1;
+        }
+    }
+    ret
+}
+
+pub enum Iter {
+    /// read_rest from a virtual offset (0: from where the reader is).
+    Rest(u64),
+    Chunks { tid: i32, beg: i64, end: i64, off: Vec<(u64, u64)> },
+    Finished,
+}
+
+/// sam_itr_querys
+pub fn query_region(idx: &Index, h: &mut Header, reg: &[u8]) -> Option<Iter> {
+    if reg == b"." {
+        let mut off0 = u64::MAX;
+        for r in &idx.refs {
+            if let Some(m) = r.meta
+                && off0 > m[0].0
+            {
+                off0 = m[0].0;
+            }
+        }
+        if off0 == u64::MAX && idx.n_no_coor != 0 {
+            off0 = 0;
+        }
+        return if off0 == u64::MAX { None } else { Some(Iter::Rest(off0)) };
+    }
+    if reg == b"*" {
+        let off = idx.nocoor_off();
+        return if off == u64::MAX { None } else { Some(Iter::Rest(off)) };
+    }
+    let (tid, beg, end) = parse_region(reg, h)?;
+    if tid < 0 || tid as usize >= idx.refs.len() {
+        return Some(Iter::Finished);
+    }
+    match idx.query(tid, beg, end) {
+        Some(off) => Some(Iter::Chunks { tid, beg: beg.max(0), end, off }),
+        None => Some(Iter::Finished),
+    }
+}
+
+/// multi_region_view over one hts_itr_t (hts_itr_next).
+fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Bgzf, it: Iter, b: &mut Record, out: &mut Out) -> Result<(), ()> {
+    let fail = |tid: i32| {
+        eprintln!("samtools view: retrieval of region #{tid} failed");
+    };
+    match it {
+        Iter::Finished => Ok(()),
+        Iter::Rest(off) => {
+            if off != 0 && rd.seek(off).is_err() {
+                fail(0);
+                return Err(());
+            }
+            loop {
+                match sam_read1(rd, h, b) {
+                    Ok(true) => {
+                        if process_one(s, h, b, out).is_err() {
+                            return Err(());
+                        }
+                    }
+                    Ok(false) => return Ok(()),
+                    Err(_) => {
+                        fail(b.tid);
+                        return Err(());
+                    }
+                }
+            }
+        }
+        Iter::Chunks { tid, beg, end, off } => {
+            let mut i: isize = -1;
+            let mut curr_off: u64 = 0;
+            loop {
+                if curr_off == 0 || curr_off >= off[i as usize].1 {
+                    if i == off.len() as isize - 1 {
+                        return Ok(());
+                    }
+                    if i < 0 || off[i as usize].1 != off[(i + 1) as usize].0 {
+                        if rd.seek(off[(i + 1) as usize].0).is_err() {
+                            fail(tid);
+                            return Err(());
+                        }
+                    }
+                    i += 1;
+                }
+                match sam_read1(rd, h, b) {
+                    Ok(true) => {
+                        curr_off = rd.tell();
+                        let (rtid, rbeg) = (b.tid, b.pos);
+                        if rtid != tid || rbeg >= end {
+                            return Ok(());
+                        }
+                        let rend = b.endpos();
+                        if rend > beg && end > rbeg && process_one(s, h, b, out).is_err() {
+                            return Err(());
+                        }
+                    }
+                    Ok(false) => return Ok(()),
+                    Err(_) => {
+                        fail(tid);
+                        return Err(());
+                    }
+                }
+            }
+        }
+    }
+}

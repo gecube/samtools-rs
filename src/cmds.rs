@@ -1,0 +1,585 @@
+//! flagstat (bam_stat.c), idxstats and index (bam_index.c, sam.c sam_index), quickcheck
+//! (bam_quickcheck.c).
+
+use std::io::Write;
+
+use crate::bam::*;
+use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int};
+use crate::hts::{Bgzf, Compression, Format, check_eof_path, detect_path, open_src};
+use crate::index::{IdxBuilder, Index, PushErr};
+use crate::out::open_out;
+use crate::view::sam_read1;
+
+fn arg_str(v: &[u8]) -> String {
+    String::from_utf8_lossy(v).into_owned()
+}
+
+fn threads_arg(a: &[u8]) -> Option<usize> {
+    parse_int(a).filter(|v| i32::try_from(*v).is_ok()).map(|v| v.max(0) as usize)
+}
+
+#[derive(Default)]
+struct FlagStat {
+    n_reads: [i64; 2],
+    n_mapped: [i64; 2],
+    n_pair_all: [i64; 2],
+    n_pair_map: [i64; 2],
+    n_pair_good: [i64; 2],
+    n_sgltn: [i64; 2],
+    n_read1: [i64; 2],
+    n_read2: [i64; 2],
+    n_dup: [i64; 2],
+    n_diffchr: [i64; 2],
+    n_diffhigh: [i64; 2],
+    n_secondary: [i64; 2],
+    n_supp: [i64; 2],
+    n_primary: [i64; 2],
+    n_pmapped: [i64; 2],
+    n_pdup: [i64; 2],
+}
+
+impl FlagStat {
+    #[inline]
+    fn add(&mut self, c: &Record) {
+        let f = c.flag;
+        let w = (f & BAM_FQCFAIL != 0) as usize;
+        self.n_reads[w] += 1;
+        if f & BAM_FSECONDARY != 0 {
+            self.n_secondary[w] += 1;
+        } else if f & BAM_FSUPPLEMENTARY != 0 {
+            self.n_supp[w] += 1;
+        } else {
+            self.n_primary[w] += 1;
+            if f & BAM_FPAIRED != 0 {
+                self.n_pair_all[w] += 1;
+                if f & BAM_FPROPER_PAIR != 0 && f & BAM_FUNMAP == 0 {
+                    self.n_pair_good[w] += 1;
+                }
+                if f & BAM_FREAD1 != 0 {
+                    self.n_read1[w] += 1;
+                }
+                if f & BAM_FREAD2 != 0 {
+                    self.n_read2[w] += 1;
+                }
+                if f & BAM_FMUNMAP != 0 && f & BAM_FUNMAP == 0 {
+                    self.n_sgltn[w] += 1;
+                }
+                if f & BAM_FUNMAP == 0 && f & BAM_FMUNMAP == 0 {
+                    self.n_pair_map[w] += 1;
+                    if c.mtid != c.tid {
+                        self.n_diffchr[w] += 1;
+                        if c.qual >= 5 {
+                            self.n_diffhigh[w] += 1;
+                        }
+                    }
+                }
+            }
+            if f & BAM_FUNMAP == 0 {
+                self.n_pmapped[w] += 1;
+            }
+            if f & BAM_FDUP != 0 {
+                self.n_pdup[w] += 1;
+            }
+        }
+        if f & BAM_FUNMAP == 0 {
+            self.n_mapped[w] += 1;
+        }
+        if f & BAM_FDUP != 0 {
+            self.n_dup[w] += 1;
+        }
+    }
+}
+
+/// percent(): sprintf("%.2f%%", (float)n / total * 100.0)
+fn percent(n: i64, total: i64) -> String {
+    if total != 0 {
+        let v = (n as f32 / total as f32) as f64 * 100.0;
+        format!("{}%", crate::numfmt::fmt_2f(v))
+    } else {
+        "N/A".to_string()
+    }
+}
+
+pub fn flagstat(args: &[Vec<u8>]) -> i32 {
+    let longs = [lo("threads", Required, b'@' as i32), lo("output-fmt", Required, b'O' as i32), lo("input-fmt", Required, 1000)];
+    let p = match getopt_long(args, "@:O:", &longs) {
+        Ok(p) => p,
+        Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => {
+            eprintln!("Usage: samtools flagstat [options] <in.bam>");
+            return 1;
+        }
+    };
+    let mut nthreads = 0;
+    let mut fmt = b"default".to_vec();
+    for (c, a) in p.opts {
+        let a = a.unwrap_or_default();
+        if c == b'@' as i32 {
+            match threads_arg(&a) {
+                Some(n) => nthreads = n,
+                None => {
+                    eprintln!("Invalid threads value.");
+                    return 1;
+                }
+            }
+        } else if c == b'O' as i32 {
+            fmt = a;
+        }
+    }
+    if p.operands.len() != 1 {
+        eprintln!("Usage: samtools flagstat [options] <in.bam>");
+        return if p.operands.is_empty() { 0 } else { 1 };
+    }
+    let fname = arg_str(&p.operands[0]);
+    let src = match open_src(&fname) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("samtools flagstat: Cannot open input file \"{fname}\": {e}");
+            return 1;
+        }
+    };
+    let mut rd = Bgzf::new(src, nthreads);
+    let h = match Header::read(&mut rd) {
+        Ok(h) => h,
+        Err(_) => {
+            eprintln!("Failed to read header for \"{fname}\"");
+            return 1;
+        }
+    };
+    let mut s = FlagStat::default();
+    let mut b = Record::default();
+    loop {
+        match sam_read1(&mut rd, &h, &mut b) {
+            Ok(true) => s.add(&b),
+            Ok(false) => break,
+            Err(_) => {
+                eprintln!("samtools flagstat: error reading from \"{fname}\"");
+                return 1;
+            }
+        }
+    }
+    let mut o = String::new();
+    use std::fmt::Write as _;
+    let pr = |o: &mut String, a: [i64; 2], what: &str| {
+        let _ = writeln!(o, "{} + {} {}", a[0], a[1], what);
+    };
+    match fmt.as_slice() {
+        b"json" | b"JSON" => {
+            let pj = |n: i64, t: i64| if t != 0 { crate::numfmt::fmt_2f((n as f32 / t as f32) as f64 * 100.0) } else { "null".into() };
+            let sec = |o: &mut String, w: usize, name: &str, last: bool| {
+                let _ = write!(
+                    o,
+                    " \"{name}\": {{ \n  \"total\": {}, \n  \"primary\": {}, \n  \"secondary\": {}, \n  \"supplementary\": {}, \n  \"duplicates\": {}, \n  \"primary duplicates\": {}, \n  \"mapped\": {}, \n  \"mapped %\": {}, \n  \"primary mapped\": {}, \n  \"primary mapped %\": {}, \n  \"paired in sequencing\": {}, \n  \"read1\": {}, \n  \"read2\": {}, \n  \"properly paired\": {}, \n  \"properly paired %\": {}, \n  \"with itself and mate mapped\": {}, \n  \"singletons\": {}, \n  \"singletons %\": {}, \n  \"with mate mapped to a different chr\": {}, \n  \"with mate mapped to a different chr (mapQ >= 5)\": {} \n }}{}",
+                    s.n_reads[w],
+                    s.n_primary[w],
+                    s.n_secondary[w],
+                    s.n_supp[w],
+                    s.n_dup[w],
+                    s.n_pdup[w],
+                    s.n_mapped[w],
+                    pj(s.n_mapped[w], s.n_reads[w]),
+                    s.n_pmapped[w],
+                    pj(s.n_pmapped[w], s.n_primary[w]),
+                    s.n_pair_all[w],
+                    s.n_read1[w],
+                    s.n_read2[w],
+                    s.n_pair_good[w],
+                    pj(s.n_pair_good[w], s.n_pair_all[w]),
+                    s.n_pair_map[w],
+                    s.n_sgltn[w],
+                    pj(s.n_sgltn[w], s.n_pair_all[w]),
+                    s.n_diffchr[w],
+                    s.n_diffhigh[w],
+                    if last { "\n" } else { "," }
+                );
+            };
+            o.push_str("{\n");
+            sec(&mut o, 0, "QC-passed reads", false);
+            o.push('\n');
+            sec(&mut o, 1, "QC-failed reads", true);
+            o.push_str("}\n");
+        }
+        b"tsv" | b"TSV" => {
+            let t = |o: &mut String, a: [i64; 2], what: &str| {
+                let _ = writeln!(o, "{}\t{}\t{}", a[0], a[1], what);
+            };
+            let tp = |o: &mut String, n: [i64; 2], d: [i64; 2], what: &str| {
+                let _ = writeln!(o, "{}\t{}\t{}", percent(n[0], d[0]), percent(n[1], d[1]), what);
+            };
+            t(&mut o, s.n_reads, "total (QC-passed reads + QC-failed reads)");
+            t(&mut o, s.n_primary, "primary");
+            t(&mut o, s.n_secondary, "secondary");
+            t(&mut o, s.n_supp, "supplementary");
+            t(&mut o, s.n_dup, "duplicates");
+            t(&mut o, s.n_pdup, "primary duplicates");
+            t(&mut o, s.n_mapped, "mapped");
+            tp(&mut o, s.n_mapped, s.n_reads, "mapped %");
+            t(&mut o, s.n_pmapped, "primary mapped");
+            tp(&mut o, s.n_pmapped, s.n_primary, "primary mapped %");
+            t(&mut o, s.n_pair_all, "paired in sequencing");
+            t(&mut o, s.n_read1, "read1");
+            t(&mut o, s.n_read2, "read2");
+            t(&mut o, s.n_pair_good, "properly paired");
+            tp(&mut o, s.n_pair_good, s.n_pair_all, "properly paired %");
+            t(&mut o, s.n_pair_map, "with itself and mate mapped");
+            t(&mut o, s.n_sgltn, "singletons");
+            tp(&mut o, s.n_sgltn, s.n_pair_all, "singletons %");
+            t(&mut o, s.n_diffchr, "with mate mapped to a different chr");
+            t(&mut o, s.n_diffhigh, "with mate mapped to a different chr (mapQ>=5)");
+        }
+        _ => {
+            let pp = |o: &mut String, n: [i64; 2], d: [i64; 2], what: &str| {
+                let _ = writeln!(o, "{} + {} {} ({} : {})", n[0], n[1], what, percent(n[0], d[0]), percent(n[1], d[1]));
+            };
+            pr(&mut o, s.n_reads, "in total (QC-passed reads + QC-failed reads)");
+            pr(&mut o, s.n_primary, "primary");
+            pr(&mut o, s.n_secondary, "secondary");
+            pr(&mut o, s.n_supp, "supplementary");
+            pr(&mut o, s.n_dup, "duplicates");
+            pr(&mut o, s.n_pdup, "primary duplicates");
+            pp(&mut o, s.n_mapped, s.n_reads, "mapped");
+            pp(&mut o, s.n_pmapped, s.n_primary, "primary mapped");
+            pr(&mut o, s.n_pair_all, "paired in sequencing");
+            pr(&mut o, s.n_read1, "read1");
+            pr(&mut o, s.n_read2, "read2");
+            pp(&mut o, s.n_pair_good, s.n_pair_all, "properly paired");
+            pr(&mut o, s.n_pair_map, "with itself and mate mapped");
+            pp(&mut o, s.n_sgltn, s.n_pair_all, "singletons");
+            pr(&mut o, s.n_diffchr, "with mate mapped to a different chr");
+            pr(&mut o, s.n_diffhigh, "with mate mapped to a different chr (mapQ>=5)");
+        }
+    }
+    let mut w = open_out(None).unwrap();
+    if w.write_all(o.as_bytes()).is_err() {
+        return 1;
+    }
+    0
+}
+
+pub fn idxstats(args: &[Vec<u8>]) -> i32 {
+    let longs = [lo("threads", Required, b'@' as i32), lo("input-fmt", Required, 1000)];
+    let p = match getopt_long(args, "@:X", &longs) {
+        Ok(p) => p,
+        Err(_) => {
+            eprintln!("Usage: samtools idxstats [options] <in.bam>");
+            return 1;
+        }
+    };
+    let mut nthreads = 0;
+    let mut has_index_file = false;
+    for (c, a) in p.opts {
+        if c == b'@' as i32 {
+            match threads_arg(&a.unwrap_or_default()) {
+                Some(n) => nthreads = n,
+                None => return 1,
+            }
+        } else if c == b'X' as i32 {
+            has_index_file = true;
+        }
+    }
+    let want = if has_index_file { 2 } else { 1 };
+    if p.operands.len() != want {
+        eprintln!("Usage: samtools idxstats [options] <in.bam>");
+        return if p.operands.is_empty() { 0 } else { 1 };
+    }
+    let fname = arg_str(&p.operands[0]);
+    let src = match open_src(&fname) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("samtools idxstats: failed to open \"{fname}\": {e}");
+            return 1;
+        }
+    };
+    let mut rd = Bgzf::new(src, 0);
+    let h = match Header::read(&mut rd) {
+        Ok(h) => h,
+        Err(_) => {
+            eprintln!("samtools idxstats: failed to read header for \"{fname}\"");
+            return 1;
+        }
+    };
+    let idx = if has_index_file { Index::load(&arg_str(&p.operands[1])) } else { Index::load_for(&fname) };
+    let mut o: Vec<u8> = Vec::new();
+    match idx {
+        Some(idx) => {
+            for i in 0..h.names.len() {
+                o.extend_from_slice(&h.names[i]);
+                let (m, u) = if i < idx.refs.len() { idx.stat(i) } else { (0, 0) };
+                o.extend_from_slice(format!("\t{}\t{}\t{}\n", h.lens[i] as i64, m, u).as_bytes());
+            }
+            o.extend_from_slice(format!("*\t0\t0\t{}\n", idx.n_no_coor).as_bytes());
+        }
+        None => {
+            eprintln!("samtools idxstats: fail to load index for \"{fname}\", reverting to slow method");
+            drop(rd);
+            let src = match open_src(&fname) {
+                Ok(s) => s,
+                Err(_) => return 1,
+            };
+            let mut rd = Bgzf::new(src, nthreads);
+            if Header::read(&mut rd).is_err() {
+                return 1;
+            }
+            // slow_idxstats
+            let n = h.names.len();
+            let mut counts = vec![[0u64; 2]; n + 1];
+            let mut last_tid: i32 = -2;
+            let mut b = Record::default();
+            loop {
+                match b.read(&mut rd) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => {
+                        eprintln!("samtools idxstats: failed to process \"{fname}\"");
+                        return 1;
+                    }
+                }
+                if b.tid >= n as i32 || b.tid < -1 || b.mtid >= n as i32 || b.mtid < -1 {
+                    eprintln!("samtools idxstats: failed to process \"{fname}\"");
+                    return 1;
+                }
+                let ci = (b.tid + 1) as usize;
+                if b.tid != last_tid {
+                    if last_tid >= -1 && counts[ci][0] + counts[ci][1] != 0 {
+                        eprintln!("samtools idxstats: file is not position sorted");
+                        return 1;
+                    }
+                    last_tid = b.tid;
+                }
+                counts[ci][(b.flag & BAM_FUNMAP != 0) as usize] += 1;
+            }
+            for i in 0..n {
+                o.extend_from_slice(&h.names[i]);
+                o.extend_from_slice(format!("\t{}\t{}\t{}\n", h.lens[i] as i64, counts[i + 1][0], counts[i + 1][1]).as_bytes());
+            }
+            o.extend_from_slice(format!("*\t0\t{}\t{}\n", counts[0][0], counts[0][1]).as_bytes());
+        }
+    }
+    let mut w = open_out(None).unwrap();
+    if w.write_all(&o).is_err() {
+        return 1;
+    }
+    0
+}
+
+pub fn index(args: &[Vec<u8>]) -> i32 {
+    let longs = [
+        lo("threads", Required, b'@' as i32),
+        lo("output", Required, b'o' as i32),
+        lo("bai", No, b'b' as i32),
+        lo("csi", No, b'c' as i32),
+        lo("min-shift", Required, b'm' as i32),
+    ];
+    let usage = || {
+        eprintln!("Usage: samtools index -M [-bc] [-m INT] <in1.bam> <in2.bam>...\n   or: samtools index [-bc] [-m INT] <in.bam> [out.index]");
+    };
+    let p = match getopt_long(args, "bcm:Mo:@:", &longs) {
+        Ok(p) => p,
+        Err(_) => {
+            usage();
+            return 1;
+        }
+    };
+    let mut fn_idx: Option<String> = None;
+    let mut nthreads = 0usize;
+    let mut multiple = false;
+    for (c, a) in p.opts {
+        let a = a.unwrap_or_default();
+        match c as u8 {
+            b'b' => {}
+            b'c' | b'm' => {
+                eprintln!("samtools index: CSI output is not supported by this port");
+                return 1;
+            }
+            b'M' => multiple = true,
+            b'o' => fn_idx = Some(arg_str(&a)),
+            b'@' => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
+                Some(v) => nthreads = v.max(0) as usize,
+                None => {
+                    eprintln!("samtools index: invalid thread count");
+                    usage();
+                    return 1;
+                }
+            },
+            _ => {
+                usage();
+                return 1;
+            }
+        }
+    }
+    let mut files: Vec<String> = p.operands.iter().map(|v| arg_str(v)).collect();
+    if files.is_empty() {
+        usage();
+        return 0;
+    }
+    if files.len() == 2 && fn_idx.is_none() {
+        let f2 = &files[1];
+        let nonexistent_or_index = match std::fs::File::open(f2) {
+            Err(_) => true,
+            Ok(mut f) => {
+                use std::io::Read;
+                let mut m = [0u8; 4];
+                let n = f.read(&mut m).unwrap_or(0);
+                n == 4 && (&m == b"BAI\x01" || &m == b"CSI\x01" || &m == b"TBI\x01" || m == [0x1f, 0x8b, 0x08, 0x04])
+            }
+        };
+        if nonexistent_or_index {
+            fn_idx = files.pop();
+        }
+    }
+    if files.len() > 1 && !multiple {
+        eprintln!("samtools index: use -M to enable indexing more than one alignment file");
+        return 1;
+    }
+    if fn_idx.is_some() && files.len() > 1 {
+        eprintln!("samtools index: can't use -o with multiple input alignment files");
+        return 1;
+    }
+    for f in &files {
+        let r = build_index(f, fn_idx.as_deref(), nthreads);
+        if r < 0 {
+            match r {
+                -2 => eprintln!("samtools index: failed to open \"{f}\""),
+                -3 => eprintln!("samtools index: \"{f}\" is in a format that cannot be usefully indexed"),
+                -4 => eprintln!("samtools index: failed to create or write index"),
+                _ => eprintln!("samtools index: failed to create index for \"{f}\""),
+            }
+            return 1;
+        }
+    }
+    0
+}
+
+/// sam_index_build3 for BAM with a BAI.
+fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
+    let (fmt, comp) = match detect_path(fname) {
+        Ok(x) => x,
+        Err(_) => return -2,
+    };
+    if fmt != Format::Bam {
+        return -3;
+    }
+    if comp != Compression::Bgzf {
+        eprintln!("[E::sam_index_build3] BAM file \"{fname}\" not BGZF compressed");
+        return -1;
+    }
+    let src = match open_src(fname) {
+        Ok(s) => s,
+        Err(_) => return -2,
+    };
+    let mut rd = Bgzf::new(src, nthreads);
+    let h = match Header::read(&mut rd) {
+        Ok(h) => h,
+        Err(_) => return -1,
+    };
+    let mut last_tell = rd.tell();
+    let mut idx = IdxBuilder::new(h.names.len(), last_tell);
+    let mut b = Record::default();
+    loop {
+        match sam_read1(&mut rd, &h, &mut b) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => return -1,
+        }
+        let off = rd.tell();
+        last_tell = off;
+        if let Err(e) = idx.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0) {
+            match e {
+                PushErr::Unsorted(tid, a, c) => {
+                    eprintln!("[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}", tid + 1, a + 1, c + 1)
+                }
+                PushErr::NotContinuous => eprintln!("[E::hts_idx_push] Chromosome blocks not continuous"),
+                PushErr::NoCoorNotAtEnd => eprintln!("[E::hts_idx_push] NO_COOR reads not in a single block at the end"),
+                PushErr::Range => eprintln!("[E::hts_idx_check_range] Region cannot be stored in a bai index. Try using a csi index"),
+                PushErr::BadEnd => eprintln!("[E::hts_idx_push] Invalid record"),
+            }
+            eprintln!(
+                "[E::sam_index] Read '{}' with ref_name='{}', ref_length={}, flags={}, pos={} cannot be indexed",
+                String::from_utf8_lossy(&b.data[..b.qname_len()]),
+                if b.tid >= 0 { String::from_utf8_lossy(&h.names[b.tid as usize]).into_owned() } else { "(null)".into() },
+                if b.tid >= 0 { h.lens[b.tid as usize] as i64 } else { 0 },
+                b.flag,
+                b.pos + 1
+            );
+            return -1;
+        }
+    }
+    // findings/noodles-bgzf-eof-virtual-position.md
+    // htslib's bgzf_tell after the EOF read is still the offset after the last record (the EOF
+    // marker block does not move block_address); noodles' virtual position has moved past the
+    // EOF block by then, so use the offset taken after the last record.
+    idx.finish(last_tell);
+    let bytes = idx.bai_bytes();
+    let out = match fn_idx {
+        Some(p) => p.to_string(),
+        None => format!("{fname}.bai"),
+    };
+    match std::fs::write(&out, &bytes) {
+        Ok(()) => 0,
+        Err(_) => -4,
+    }
+}
+
+pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
+    let p = match getopt_long(args, "vqu", &[]) {
+        Ok(p) => p,
+        Err(_) => {
+            eprintln!("Usage: samtools quickcheck [options] <input> [...]");
+            return 1;
+        }
+    };
+    let (mut verbose, mut quiet, mut unmapped) = (0, false, false);
+    for (c, _) in p.opts {
+        match c as u8 {
+            b'v' => verbose += 1,
+            b'q' => quiet = true,
+            b'u' => unmapped = true,
+            _ => {}
+        }
+    }
+    if p.operands.is_empty() {
+        println!("Usage: samtools quickcheck [options] <input> [...]");
+        return 1;
+    }
+    let mut ret = 0;
+    let mut stdout = open_out(None).unwrap();
+    for f in &p.operands {
+        let fname = arg_str(f);
+        let mut state = 0;
+        let mut err = |st: i32, msg: String| {
+            state |= st;
+            if !quiet || verbose >= 2 {
+                eprintln!("{msg}");
+            }
+        };
+        match detect_path(&fname) {
+            Err(_) => err(2, format!("{fname} could not be opened for reading.")),
+            Ok((fmt, comp)) => {
+                if fmt != Format::Bam {
+                    err(4, format!("{fname} was not identified as sequence data."));
+                } else {
+                    let hdr = open_src(&fname).ok().and_then(|s| Header::read(&mut Bgzf::new(s, 0)).ok());
+                    match hdr {
+                        None => err(8, format!("{fname} caused an error whilst reading its header.")),
+                        Some(h) => {
+                            if !unmapped && h.n_targets() <= 0 {
+                                err(8, format!("{fname} had no targets in header."));
+                            }
+                        }
+                    }
+                }
+                if comp == Compression::Bgzf {
+                    match check_eof_path(&fname) {
+                        r if r < 0 => err(16, format!("{fname} caused an error whilst checking for EOF block.")),
+                        0 => err(16, format!("{fname} was missing EOF block when one should be present.")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if state > 0 && verbose >= 1 {
+            let _ = stdout.write_all(format!("{fname}\n").as_bytes());
+        }
+        ret |= state;
+    }
+    ret
+}
