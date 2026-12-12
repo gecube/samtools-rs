@@ -1,8 +1,8 @@
 name: CI
 
 # Build and tests on Linux and macOS; then the conformance harness (gecube/hts-conformance at the commit pinned in
-# CONFORMANCE) against samtools 1.25. macOS is the reference platform and must pass; on Linux the run is reported but
-# allowed to fail. The 1M-read BAM and its lanes run weekly and on demand (full), not on every push.
+# CONFORMANCE) against samtools 1.25 built on each platform, on macOS (the reference) and Linux. The 1M-read BAM and
+# its lanes run weekly and on demand (full), not on every push.
 
 on:
   push:
@@ -49,13 +49,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            allowed-to-fail: false
-          - os: ubuntu-latest
-            allowed-to-fail: true
+        os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.allowed-to-fail }}
     timeout-minutes: 240
     defaults:
       run:
