@@ -1,0 +1,1157 @@
+//! samtools sort and merge (bam_sort.c): bam_sort_core_ext (memory-bounded chunks, blocks per
+//! thread, radix sort for coordinates, ks_mergesort for names, heap merges with file/record-index
+//! tie-breaking), set_sort_order, bam_merge_core2 with trans_tbl header merging and bam_translate.
+//! Chunks that samtools spills to temporary files are kept in memory; the merge order is the same.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+use crate::bam::{BAM_FREVERSE, Header, Record, skip_aux};
+use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int, strtol};
+use crate::hts::{Bgzf, open_src};
+use crate::out::{BgzfOut, open_out};
+use crate::view::sam_read1;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Order {
+    Coordinate,
+    QueryName { natural: bool },
+}
+
+/// strnum_cmp
+fn strnum_cmp(a: &[u8], b: &[u8], natural: bool) -> i32 {
+    #[inline(always)]
+    fn at(s: &[u8], i: usize) -> u8 {
+        if i < s.len() { s[i] } else { 0 }
+    }
+    if !natural {
+        // strcmp
+        let mut i = 0;
+        loop {
+            let (x, y) = (at(a, i), at(b, i));
+            if x != y || x == 0 {
+                return x as i32 - y as i32;
+            }
+            i += 1;
+        }
+    }
+    let isd = |c: u8| c.is_ascii_digit();
+    let (mut pa, mut pb) = (0usize, 0usize);
+    while at(a, pa) != 0 && at(b, pb) != 0 {
+        if !isd(at(a, pa)) || !isd(at(b, pb)) {
+            if at(a, pa) != at(b, pb) {
+                return at(a, pa) as i32 - at(b, pb) as i32;
+            }
+            pa += 1;
+            pb += 1;
+        } else {
+            while at(a, pa) == b'0' {
+                pa += 1;
+            }
+            while at(b, pb) == b'0' {
+                pb += 1;
+            }
+            while isd(at(a, pa)) && at(a, pa) == at(b, pb) {
+                pa += 1;
+                pb += 1;
+            }
+            let diff = at(a, pa) as i32 - at(b, pb) as i32;
+            while isd(at(a, pa)) && isd(at(b, pb)) {
+                pa += 1;
+                pb += 1;
+            }
+            if isd(at(a, pa)) {
+                return 1;
+            } else if isd(at(b, pb)) {
+                return -1;
+            } else if diff != 0 {
+                return diff;
+            }
+        }
+    }
+    if at(a, pa) != 0 {
+        1
+    } else if at(b, pb) != 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// The stored query name (without its NUL padding). strnum_cmp stops at a NUL byte like the C
+/// string compare, so an embedded NUL needs no scan here.
+#[inline]
+fn qname(b: &Record) -> &[u8] {
+    &b.data[..b.qname_len()]
+}
+
+fn flag_key(f: u16) -> i32 {
+    let f = f as i32;
+    ((f & 0xc0) << 8) | ((f & 0x100) << 3) | ((f & 0x800) >> 3)
+}
+
+/// bam1_cmp_core for query names.
+fn name_cmp(a: &Record, b: &Record, natural: bool) -> i32 {
+    let t = strnum_cmp(qname(a), qname(b), natural);
+    if t != 0 {
+        return t;
+    }
+    flag_key(a.flag) - flag_key(b.flag)
+}
+
+/// heap_lt's key comparison (before the file/record index tie-break).
+fn heap_cmp(order: Order, a: &Record, b: &Record) -> Ordering {
+    match order {
+        Order::Coordinate => {
+            let ka = (a.tid as u32, (a.pos + 1) as u64 & (u64::MAX >> 1), (a.flag & BAM_FREVERSE != 0) as u8);
+            let kb = (b.tid as u32, (b.pos + 1) as u64 & (u64::MAX >> 1), (b.flag & BAM_FREVERSE != 0) as u8);
+            ka.cmp(&kb)
+        }
+        Order::QueryName { natural } => name_cmp(a, b, natural).cmp(&0),
+    }
+}
+
+/// ks_mergesort(sort, ...) with bam1_lt (stable bottom-up merge sort, ported for identical results
+/// even with a comparator that is not a strict weak order).
+fn ks_mergesort<T: Clone>(a: &mut [T], lt: &dyn Fn(&T, &T) -> bool) {
+    let n = a.len();
+    if n < 2 {
+        return;
+    }
+    let mut bufs: [Vec<T>; 2] = [a.to_vec(), a.to_vec()];
+    let mut curr = 0;
+    let mut shift = 0;
+    while (1usize << shift) < n {
+        let (x, y) = if curr == 0 {
+            let (l, r) = bufs.split_at_mut(1);
+            (&l[0], &mut r[0])
+        } else {
+            let (l, r) = bufs.split_at_mut(1);
+            (&r[0], &mut l[0])
+        };
+        if shift == 0 {
+            let mut p = 0;
+            let mut i = 0;
+            while i < n {
+                if i == n - 1 {
+                    y[p] = x[i].clone();
+                    p += 1;
+                } else if lt(&x[i + 1], &x[i]) {
+                    y[p] = x[i + 1].clone();
+                    y[p + 1] = x[i].clone();
+                    p += 2;
+                } else {
+                    y[p] = x[i].clone();
+                    y[p + 1] = x[i + 1].clone();
+                    p += 2;
+                }
+                i += 2;
+            }
+        } else {
+            let step = 1usize << shift;
+            let mut i = 0;
+            while i < n {
+                let (ea, eb) = if n < i + step { (n, 0) } else { (i + step, n.min(i + (step << 1))) };
+                let (mut j, mut k, mut p) = (i, i + step, i);
+                while j < ea && k < eb {
+                    if lt(&x[k], &x[j]) {
+                        y[p] = x[k].clone();
+                        k += 1;
+                    } else {
+                        y[p] = x[j].clone();
+                        j += 1;
+                    }
+                    p += 1;
+                }
+                while j < ea {
+                    y[p] = x[j].clone();
+                    j += 1;
+                    p += 1;
+                }
+                while k < eb {
+                    y[p] = x[k].clone();
+                    k += 1;
+                    p += 1;
+                }
+                i += step << 1;
+            }
+        }
+        curr = 1 - curr;
+        shift += 1;
+    }
+    a.clone_from_slice(&bufs[curr]);
+}
+
+/// Sorts one block (worker()): LSD radix by (tid with -1 last, pos+1, strand) for coordinates,
+/// ks_mergesort for names. Works on indices into `recs`.
+fn sort_block(order: Order, recs: &[Record], idx: &mut [u32], nref: u32) {
+    match order {
+        Order::Coordinate => {
+            // A stable sort by the radix key is the LSD radix sort's result.
+            idx.sort_by_key(|&i| {
+                let b = &recs[i as usize];
+                let tid = if b.tid == -1 { nref } else { b.tid as u32 };
+                let pos = ((b.pos + 1) as u64).wrapping_shl(1) | (b.flag & BAM_FREVERSE != 0) as u64;
+                (tid, pos)
+            });
+        }
+        Order::QueryName { natural } => {
+            ks_mergesort(idx, &|x: &u32, y: &u32| name_cmp(&recs[*x as usize], &recs[*y as usize], natural) < 0);
+        }
+    }
+}
+
+/// sort_blocks: splits into n_threads contiguous blocks (one when fewer than n_threads*64
+/// records) and sorts each; returns the runs.
+fn sort_blocks(order: Order, recs: &[Record], from: usize, to: usize, n_threads: usize, nref: u32) -> Vec<Vec<u32>> {
+    let k = to - from;
+    let n_threads = if k < n_threads * 64 { 1 } else { n_threads.max(1) };
+    let mut runs: Vec<Vec<u32>> = Vec::with_capacity(n_threads);
+    let mut pos = from;
+    let mut rest = k;
+    for i in 0..n_threads {
+        let len = rest / (n_threads - i);
+        runs.push((pos as u32..(pos + len) as u32).collect());
+        pos += len;
+        rest -= len;
+    }
+    if n_threads == 1 {
+        sort_block(order, recs, &mut runs[0], nref);
+    } else {
+        std::thread::scope(|sc| {
+            for r in runs.iter_mut() {
+                sc.spawn(move || sort_block(order, recs, r, nref));
+            }
+        });
+    }
+    runs
+}
+
+/// sam_hdr_update_sort + removal of GO/SS (set_sort_order for coordinate and queryname).
+fn set_sort_order(h: &mut Header, order: Order) -> Result<(), ()> {
+    let hr = h.hrecs_mut()?;
+    let (so, ss): (&[u8], Option<&[u8]>) = match order {
+        Order::Coordinate => (b"coordinate", None),
+        Order::QueryName { natural } => {
+            (b"queryname", Some(if natural { &b"queryname:natural"[..] } else { &b"queryname:lexicographical"[..] }))
+        }
+    };
+    let mut kv: Vec<(&[u8], &[u8])> = vec![(b"SO", so)];
+    if let Some(ss) = ss {
+        kv.push((b"SS", ss));
+    }
+    match hr.find_type_id(b"HD", None, b"") {
+        Some(hd) => hr.vupdate(hd, &kv),
+        None => {
+            let mut all: Vec<(&[u8], &[u8])> = vec![(b"VN", b"1.6")];
+            all.extend(kv.iter().copied());
+            hr.vadd(*b"HD", &[], &all)?;
+        }
+    }
+    let hd = hr.find_type_id(b"HD", None, b"").ok_or(())?;
+    hr.remove_key(hd, b"GO");
+    if ss.is_none() {
+        hr.remove_key(hd, b"SS");
+    }
+    Ok(())
+}
+
+enum Sink {
+    Bam(BgzfOut, Vec<u8>),
+    Sam(crate::out::TextOut),
+}
+
+impl Sink {
+    fn open(fnout: &str, level: Option<u8>, threads: usize) -> Result<Sink, String> {
+        let w = open_out(Some(fnout)).map_err(|e| e.to_string())?;
+        if fnout != "-" && fnout.to_ascii_lowercase().ends_with(".sam") {
+            return Ok(Sink::Sam(crate::out::TextOut::new(w)));
+        }
+        Ok(Sink::Bam(BgzfOut::new(w, level, threads), Vec::with_capacity(1 << 20)))
+    }
+
+    fn header(&mut self, h: &Header) -> Result<(), ()> {
+        match self {
+            Sink::Bam(w, _) => {
+                let mut b = Vec::new();
+                h.write_bam(&mut b).map_err(|_| ())?;
+                w.write_all(&b).map_err(|_| ())?;
+                w.flush_block().map_err(|_| ())
+            }
+            Sink::Sam(t) => {
+                h.write_sam(&mut t.buf);
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, h: &Header, b: &Record) -> Result<(), ()> {
+        match self {
+            Sink::Bam(w, buf) => {
+                b.write_bam(buf)?;
+                if buf.len() >= 1 << 20 {
+                    let r = w.write_all(buf);
+                    buf.clear();
+                    r.map_err(|_| ())?;
+                }
+                Ok(())
+            }
+            Sink::Sam(t) => {
+                crate::samfmt::format1(h, b, &mut t.buf)?;
+                t.buf.push(b'\n');
+                t.maybe_flush().map_err(|_| ())
+            }
+        }
+    }
+
+    fn close(self) -> Result<(), ()> {
+        match self {
+            Sink::Bam(mut w, buf) => {
+                w.write_all(&buf).map_err(|_| ())?;
+                w.finish().map_err(|_| ())
+            }
+            Sink::Sam(mut t) => t.flush().map_err(|_| ()),
+        }
+    }
+}
+
+pub fn sort_main(args: &[Vec<u8>]) -> i32 {
+    let longs = [
+        lo("threads", Required, b'@' as i32),
+        lo("no-PG", No, 1),
+        lo("template-coordinate", No, 2),
+        lo("output-fmt", Required, b'O' as i32),
+        lo("input-fmt", Required, 1000),
+        lo("reference", Required, 1001),
+        lo("write-index", No, 1002),
+        lo("verbosity", Required, 1003),
+    ];
+    let usage = || eprintln!("Usage: samtools sort [options...] [in.bam]");
+    let p = match getopt_long(args, "l:m:nNo:O:T:@:t:MI:K:uRw:H", &longs) {
+        Ok(p) => p,
+        Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => {
+            usage();
+            return 1;
+        }
+    };
+    let mut fnout = "-".to_string();
+    let mut order = Order::Coordinate;
+    let mut natural = true;
+    let mut max_mem: usize = 768 << 20;
+    let mut level: i64 = -1;
+    let mut no_pg = false;
+    let mut nthreads = 0usize;
+    let mut tmp_prefix: Option<String> = None;
+    for (c, a) in p.opts {
+        let a = a.unwrap_or_default();
+        match c {
+            c if c == b'o' as i32 => fnout = String::from_utf8_lossy(&a).into_owned(),
+            c if c == b'N' as i32 => {
+                natural = false;
+                order = Order::QueryName { natural };
+            }
+            c if c == b'n' as i32 => order = Order::QueryName { natural },
+            c if c == b'm' as i32 => {
+                let (v, n) = strtol(&a, 0);
+                let mut m = v as usize;
+                match a.get(n).copied() {
+                    Some(b'k' | b'K') => m <<= 10,
+                    Some(b'm' | b'M') => m <<= 20,
+                    Some(b'g' | b'G') => m <<= 30,
+                    _ => {}
+                }
+                max_mem = m;
+            }
+            c if c == b'T' as i32 => tmp_prefix = Some(String::from_utf8_lossy(&a).into_owned()),
+            c if c == b'l' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
+                Some(v) => level = v,
+                None => {
+                    eprintln!("Invalid compression level");
+                    usage();
+                    return 1;
+                }
+            },
+            c if c == b'u' as i32 => level = 0,
+            1 => no_pg = true,
+            c if c == b'@' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
+                Some(v) => nthreads = v.max(0) as usize,
+                None => {
+                    eprintln!("Invalid threads value.");
+                    usage();
+                    return 1;
+                }
+            },
+            c if c == b'O' as i32 => {
+                if !a.eq_ignore_ascii_case(b"bam") {
+                    eprintln!("samtools sort: output format not supported by this port");
+                    return 1;
+                }
+            }
+            _ => {
+                eprintln!("samtools sort: option not supported by this port");
+                return 1;
+            }
+        }
+    }
+    if let Order::QueryName { .. } = order {
+        order = Order::QueryName { natural };
+    }
+    if p.operands.len() >= 2 {
+        usage();
+        return 1;
+    }
+    if max_mem < (1 << 20) {
+        eprintln!("[bam_sort] -m setting {max_mem} is less than the minimum required 1M");
+        return 1;
+    }
+    let fn_in = p.operands.first().map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_else(|| "-".into());
+    let n_threads = nthreads.max(1);
+    let max_mem = max_mem * n_threads;
+
+    let src = match open_src(&fn_in) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("samtools sort: can't open \"{fn_in}\": {e}");
+            return 1;
+        }
+    };
+    let mut rd = Bgzf::new(src, if n_threads > 1 { n_threads } else { 0 });
+    let mut h = match Header::read(&mut rd) {
+        Ok(h) => h,
+        Err(_) => {
+            eprintln!("samtools sort: failed to read header from \"{fn_in}\"");
+            return 1;
+        }
+    };
+    let nref = h.names.len() as u32;
+    // Temporary file prefix (bam_sort): -T, else <out>.tmp or "." for stdout; a directory gets
+    // samtools.<pid>.<rand>.tmp inside it.
+    let mut prefix = match tmp_prefix {
+        Some(t) => t,
+        None if fnout != "-" => {
+            let base = match fnout.find("##idx##") {
+                Some(p) => &fnout[..p],
+                None => &fnout[..],
+            };
+            format!("{base}.tmp")
+        }
+        None => ".".to_string(),
+    };
+    if std::fs::metadata(&prefix).map(|m| m.is_dir()).unwrap_or(false) {
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as u32;
+        prefix.push_str(&format!("samtools.{}.{}.tmp", std::process::id(), t % 10000));
+    }
+    let threads_io = if n_threads > 1 { n_threads } else { 0 };
+    let mut tmp = TmpFiles { files: Vec::new(), counter: 0 };
+    let mut chunk: Vec<Record> = Vec::new();
+    let mut n_big_files = 0usize;
+    let mut mem_off = 0usize;
+    let fail = |tmp: &TmpFiles| {
+        tmp.remove_all();
+        1
+    };
+    loop {
+        let mut b = Record::default();
+        match sam_read1(&mut rd, &h, &mut b) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => {
+                eprintln!("samtools sort: truncated file. Aborting");
+                return fail(&tmp);
+            }
+        }
+        let need = 80 + b.data.len();
+        let mem_full = mem_off + need >= max_mem;
+        if !mem_full {
+            mem_off = (mem_off + need + 7) & !7;
+        }
+        chunk.push(b);
+        if mem_full {
+            // sort_blocks, then bam_merge_simple into a temporary file (with consolidation of
+            // earlier ones once there are many).
+            let runs = sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref);
+            let n_files = tmp.files.len();
+            let consolidate_from = if n_files - n_big_files >= MAX_TMP_FILES / 2 {
+                n_big_files
+            } else if n_files >= MAX_TMP_FILES {
+                0
+            } else {
+                n_files
+            };
+            let (path, w) = match tmp.create(&prefix) {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("samtools sort: failed to create temporary file: {e}");
+                    return fail(&tmp);
+                }
+            };
+            let mut sink = Sink::Bam(BgzfOut::new(w, Some(1), threads_io), Vec::with_capacity(1 << 20));
+            let srcs = tmp.files[consolidate_from..].to_vec();
+            let r = sink.header(&h).map_err(|_| "write".to_string()).and_then(|_| {
+                merge_sources(order, &h, &srcs, &chunk, &runs, threads_io, &mut |hh, b| sink.write(hh, b))
+            });
+            if let Err(e) = r.and_then(|_| sink.close().map_err(|_| "close".to_string())) {
+                eprintln!("samtools sort: failed to write temporary file \"{path}\": {e}");
+                let _ = std::fs::remove_file(&path);
+                return fail(&tmp);
+            }
+            if consolidate_from < n_files {
+                for f in tmp.files.drain(consolidate_from..) {
+                    let _ = std::fs::remove_file(&f);
+                }
+                n_big_files = consolidate_from + 1;
+            }
+            tmp.files.push(path);
+            chunk = Vec::new();
+            mem_off = 0;
+        }
+    }
+    let runs = if !chunk.is_empty() { sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref) } else { Vec::new() };
+    if set_sort_order(&mut h, order).is_err() {
+        eprintln!("samtools sort: failed to change sort order header");
+        return fail(&tmp);
+    }
+    let lvl = if level >= 0 { Some(level.min(9) as u8) } else { None };
+    let mut sink = match Sink::open(&fnout, lvl, threads_io) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("samtools sort: failed to create \"{fnout}\": {e}");
+            return fail(&tmp);
+        }
+    };
+    if !no_pg && h.add_pg_line(Some(&crate::arg_list())).is_err() {
+        eprintln!("samtools sort: failed to add PG line to the header");
+        return fail(&tmp);
+    }
+    if sink.header(&h).is_err() {
+        eprintln!("samtools sort: failed to write header to \"{fnout}\"");
+        return fail(&tmp);
+    }
+    let r = if tmp.files.is_empty() && runs.len() < 2 {
+        // write_buffer: a single block in memory.
+        let mut r = Ok(());
+        for &i in runs.first().map(|v| v.as_slice()).unwrap_or(&[]) {
+            if sink.write(&h, &chunk[i as usize]).is_err() {
+                r = Err("write".to_string());
+                break;
+            }
+        }
+        r
+    } else {
+        let srcs = tmp.files.clone();
+        merge_sources(order, &h, &srcs, &chunk, &runs, threads_io, &mut |hh, b| sink.write(hh, b))
+    };
+    tmp.remove_all();
+    if let Err(e) = r {
+        eprintln!("samtools sort: failed writing to \"{fnout}\": {e}");
+        let _ = sink.close();
+        return 1;
+    }
+    if sink.close().is_err() {
+        eprintln!("samtools sort: error closing output file \"{fnout}\"");
+        return 1;
+    }
+    // The records are no longer needed; skip freeing them one by one.
+    std::mem::forget(chunk);
+    0
+}
+
+const MAX_TMP_FILES: usize = 64;
+
+/// Temporary files of a sort ("<prefix>.%04d.bam", "-%03d" on a name clash), removed at the end.
+struct TmpFiles {
+    files: Vec<String>,
+    counter: u32,
+}
+
+impl TmpFiles {
+    fn create(&mut self, prefix: &str) -> std::io::Result<(String, Box<dyn std::io::Write + Send>)> {
+        let n = self.counter;
+        self.counter += 1;
+        for tries in 0..=1000 {
+            let path = if tries > 0 { format!("{prefix}.{n:04}-{tries:03}.bam") } else { format!("{prefix}.{n:04}.bam") };
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => return Ok((path, Box::new(f))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+    }
+
+    fn remove_all(&self) {
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+/// bam_merge_simple: heap merge of temporary files (sources 0..n, read back as BAM) and in-memory
+/// blocks (sources n..), smallest (key, source) first.
+fn merge_sources(
+    order: Order,
+    h: &Header,
+    files: &[String],
+    mem: &[Record],
+    runs: &[Vec<u32>],
+    threads: usize,
+    emit: &mut dyn FnMut(&Header, &Record) -> Result<(), ()>,
+) -> Result<(), String> {
+    let nf = files.len();
+    let ns = nf + runs.len();
+    let mut readers = Vec::with_capacity(nf);
+    let mut cur: Vec<Record> = Vec::with_capacity(nf);
+    let mut pos = vec![0usize; runs.len()];
+    let mut live = vec![false; ns];
+    for f in files {
+        let src = open_src(f).map_err(|e| format!("fail to open \"{f}\": {e}"))?;
+        let mut rd = Bgzf::new(src, threads);
+        Header::read(&mut rd).map_err(|_| format!("failed to read header from \"{f}\""))?;
+        readers.push(rd);
+    }
+    for i in 0..nf {
+        let mut b = Record::default();
+        live[i] = sam_read1(&mut readers[i], h, &mut b).map_err(|_| format!("failed to read first record from \"{}\"", files[i]))?;
+        cur.push(b);
+    }
+    for (j, r) in runs.iter().enumerate() {
+        live[nf + j] = !r.is_empty();
+    }
+    let rec = |i: usize, cur: &[Record], pos: &[usize]| -> *const Record {
+        if i < nf { &cur[i] } else { &mem[runs[i - nf][pos[i - nf]] as usize] }
+    };
+    let less = |a: usize, b: usize, cur: &[Record], pos: &[usize]| -> bool {
+        // SAFETY: both pointers refer to live records that are not mutated during the comparison.
+        let (ra, rb) = unsafe { (&*rec(a, cur, pos), &*rec(b, cur, pos)) };
+        heap_cmp(order, ra, rb).then(a.cmp(&b)) == Ordering::Less
+    };
+    let mut heap: Vec<usize> = (0..ns).filter(|&i| live[i]).collect();
+    // heapify
+    let sift_down = |heap: &mut Vec<usize>, mut i: usize, cur: &[Record], pos: &[usize]| {
+        let n = heap.len();
+        loop {
+            let l = 2 * i + 1;
+            if l >= n {
+                break;
+            }
+            let mut m = l;
+            if l + 1 < n && less(heap[l + 1], heap[l], cur, pos) {
+                m = l + 1;
+            }
+            if less(heap[m], heap[i], cur, pos) {
+                heap.swap(m, i);
+                i = m;
+            } else {
+                break;
+            }
+        }
+    };
+    for i in (0..heap.len() / 2).rev() {
+        sift_down(&mut heap, i, &cur, &pos);
+    }
+    while let Some(&top) = heap.first() {
+        // SAFETY: see above; the record is written before its slot is refilled.
+        let r = unsafe { &*rec(top, &cur, &pos) };
+        emit(h, r).map_err(|_| "write".to_string())?;
+        let more = if top < nf {
+            sam_read1(&mut readers[top], h, &mut cur[top]).map_err(|_| format!("Error reading \"{}\"", files[top]))?
+        } else {
+            pos[top - nf] += 1;
+            pos[top - nf] < runs[top - nf].len()
+        };
+        if !more {
+            let last = heap.pop().unwrap();
+            if !heap.is_empty() {
+                heap[0] = last;
+            }
+        }
+        if !heap.is_empty() {
+            sift_down(&mut heap, 0, &cur, &pos);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- merge
+
+/// POSIX srand48/lrand48 (48-bit LCG), as hts_srand48/hts_lrand48 use on Unix.
+struct Rand48(u64);
+
+impl Rand48 {
+    fn new(seed: i64) -> Self {
+        Rand48((((seed as u64) & 0xffff_ffff) << 16) | 0x330e)
+    }
+    fn lrand48(&mut self) -> u64 {
+        self.0 = (0x5_deec_e66du64.wrapping_mul(self.0).wrapping_add(0xb)) & 0xffff_ffff_ffff;
+        self.0 >> 17
+    }
+}
+
+struct Trans {
+    tid_trans: Vec<i32>,
+    rg_trans: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    pg_trans: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    lost_coord_sort: bool,
+}
+
+struct Merged {
+    hdr: Header,
+    out_rg: Vec<u8>,
+    out_pg: Vec<u8>,
+    out_co: Vec<u8>,
+    rg_ids: HashSet<Vec<u8>>,
+    pg_ids: HashSet<Vec<u8>>,
+    have_hd: bool,
+}
+
+/// gen_unique_id
+fn gen_unique_id(prefix: &[u8], existing: &HashSet<Vec<u8>>, always: bool, rng: &mut Rand48) -> Vec<u8> {
+    if !always && !existing.contains(prefix) {
+        return prefix.to_vec();
+    }
+    loop {
+        let mut d = prefix.to_vec();
+        d.extend_from_slice(format!("-{:08X}", rng.lrand48()).as_bytes());
+        if !existing.contains(&d) {
+            return d;
+        }
+    }
+}
+
+/// sam_hdr_add_lines on the merged header.
+fn add_lines(h: &mut Header, lines: &[u8]) -> Result<(), ()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    h.hrecs_mut()?.parse_lines(lines)?;
+    h.rebuild_target_arrays();
+    Ok(())
+}
+
+/// trans_rg_pg: returns the translated header lines.
+fn trans_rg_pg(
+    is_rg: bool,
+    tr: &mut Header,
+    merge: bool,
+    known: &mut HashSet<Vec<u8>>,
+    map: &mut HashMap<Vec<u8>, Option<Vec<u8>>>,
+    rng: &mut Rand48,
+) -> Result<Vec<Vec<u8>>, ()> {
+    let ty: &[u8] = if is_rg { b"RG" } else { b"PG" };
+    let hr = tr.hrecs_mut()?;
+    let n = hr.count_lines(ty);
+    let mut lines = Vec::new();
+    for i in 0..n {
+        let line = hr.find_type_pos(ty, i).ok_or(())?;
+        let orig = hr.tag_value(line, b"ID").ok_or(())?;
+        let mut not_found = !known.contains(&orig);
+        let (transformed, changed) = if not_found || merge {
+            (orig.clone(), false)
+        } else {
+            not_found = true;
+            (gen_unique_id(&orig, known, true, rng), true)
+        };
+        if not_found {
+            let l = hr.find_type_id(ty, Some(b"ID"), &orig).ok_or(())?;
+            let mut text = hr.line_text(l);
+            if changed {
+                let p = text.windows(4).position(|w| w == b"\tID:").ok_or(())? + 4;
+                let mut e = p;
+                while e < text.len() && text[e] >= b'\n' {
+                    e += 1;
+                }
+                text.splice(p..e, transformed.iter().copied());
+            }
+            lines.push(text);
+            known.insert(transformed.clone());
+        }
+        map.insert(orig, Some(transformed));
+    }
+    Ok(lines)
+}
+
+/// finish_rg_pg: fixes PG:/PP: references and appends the lines.
+fn finish_rg_pg(is_rg: bool, lines: Vec<Vec<u8>>, pg_map: &HashMap<Vec<u8>, Option<Vec<u8>>>, out: &mut Vec<u8>) {
+    let search: &[u8] = if is_rg { b"\tPG:" } else { b"\tPP:" };
+    for line in lines {
+        let lc = match line.iter().position(|&c| c == 0) {
+            Some(p) => &line[..p],
+            None => &line[..],
+        };
+        let mut pos = None;
+        if let Some(p) = lc.windows(4).position(|w| w == search) {
+            let id0 = p + 4;
+            let e = lc[id0..].iter().position(|&c| c == b'\t').map(|x| id0 + x).unwrap_or(lc.len());
+            match pg_map.get(&lc[id0..e]) {
+                Some(Some(new)) => pos = Some((id0, e, new.clone())),
+                Some(None) => pos = Some((id0, e, Vec::new())),
+                None => eprintln!(
+                    "[W::finish_rg_pg] Tag {}{} not found in @PG records",
+                    String::from_utf8_lossy(&search[1..]),
+                    String::from_utf8_lossy(&lc[id0..e])
+                ),
+            }
+        }
+        match pos {
+            Some((a, b, new)) => {
+                out.extend_from_slice(&lc[..a]);
+                out.extend_from_slice(&new);
+                out.extend_from_slice(&lc[b..]);
+            }
+            None => out.extend_from_slice(lc),
+        }
+        out.push(b'\n');
+    }
+}
+
+/// trans_tbl_init
+fn trans_tbl_init(m: &mut Merged, tr: &mut Header, merge_rg: bool, merge_pg: bool, rng: &mut Rand48) -> Result<Trans, ()> {
+    let mut t = Trans { tid_trans: Vec::new(), rg_trans: HashMap::new(), pg_trans: HashMap::new(), lost_coord_sort: false };
+    // trans_tbl_add_hd
+    if !m.have_hd {
+        let hr = tr.hrecs_mut()?;
+        if let Some(hd) = hr.find_type_id(b"HD", None, b"") {
+            let line = hr.line_text(hd);
+            add_lines(&mut m.hdr, &line)?;
+            m.have_hd = true;
+        }
+    }
+    // trans_tbl_add_sq
+    let n = tr.hrecs_mut()?.nref();
+    let mut min_tid = -1;
+    for i in 0..n {
+        let hr = tr.hrecs_mut()?;
+        let line = hr.find_type_pos(b"SQ", i).ok_or(())?;
+        let Some(sn) = hr.tag_value(line, b"SN") else {
+            eprintln!("samtools merge: failed to get @SQ SN #{} from header", i + 1);
+            return Err(());
+        };
+        let mut trans_tid = m.hdr.name2tid(&sn);
+        if trans_tid < -1 {
+            return Err(());
+        }
+        if trans_tid < 0 {
+            let l = hr.find_type_id(b"SQ", Some(b"SN"), &sn).ok_or(())?;
+            let text = hr.line_text(l);
+            trans_tid = m.hdr.hrecs_mut()?.nref() as i32;
+            add_lines(&mut m.hdr, &text)?;
+        }
+        t.tid_trans.push(trans_tid);
+        if trans_tid > min_tid {
+            min_tid = trans_tid;
+        } else {
+            t.lost_coord_sort = true;
+        }
+    }
+    let rg_lines = trans_rg_pg(true, tr, merge_rg, &mut m.rg_ids, &mut t.rg_trans, rng)?;
+    let pg_lines = trans_rg_pg(false, tr, merge_pg, &mut m.pg_ids, &mut t.pg_trans, rng)?;
+    finish_rg_pg(true, rg_lines, &t.pg_trans, &mut m.out_rg);
+    finish_rg_pg(false, pg_lines, &t.pg_trans, &mut m.out_pg);
+    let hr = tr.hrecs_mut()?;
+    let nco = hr.count_lines(b"CO");
+    for i in 0..nco {
+        let l = hr.find_type_pos(b"CO", i).ok_or(())?;
+        m.out_co.extend_from_slice(&hr.line_text(l));
+        m.out_co.push(b'\n');
+    }
+    Ok(t)
+}
+
+/// bam_aux_del + bam_aux_append("XX", 'Z', value) when `new` is Some; plain delete when None.
+fn aux_replace_z(b: &mut Record, at: usize, key: [u8; 2], new: Option<&[u8]>) {
+    let end = b.data.len();
+    let next = skip_aux(&b.data, at, end).unwrap_or(end);
+    b.data.drain(at - 2..next);
+    if let Some(v) = new {
+        b.data.extend_from_slice(&key);
+        b.data.push(b'Z');
+        b.data.extend_from_slice(v);
+        b.data.push(0);
+    }
+}
+
+/// bam_translate
+fn bam_translate(b: &mut Record, t: &mut Trans) {
+    if b.tid >= 0 {
+        b.tid = t.tid_trans[b.tid as usize];
+    }
+    if b.mtid >= 0 {
+        b.mtid = t.tid_trans[b.mtid as usize];
+    }
+    for (key, which) in [(*b"RG", 0), (*b"PG", 1)] {
+        let Ok(Some(at)) = b.aux_get(key) else { continue };
+        let ty = b.data[at];
+        let decoded = if ty == b'Z' || ty == b'H' {
+            let v = &b.data[at + 1..];
+            Some(v[..v.iter().position(|&c| c == 0).unwrap_or(v.len())].to_vec())
+        } else {
+            None
+        };
+        let table = if which == 0 { &mut t.rg_trans } else { &mut t.pg_trans };
+        let Some(dec) = decoded else { continue };
+        match table.get(&dec) {
+            Some(tr) => {
+                let tr = tr.clone();
+                aux_replace_z(b, at, key, tr.as_deref());
+            }
+            None => {
+                eprintln!(
+                    "[bam_translate] {} tag \"{}\" on read \"{}\" encountered with no corresponding entry in header, tag lost. Unknown tags are only reported once per input file for each tag ID.",
+                    String::from_utf8_lossy(&key),
+                    String::from_utf8_lossy(&dec),
+                    String::from_utf8_lossy(qname(b))
+                );
+                table.insert(dec, None);
+                aux_replace_z(b, at, key, None);
+            }
+        }
+    }
+}
+
+pub fn merge_main(args: &[Vec<u8>]) -> i32 {
+    let longs = [
+        lo("threads", Required, b'@' as i32),
+        lo("no-PG", No, 1),
+        lo("template-coordinate", No, 2),
+        lo("output-fmt", Required, b'O' as i32),
+        lo("input-fmt", Required, 1000),
+        lo("reference", Required, 1001),
+        lo("write-index", No, 1002),
+        lo("verbosity", Required, 1003),
+    ];
+    let usage = || eprintln!("Usage: samtools merge [options] -o <out.bam> [options] <in1.bam> ... <inN.bam>");
+    if args.len() == 1 {
+        usage();
+        return 0;
+    }
+    let p = match getopt_long(args, "h:nNru1R:o:f@:l:cps:b:O:t:XL:", &longs) {
+        Ok(p) => p,
+        Err(_) => {
+            usage();
+            return 1;
+        }
+    };
+    let mut fnout: Option<String> = None;
+    let mut order = Order::Coordinate;
+    let mut natural = true;
+    let (mut merge_rg, mut merge_pg, mut force, mut uncomp) = (false, false, false, false);
+    let mut level: i64 = -1;
+    let mut no_pg = false;
+    let mut nthreads = 0usize;
+    let mut seed: i64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    for (c, a) in p.opts {
+        let a = a.unwrap_or_default();
+        match c {
+            c if c == b'o' as i32 => fnout = Some(String::from_utf8_lossy(&a).into_owned()),
+            c if c == b'N' as i32 => {
+                natural = false;
+                order = Order::QueryName { natural };
+            }
+            c if c == b'n' as i32 => order = Order::QueryName { natural },
+            c if c == b'f' as i32 => force = true,
+            c if c == b'1' as i32 => level = 1,
+            c if c == b'u' as i32 => {
+                uncomp = true;
+                level = 0;
+            }
+            c if c == b'l' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
+                Some(v) => level = v,
+                None => {
+                    eprintln!("Invalid compression level");
+                    return 1;
+                }
+            },
+            c if c == b'c' as i32 => merge_rg = true,
+            c if c == b'p' as i32 => merge_pg = true,
+            c if c == b's' as i32 => {
+                let (v, n) = strtol(&a, 10);
+                if n == 0 || n != a.len() {
+                    eprintln!("Invalid random seed");
+                    return 1;
+                }
+                seed = v;
+            }
+            1 => no_pg = true,
+            c if c == b'@' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
+                Some(v) => nthreads = v.max(0) as usize,
+                None => {
+                    eprintln!("Invalid threads value.");
+                    return 1;
+                }
+            },
+            _ => {
+                eprintln!("samtools merge: option not supported by this port");
+                return 1;
+            }
+        }
+    }
+    if let Order::QueryName { .. } = order {
+        order = Order::QueryName { natural };
+    }
+    let mut operands: Vec<String> = p.operands.iter().map(|v| String::from_utf8_lossy(v).into_owned()).collect();
+    if fnout.is_none() && !operands.is_empty() {
+        fnout = Some(operands.remove(0));
+    }
+    let Some(fnout) = fnout else {
+        eprintln!("samtools merge: You must at least specify the output file");
+        usage();
+        return 1;
+    };
+    let arg_list = crate::arg_list();
+    let mut rng = Rand48::new(seed);
+    if !force && fnout != "-" && std::fs::metadata(&fnout).map(|m| m.is_file()).unwrap_or(false) {
+        eprintln!("[bam_merge] File '{fnout}' exists. Please apply '-f' to overwrite. Abort.");
+        return 1;
+    }
+    if operands.is_empty() {
+        eprintln!("samtools merge: You must specify at least one (and usually two or more) input files");
+        usage();
+        return 1;
+    }
+    let n = operands.len();
+    let mut merged = Merged {
+        hdr: Header::empty(),
+        out_rg: Vec::new(),
+        out_pg: Vec::new(),
+        out_co: Vec::new(),
+        rg_ids: HashSet::new(),
+        pg_ids: HashSet::new(),
+        have_hd: false,
+    };
+    let mut readers = Vec::with_capacity(n);
+    let mut hdrs = Vec::with_capacity(n);
+    let mut trans = Vec::with_capacity(n);
+    let mut resetorder = false;
+    for f in &operands {
+        let src = match open_src(f) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("samtools merge: fail to open \"{f}\": {e}");
+                return 1;
+            }
+        };
+        // samtools decompresses merge inputs on the calling thread; with -@ the port also reads them
+        // with the multithreaded reader (same records, faster).
+        let mut rd = Bgzf::new(src, if uncomp { 0 } else { nthreads });
+        let mut hin = match Header::read(&mut rd) {
+            Ok(h) => h,
+            Err(_) => {
+                eprintln!("samtools merge: failed to read header from \"{f}\"");
+                return 1;
+            }
+        };
+        let t = match trans_tbl_init(&mut merged, &mut hin, merge_rg, merge_pg, &mut rng) {
+            Ok(t) => t,
+            Err(_) => return 1,
+        };
+        if t.lost_coord_sort && order == Order::Coordinate {
+            eprintln!("[bam_merge_core] Order of targets in file {f} caused coordinate sort to be lost");
+            resetorder = true;
+        }
+        trans.push(t);
+        hdrs.push(hin);
+        readers.push(rd);
+    }
+    if !merged.have_hd {
+        eprintln!("[W::bam_merge_core2] No @HD tag found.");
+    }
+    // finish_merged_header
+    {
+        let h = &mut merged.hdr;
+        if resetorder && merged.have_hd {
+            let Ok(hr) = h.hrecs_mut() else { return 1 };
+            if let Some(hd) = hr.find_type_id(b"HD", None, b"") {
+                hr.remove_key(hd, b"SS");
+                hr.remove_key(hd, b"GO");
+                hr.vupdate(hd, &[(b"SO", b"unsorted")]);
+            }
+        }
+        let (rg, pg, co) = (std::mem::take(&mut merged.out_rg), std::mem::take(&mut merged.out_pg), std::mem::take(&mut merged.out_co));
+        if add_lines(h, &rg).is_err() || add_lines(h, &pg).is_err() || add_lines(h, &co).is_err() {
+            return 1;
+        }
+    }
+    let mut hout = merged.hdr;
+    // First record of each file.
+    let mut heads: Vec<Option<Record>> = Vec::with_capacity(n);
+    let mut idx = 0u64;
+    let mut hidx: Vec<u64> = vec![0; n];
+    for i in 0..n {
+        let mut b = Record::default();
+        match sam_read1(&mut readers[i], &hdrs[i], &mut b) {
+            Ok(true) => {
+                bam_translate(&mut b, &mut trans[i]);
+                hidx[i] = idx;
+                idx += 1;
+                heads.push(Some(b));
+            }
+            Ok(false) => heads.push(None),
+            Err(_) => {
+                eprintln!("samtools merge: failed to read first record from \"{}\"", operands[i]);
+                return 1;
+            }
+        }
+    }
+    let lvl = if level >= 0 { Some(level.min(9) as u8) } else { None };
+    let threads = if uncomp { 0 } else { nthreads };
+    let mut sink = match Sink::open(&fnout, lvl, threads) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("samtools merge: failed to create \"{fnout}\": {e}");
+            return 1;
+        }
+    };
+    if !no_pg && hout.add_pg_line(Some(&arg_list)).is_err() {
+        eprintln!("samtools merge: failed to add PG line to the header of \"{fnout}\"");
+        return 1;
+    }
+    if sink.header(&hout).is_err() {
+        eprintln!("samtools merge: failed to write header to \"{fnout}\"");
+        return 1;
+    }
+    // Heap merge: smallest (key, file, record index) first.
+    loop {
+        let mut best: Option<usize> = None;
+        for i in 0..n {
+            let Some(b) = &heads[i] else { continue };
+            best = match best {
+                None => Some(i),
+                Some(j) => {
+                    let bj = heads[j].as_ref().unwrap();
+                    let c = heap_cmp(order, b, bj).then(i.cmp(&j)).then(hidx[i].cmp(&hidx[j]));
+                    if c == Ordering::Less { Some(i) } else { Some(j) }
+                }
+            };
+        }
+        let Some(i) = best else { break };
+        let b = heads[i].as_mut().unwrap();
+        if sink.write(&hout, b).is_err() {
+            eprintln!("samtools merge: failed writing to \"{fnout}\"");
+            let _ = sink.close();
+            return 1;
+        }
+        match sam_read1(&mut readers[i], &hdrs[i], b) {
+            Ok(true) => {
+                bam_translate(b, &mut trans[i]);
+                hidx[i] = idx;
+                idx += 1;
+            }
+            Ok(false) => heads[i] = None,
+            Err(_) => {
+                eprintln!("samtools merge: \"{}\" is truncated", operands[i]);
+                let _ = sink.close();
+                return 1;
+            }
+        }
+    }
+    hout.hrecs.as_ref();
+    if sink.close().is_err() {
+        eprintln!("samtools merge: error closing output file \"{fnout}\"");
+        return 1;
+    }
+    0
+}

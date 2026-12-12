@@ -1,0 +1,737 @@
+//! samtools faidx (faidx.c) over htslib faidx.c: fai_build_core (the FASTA/FASTQ state machine
+//! and its line rules), fai_save, the .gzi of a BGZF FASTA (bgzf_index_dump), fai_read,
+//! fai_get_val/fai_retrieve, reverse complement and line wrapping.
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+
+use crate::getopt::{getopt_long, lo, strtol, HasArg::*};
+use crate::hts::{Compression, detect_path};
+use crate::out::open_out;
+use crate::region::{HTS_POS_MAX, parse_region_with};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fmt {
+    None,
+    Fasta,
+    Fastq,
+}
+
+#[derive(Clone)]
+struct Ent {
+    id: usize,
+    len: u64,
+    line_blen: u64,
+    line_extra: u32,
+    seq_offset: u64,
+    qual_offset: u64,
+}
+
+struct Fai {
+    names: Vec<Vec<u8>>,
+    hash: HashMap<Vec<u8>, Ent>,
+    format: Fmt,
+}
+
+impl Fai {
+    fn new() -> Self {
+        Fai { names: Vec::new(), hash: HashMap::new(), format: Fmt::None }
+    }
+
+    /// fai_insert_index
+    fn insert(&mut self, name: &[u8], len: u64, line_len: u64, line_blen: u64, seq_offset: u64, qual_offset: u64) -> Result<(), ()> {
+        let max = HTS_POS_MAX as u64;
+        if line_len > max || line_blen > max {
+            eprintln!("[E::fai_insert_index] Malformed line: length out of bounds");
+            return Err(());
+        }
+        if line_len < line_blen {
+            eprintln!("[E::fai_insert_index] Malformed line: width ({line_len}) less than base count ({line_blen})");
+            return Err(());
+        }
+        if line_len - line_blen > u32::MAX as u64 {
+            eprintln!("[E::fai_insert_index] Malformed line: difference between width and base count too large");
+            return Err(());
+        }
+        if self.hash.contains_key(name) {
+            eprintln!(
+                "[W::fai_insert_index] Ignoring duplicate sequence \"{}\" at byte offset {seq_offset}",
+                String::from_utf8_lossy(name)
+            );
+            return Ok(());
+        }
+        let e = Ent { id: self.names.len(), len, line_blen, line_extra: (line_len - line_blen) as u32, seq_offset, qual_offset };
+        self.names.push(name.to_vec());
+        self.hash.insert(name.to_vec(), e);
+        Ok(())
+    }
+
+    /// fai_save
+    fn save(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        for n in &self.names {
+            let x = &self.hash[n];
+            o.extend_from_slice(n);
+            let tail = if self.format == Fmt::Fasta {
+                format!("\t{}\t{}\t{}\t{}\n", x.len, x.seq_offset, x.line_blen, x.line_blen + x.line_extra as u64)
+            } else {
+                format!(
+                    "\t{}\t{}\t{}\t{}\t{}\n",
+                    x.len,
+                    x.seq_offset,
+                    x.line_blen,
+                    x.line_blen + x.line_extra as u64,
+                    x.qual_offset
+                )
+            };
+            o.extend_from_slice(tail.as_bytes());
+        }
+        o
+    }
+}
+
+#[inline]
+fn isgraph(c: u8) -> bool {
+    c > b' ' && c <= b'~'
+}
+#[inline]
+fn isspace(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// fai_build_core over the (uncompressed) bytes.
+fn build_core(d: &[u8]) -> Result<Fai, ()> {
+    let mut idx = Fai::new();
+    let mut p = 0usize;
+    let getc = |p: &mut usize| -> i32 {
+        if *p < d.len() {
+            *p += 1;
+            d[*p - 1] as i32
+        } else {
+            -1
+        }
+    };
+    #[derive(PartialEq)]
+    enum St {
+        Out,
+        Name,
+        Seq,
+        SeqEnd,
+        Qual,
+    }
+    let mut state = St::Out;
+    let mut read_done = false;
+    let mut line_num = 1u64;
+    let mut name: Vec<u8> = Vec::new();
+    let (mut seq_offset, mut qual_offset, mut seq_len, mut qual_len) = (0u64, 0u64, 0u64, 0u64);
+    let (mut char_len, mut cl, mut line_len, mut ll) = (0u64, 0u64, 0u64, 0u64);
+    let fail = |m: String| -> Result<Fai, ()> {
+        eprintln!("[E::fai_build_core] {m}");
+        Err(())
+    };
+    loop {
+        let mut c = getc(&mut p);
+        if c < 0 {
+            break;
+        }
+        match state {
+            St::Out => match c as u8 {
+                b'>' => {
+                    if idx.format == Fmt::Fastq {
+                        return fail(format!("Found '>' in a FASTQ file, error at line {line_num}"));
+                    }
+                    idx.format = Fmt::Fasta;
+                    state = St::Name;
+                }
+                b'@' => {
+                    if idx.format == Fmt::Fasta {
+                        return fail(format!("Found '@' in a FASTA file, error at line {line_num}"));
+                    }
+                    idx.format = Fmt::Fastq;
+                    state = St::Name;
+                }
+                b'\r' => {
+                    if getc(&mut p) == b'\n' as i32 {
+                        line_num += 1;
+                    } else {
+                        return fail(format!("Format error, carriage return not followed by new line at line {line_num}"));
+                    }
+                }
+                b'\n' => line_num += 1,
+                _ => return fail(format!("Format error, unexpected character at line {line_num}")),
+            },
+            St::Name => {
+                if read_done {
+                    idx.insert(&name, seq_len, line_len, char_len, seq_offset, qual_offset)?;
+                    read_done = false;
+                }
+                name.clear();
+                loop {
+                    let ch = c as u8;
+                    if !isspace(ch) {
+                        name.push(ch);
+                    } else if !name.is_empty() || ch == b'\n' {
+                        break;
+                    }
+                    c = getc(&mut p);
+                    if c < 0 {
+                        break;
+                    }
+                }
+                if c < 0 {
+                    return fail(format!("The last entry '{}' has no sequence at line {line_num}", String::from_utf8_lossy(&name)));
+                }
+                if c != b'\n' as i32 {
+                    loop {
+                        c = getc(&mut p);
+                        if c < 0 || c == b'\n' as i32 {
+                            break;
+                        }
+                    }
+                }
+                state = St::Seq;
+                seq_len = 0;
+                qual_len = 0;
+                char_len = 0;
+                line_len = 0;
+                seq_offset = p as u64;
+                line_num += 1;
+            }
+            St::Seq => {
+                if idx.format == Fmt::Fasta {
+                    if c == b'\n' as i32 {
+                        state = St::Out;
+                        line_num += 1;
+                        continue;
+                    } else if c == b'>' as i32 {
+                        state = St::Name;
+                        continue;
+                    }
+                } else if idx.format == Fmt::Fastq {
+                    if c == b'+' as i32 {
+                        state = St::Qual;
+                        loop {
+                            c = getc(&mut p);
+                            if c < 0 || c == b'\n' as i32 {
+                                break;
+                            }
+                        }
+                        qual_offset = p as u64;
+                        line_num += 1;
+                        continue;
+                    } else if c == b'\n' as i32 {
+                        return fail(format!("Inlined empty line is not allowed in sequence at line {line_num}"));
+                    }
+                }
+                ll = 0;
+                cl = 0;
+                if idx.format == Fmt::Fasta {
+                    read_done = true;
+                }
+                loop {
+                    ll += 1;
+                    if isgraph(c as u8) {
+                        cl += 1;
+                    }
+                    c = getc(&mut p);
+                    if c < 0 || c == b'\n' as i32 {
+                        break;
+                    }
+                }
+                ll += 1;
+                seq_len += cl;
+                if line_len == 0 {
+                    line_len = ll;
+                    char_len = cl;
+                } else if line_len > ll {
+                    state = if idx.format == Fmt::Fasta { St::Out } else { St::SeqEnd };
+                } else if line_len < ll {
+                    return fail(format!(
+                        "Different line length in sequence '{}' at line {line_num}",
+                        String::from_utf8_lossy(&name)
+                    ));
+                }
+                line_num += 1;
+            }
+            St::SeqEnd => {
+                if c == b'+' as i32 {
+                    state = St::Qual;
+                    loop {
+                        c = getc(&mut p);
+                        if c < 0 || c == b'\n' as i32 {
+                            break;
+                        }
+                    }
+                    qual_offset = p as u64;
+                    line_num += 1;
+                } else {
+                    return fail(format!("Format error, expecting '+', got '{}' at line {line_num}", c as u8 as char));
+                }
+            }
+            St::Qual => {
+                if c == b'\n' as i32 {
+                    if !read_done {
+                        return fail(format!("Inlined empty line is not allowed in quality at line {line_num}"));
+                    }
+                    state = St::Out;
+                    line_num += 1;
+                    continue;
+                } else if c == b'@' as i32 && read_done {
+                    state = St::Name;
+                    continue;
+                }
+                ll = 0;
+                cl = 0;
+                loop {
+                    ll += 1;
+                    if isgraph(c as u8) {
+                        cl += 1;
+                    }
+                    c = getc(&mut p);
+                    if c < 0 || c == b'\n' as i32 {
+                        break;
+                    }
+                }
+                ll += 1;
+                qual_len += cl;
+                if line_len < ll {
+                    return fail(format!("Quality line length too long at line {line_num}"));
+                } else if qual_len == seq_len {
+                    read_done = true;
+                } else if qual_len > seq_len {
+                    return fail(format!("Quality length longer than sequence at line {line_num}"));
+                } else if line_len > ll {
+                    return fail(format!("Quality line length too short at line {line_num}"));
+                }
+                line_num += 1;
+            }
+        }
+    }
+    let _ = (ll, cl);
+    if read_done {
+        idx.insert(&name, seq_len, line_len, char_len, seq_offset, qual_offset)?;
+    } else {
+        return fail(format!("File truncated at line {line_num}"));
+    }
+    Ok(idx)
+}
+
+/// The FASTA bytes as htslib's bgzf reader yields them, and for BGZF the (compressed,
+/// uncompressed) start of every non-empty block.
+fn load_bytes(path: &str) -> Result<(Vec<u8>, Option<Vec<(u64, u64)>>), String> {
+    let (_, comp) = detect_path(path).map_err(|e| e.to_string())?;
+    match comp {
+        Compression::None => std::fs::read(path).map(|d| (d, None)).map_err(|e| e.to_string()),
+        Compression::Gzip => Err("Cannot index files compressed with gzip, please use bgzip".into()),
+        Compression::Bgzf => {
+            let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let mut r = noodles_bgzf::io::Reader::new(f);
+            let mut data = Vec::new();
+            let mut offs = Vec::new();
+            loop {
+                let buf = r.fill_buf().map_err(|e| e.to_string())?;
+                if buf.is_empty() {
+                    break;
+                }
+                let n = buf.len();
+                let caddr = r.virtual_position().compressed();
+                offs.push((caddr, data.len() as u64));
+                data.extend_from_slice(r.fill_buf().map_err(|e| e.to_string())?);
+                r.consume(n);
+            }
+            Ok((data, Some(offs)))
+        }
+    }
+}
+
+/// bgzf_index_dump: entry count, then (compressed, uncompressed) for every block but the first.
+/// findings/noodles-bgzf-no-gzi-builder.md: noodles-bgzf cannot build a .gzi itself.
+fn gzi_bytes(offs: &[(u64, u64)]) -> Vec<u8> {
+    let mut o = Vec::new();
+    let n = offs.len().saturating_sub(1) as u64;
+    o.extend_from_slice(&n.to_le_bytes());
+    for &(c, u) in offs.iter().skip(1) {
+        o.extend_from_slice(&c.to_le_bytes());
+        o.extend_from_slice(&u.to_le_bytes());
+    }
+    o
+}
+
+/// fai_build3: writes the .fai (and .gzi for BGZF input).
+fn build3(path: &str, fnfai: Option<&str>, fngzi: Option<&str>) -> Result<(), ()> {
+    let (data, offs) = match load_bytes(path) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("[E::fai_build3_core] {e}");
+            return Err(());
+        }
+    };
+    let fai = build_core(&data)?;
+    let fai_path = fnfai.map(|s| s.to_string()).unwrap_or_else(|| format!("{path}.fai"));
+    let gzi_path = fngzi.map(|s| s.to_string()).unwrap_or_else(|| format!("{path}.gzi"));
+    if let Some(offs) = &offs
+        && std::fs::write(&gzi_path, gzi_bytes(offs)).is_err()
+    {
+        eprintln!("[E::fai_build3_core] Failed to make bgzf index {gzi_path}");
+        return Err(());
+    }
+    if std::fs::write(&fai_path, fai.save()).is_err() {
+        eprintln!("[E::fai_build3_core] Failed to write FASTA index {fai_path}");
+        return Err(());
+    }
+    Ok(())
+}
+
+/// fai_read
+fn fai_read(data: &[u8]) -> Result<Fai, ()> {
+    let mut fai = Fai::new();
+    fai.format = Fmt::Fasta;
+    for line in data.split_inclusive(|&c| c == b'\n') {
+        let p = line.iter().position(|&c| c == 0 || isspace(c)).unwrap_or(line.len());
+        let name = &line[..p];
+        let rest = if p < line.len() { &line[p + 1..] } else { &[][..] };
+        let rest = match rest.iter().position(|&c| c == 0) {
+            Some(z) => &rest[..z],
+            None => rest,
+        };
+        // sscanf("%llu%llu%llu%llu")
+        let mut vals = [0u64; 4];
+        let mut i = 0;
+        let mut n = 0;
+        while n < 4 {
+            while i < rest.len() && isspace(rest[i]) {
+                i += 1;
+            }
+            let (v, k) = strtol(&rest[i..], 10);
+            if k == 0 {
+                break;
+            }
+            vals[n] = v as u64;
+            i += k;
+            n += 1;
+        }
+        if n != 4 {
+            eprintln!("[E::fai_read] Could not understand FASTA index line");
+            return Err(());
+        }
+        let [len, seq_offset, line_blen, line_len] = vals;
+        fai.insert(name, len, line_len, line_blen, seq_offset, 0)?;
+    }
+    Ok(fai)
+}
+
+static COMP_BASE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = i as u8;
+        i += 1;
+    }
+    let from = b"ABCDGHKMNRSTUVWYabcdghkmnrstuvwy";
+    let to = b"TVGHCDMKNYSAABWRtvghcdmknysaabwr";
+    let mut j = 0;
+    while j < from.len() {
+        t[from[j] as usize] = to[j];
+        j += 1;
+    }
+    t
+};
+
+pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
+    let longs = [
+        lo("output", Required, b'o' as i32),
+        lo("help", No, b'h' as i32),
+        lo("length", Required, b'n' as i32),
+        lo("continue", No, b'c' as i32),
+        lo("region-file", Required, b'r' as i32),
+        lo("fastq", No, b'f' as i32),
+        lo("reverse-complement", No, b'i' as i32),
+        lo("mark-strand", Required, 1000),
+        lo("fai-idx", Required, 1001),
+        lo("gzi-idx", Required, 1002),
+        lo("threads", Required, b'@' as i32),
+    ];
+    let usage = |to_err: bool| {
+        let m = "Usage: samtools faidx <file.fa|file.fa.gz> [<reg> [...]]";
+        if to_err { eprintln!("{m}") } else { println!("{m}") }
+    };
+    let p = match getopt_long(args, "ho:n:cr:fi@:", &longs) {
+        Ok(p) => p,
+        Err(_) => {
+            usage(true);
+            return 1;
+        }
+    };
+    let mut line_len: i64 = -60;
+    let mut ignore = false;
+    let mut rev = false;
+    let mut pos_name: Vec<u8> = Vec::new();
+    let mut neg_name: Vec<u8> = b"/rc".to_vec();
+    let mut fai_name: Option<String> = None;
+    let mut gzi_name: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut region_file: Option<String> = None;
+    for (c, a) in p.opts {
+        let a = a.unwrap_or_default();
+        let s = String::from_utf8_lossy(&a).into_owned();
+        match c {
+            c if c == b'o' as i32 => output = Some(s),
+            c if c == b'n' as i32 => {
+                line_len = strtol(&a, 10).0;
+                if line_len < 0 {
+                    eprintln!("[faidx] bad line length '{s}', using default:60");
+                    line_len = 60;
+                }
+            }
+            c if c == b'c' as i32 => ignore = true,
+            c if c == b'r' as i32 => region_file = Some(s),
+            c if c == b'i' as i32 => rev = true,
+            c if c == b'h' as i32 => {
+                usage(false);
+                return 0;
+            }
+            c if c == b'@' as i32 => {}
+            1000 => match a.as_slice() {
+                b"no" => {
+                    pos_name.clear();
+                    neg_name.clear();
+                }
+                b"sign" => {
+                    pos_name = b"(+)".to_vec();
+                    neg_name = b"(-)".to_vec();
+                }
+                b"rc" => {
+                    pos_name.clear();
+                    neg_name = b"/rc".to_vec();
+                }
+                x if x.starts_with(b"custom,") => {
+                    let r = &x[7..];
+                    let comma = r.iter().position(|&c| c == b',').unwrap_or(r.len());
+                    pos_name = r[..comma].to_vec();
+                    neg_name = if comma < r.len() { r[comma + 1..].to_vec() } else { Vec::new() };
+                }
+                _ => {
+                    eprintln!("[faidx] Unknown --mark-strand option \"{s}\"");
+                    usage(true);
+                    return 1;
+                }
+            },
+            1001 => fai_name = Some(s),
+            1002 => gzi_name = Some(s),
+            _ => {
+                eprintln!("samtools faidx: option not supported by this port");
+                return 1;
+            }
+        }
+    }
+    if p.operands.is_empty() {
+        usage(false);
+        return 0;
+    }
+    let fasta = String::from_utf8_lossy(&p.operands[0]).into_owned();
+    if p.operands.len() == 1 && region_file.is_none() {
+        if output.is_some() && fai_name.is_none() {
+            fai_name = output.clone();
+        }
+        if build3(&fasta, fai_name.as_deref(), gzi_name.as_deref()).is_err() {
+            match &fai_name {
+                Some(f) => eprint!("[faidx] Could not build fai index {f}"),
+                None => eprint!("[faidx] Could not build fai index {fasta}.fai"),
+            }
+            match &gzi_name {
+                Some(g) => eprintln!(" or compressed index {g}"),
+                None => eprintln!(),
+            }
+            return 1;
+        }
+        return 0;
+    }
+    // fai_load3_format(fn, fai_name, gzi_name, FAI_CREATE, FAI_FASTA)
+    let fai_path = fai_name.clone().unwrap_or_else(|| format!("{fasta}.fai"));
+    let gzi_path = gzi_name.clone().unwrap_or_else(|| format!("{fasta}.gzi"));
+    let load_fail = || {
+        eprintln!("[faidx] Could not load fai index {fai_path}");
+        1
+    };
+    let comp = match detect_path(&fasta) {
+        Ok((_, c)) => c,
+        Err(_) => return load_fail(),
+    };
+    let need_build = !std::path::Path::new(&fai_path).exists()
+        || (comp == Compression::Bgzf && !std::path::Path::new(&gzi_path).exists());
+    if need_build && build3(&fasta, Some(&fai_path), Some(&gzi_path)).is_err() {
+        return load_fail();
+    }
+    let Ok(fai_data) = std::fs::read(&fai_path) else { return load_fail() };
+    let Ok(fai) = fai_read(&fai_data) else { return load_fail() };
+    let data = match load_bytes(&fasta) {
+        Ok((d, _)) => d,
+        Err(_) => return load_fail(),
+    };
+    if output.is_some() {
+        eprintln!("samtools faidx: -o with regions is not supported by this port");
+        return 1;
+    }
+    let mut out = Vec::new();
+    let mut regions: Vec<Vec<u8>> = Vec::new();
+    let mut status = 0;
+    if let Some(rf) = &region_file {
+        match std::fs::read(rf) {
+            Ok(d) => {
+                for l in d.split(|&c| c == b'\n') {
+                    regions.push(l.to_vec());
+                }
+                if d.ends_with(b"\n") {
+                    regions.pop();
+                }
+            }
+            Err(_) => {
+                eprintln!("[faidx] Failed to open \"{rf}\" for reading.");
+                status = 1;
+            }
+        }
+    }
+    if status == 0 {
+        regions.extend(p.operands[1..].iter().cloned());
+        for name in &regions {
+            if write_output(&fai, &data, &mut out, name, ignore, line_len, rev, &pos_name, &neg_name).is_err() {
+                status = 1;
+                break;
+            }
+        }
+    }
+    let mut w = open_out(None).unwrap();
+    if w.write_all(&out).and_then(|_| w.flush()).is_err() {
+        return 1;
+    }
+    status
+}
+
+/// fai_get_val: Ok((entry, beg, end)) or Err(len) with -2 when the region does not parse.
+fn get_val(fai: &Fai, s: &[u8]) -> Result<(Ent, i64, i64), i64> {
+    let mut lookup = |n: &[u8]| fai.hash.get(n).map(|e| e.id as i32).unwrap_or(-1);
+    let Some((id, mut beg, mut end)) = parse_region_with(s, &mut lookup) else {
+        eprintln!("[W::fai_get_val] Reference {} not found in FASTA file, returning empty sequence", String::from_utf8_lossy(s));
+        return Err(-2);
+    };
+    let e = fai.hash[&fai.names[id as usize]].clone();
+    let len = e.len as i64;
+    if beg >= len {
+        beg = len;
+    }
+    if end >= len {
+        end = len;
+    }
+    if beg > end {
+        beg = end;
+    }
+    Ok((e, beg, end))
+}
+
+/// fai_retrieve over the uncompressed bytes.
+fn retrieve(data: &[u8], v: &Ent, offset: u64, beg: i64, end: i64) -> Result<Vec<u8>, ()> {
+    if v.line_blen == 0 {
+        eprintln!("[E::fai_retrieve] Invalid line length in index: {}", v.line_blen);
+        return Err(());
+    }
+    let blen = v.line_blen as i64;
+    let line_len = blen + v.line_extra as i64;
+    let mut pos = (offset as i64 + beg / blen * line_len + beg % blen) as usize;
+    let mut read = |n: i64, out: &mut Vec<u8>| -> bool {
+        let n = n as usize;
+        let avail = data.len().saturating_sub(pos).min(n);
+        out.extend_from_slice(&data[pos.min(data.len())..pos.min(data.len()) + avail]);
+        pos += avail;
+        avail == n
+    };
+    let mut out = Vec::with_capacity((end - beg) as usize + 2);
+    let mut remaining = end - beg;
+    let firstline_blen = blen - beg % blen;
+    let err = || {
+        eprintln!("[E::fai_retrieve] Failed to retrieve block: unexpected end of file");
+        Err(())
+    };
+    if remaining <= firstline_blen {
+        if !read(remaining, &mut out) {
+            return err();
+        }
+        return Ok(out);
+    }
+    let firstline_len = line_len - beg % blen;
+    if !read(firstline_len, &mut out) {
+        return err();
+    }
+    out.truncate(firstline_blen as usize);
+    remaining -= firstline_blen;
+    while remaining > blen {
+        let keep = out.len();
+        if !read(line_len, &mut out) {
+            return err();
+        }
+        out.truncate(keep + blen as usize);
+        remaining -= blen;
+    }
+    if remaining > 0 && !read(remaining, &mut out) {
+        return err();
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_output(
+    fai: &Fai,
+    data: &[u8],
+    out: &mut Vec<u8>,
+    name: &[u8],
+    ignore: bool,
+    length: i64,
+    rev: bool,
+    pos_name: &[u8],
+    neg_name: &[u8],
+) -> Result<(), ()> {
+    let mut wrap = length;
+    if wrap < 0 {
+        wrap = match get_val(fai, name) {
+            Ok((e, _, _)) => e.line_blen as i64,
+            Err(_) => -1,
+        };
+    }
+    if wrap <= 0 {
+        wrap = HTS_POS_MAX;
+    }
+    let (mut seq, seq_len): (Vec<u8>, i64) = match get_val(fai, name) {
+        Ok((e, beg, end)) => match retrieve(data, &e, e.seq_offset, beg, end) {
+            Ok(s) => {
+                let l = s.len() as i64;
+                (s, l)
+            }
+            Err(()) => (Vec::new(), -1),
+        },
+        Err(l) => (Vec::new(), l),
+    };
+    if rev && seq_len > 0 {
+        seq.reverse();
+        for c in seq.iter_mut() {
+            *c = COMP_BASE[*c as usize];
+        }
+    }
+    out.push(b'>');
+    out.extend_from_slice(name);
+    out.extend_from_slice(if rev { neg_name } else { pos_name });
+    out.push(b'\n');
+    let sname = String::from_utf8_lossy(name);
+    if seq_len < 0 {
+        eprintln!("[faidx] Failed to fetch sequence in {sname}");
+        return if ignore && seq_len == -2 { Ok(()) } else { Err(()) };
+    } else if seq_len == 0 {
+        eprintln!("[faidx] Zero length sequence: {sname}");
+    }
+    let mut i = 0i64;
+    while i < seq_len {
+        let l = if i + wrap < seq_len { wrap } else { seq_len - i };
+        out.extend_from_slice(&seq[i as usize..(i + l) as usize]);
+        out.push(b'\n');
+        i += wrap;
+    }
+    Ok(())
+}

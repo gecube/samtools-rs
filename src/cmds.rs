@@ -249,7 +249,7 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
         }
     }
     let mut w = open_out(None).unwrap();
-    if w.write_all(o.as_bytes()).is_err() {
+    if w.write_all(o.as_bytes()).and_then(|_| w.flush()).is_err() {
         return 1;
     }
     0
@@ -355,7 +355,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
         }
     }
     let mut w = open_out(None).unwrap();
-    if w.write_all(&o).is_err() {
+    if w.write_all(&o).and_then(|_| w.flush()).is_err() {
         return 1;
     }
     0

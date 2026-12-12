@@ -69,10 +69,13 @@ impl Write for RawStdout {
     }
 }
 
+/// Output file or stdout, buffered so that BGZF frames (header, data, trailer) do not each cost a
+/// write call. Buffers are flushed when the writer is dropped or flushed.
 pub fn open_out(path: Option<&str>) -> io::Result<Box<dyn Write + Send>> {
+    const CAP: usize = 1 << 18;
     match path {
-        None | Some("-") => Ok(Box::new(RawStdout::new())),
-        Some(p) => Ok(Box::new(File::create(p)?)),
+        None | Some("-") => Ok(Box::new(io::BufWriter::with_capacity(CAP, RawStdout::new()))),
+        Some(p) => Ok(Box::new(io::BufWriter::with_capacity(CAP, File::create(p)?))),
     }
 }
 

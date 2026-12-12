@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use crate::bam::{Header, ReadErr, Record, skip_aux};
+use crate::expr::Filter;
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, longopt, parse_int};
 use crate::hts::{Bgzf, open_src};
 use crate::index::Index;
@@ -25,6 +26,9 @@ struct Settings {
     remove_flag: u16,
     is_count: bool,
     count: i64,
+    /// -N: read names and whether they are excluded (file given as ^FILE).
+    rnhash: Option<(HashSet<Vec<u8>>, bool)>,
+    filter: Option<Filter>,
 }
 
 /// bam_str2flag
@@ -126,7 +130,32 @@ impl Out {
     }
 }
 
-fn process_aln(s: &Settings, b: &Record) -> bool {
+/// populate_lookup_from_file: whitespace-separated tokens (fscanf "%1023s").
+fn read_name_list(fname: &str, set: &mut HashSet<Vec<u8>>) -> Result<(), ()> {
+    let data = match std::fs::read(fname) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("samtools view: failed to open \"{fname}\" for reading: {e}");
+            return Err(());
+        }
+    };
+    for tok in data.split(|c| matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')) {
+        for piece in tok.chunks(1023) {
+            if !piece.is_empty() {
+                set.insert(piece.to_vec());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// process_aln: Ok(true) keep, Ok(false) filtered out, Err on a filter error.
+fn process_aln(s: &mut Settings, h: &mut Header, b: &Record) -> Result<bool, ()> {
+    if let Some(f) = s.filter.as_mut()
+        && !f.passes(h, b)?
+    {
+        return Ok(false);
+    }
     if s.min_qlen > 0 {
         let mut qlen = 0i64;
         for k in 0..b.n_cigar as usize {
@@ -137,19 +166,29 @@ fn process_aln(s: &Settings, b: &Record) -> bool {
             }
         }
         if qlen < s.min_qlen {
-            return false;
+            return Ok(false);
         }
     }
     if (b.qual as i64) < s.min_mapq || (b.flag & s.flag_on) != s.flag_on || (b.flag & s.flag_off) != 0 {
-        return false;
+        return Ok(false);
     }
     if s.flag_alloff != 0 && (b.flag & s.flag_alloff) == s.flag_alloff {
-        return false;
+        return Ok(false);
     }
     if s.flag_anyon != 0 && (b.flag & s.flag_anyon) == 0 {
-        return false;
+        return Ok(false);
     }
-    true
+    if let Some((set, discard)) = &s.rnhash {
+        let q = &b.data[..b.qname_len()];
+        let q = match q.iter().position(|&c| c == 0) {
+            Some(p) => &q[..p],
+            None => q,
+        };
+        if !set.contains(q) != *discard {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// adjust_tags: --keep-tag / -x. Err on malformed aux.
@@ -183,10 +222,18 @@ fn adjust_tags(s: &Settings, b: &mut Record) -> Result<(), ()> {
     Ok(())
 }
 
-/// process_one_record: Err(()) stops the run.
+/// Why process_one_record returned -1: a write error also sets the exit status; other failures
+/// (filter, tag editing) only stop the current loop.
+#[derive(PartialEq)]
+enum Stop {
+    Other,
+    Write,
+}
+
+/// process_one_record
 #[inline]
-fn process_one(s: &mut Settings, h: &Header, b: &mut Record, out: &mut Out) -> Result<(), ()> {
-    if process_aln(s, b) {
+fn process_one(s: &mut Settings, h: &mut Header, b: &mut Record, out: &mut Out) -> Result<(), Stop> {
+    if process_aln(s, h, b).map_err(|_| Stop::Other)? {
         if !s.is_count {
             if s.add_flag != 0 {
                 b.flag |= s.add_flag;
@@ -194,10 +241,10 @@ fn process_one(s: &mut Settings, h: &Header, b: &mut Record, out: &mut Out) -> R
             if s.remove_flag != 0 {
                 b.flag &= !s.remove_flag;
             }
-            adjust_tags(s, b)?;
+            adjust_tags(s, b).map_err(|_| Stop::Other)?;
             if out.write(h, b).is_err() {
                 eprintln!("samtools view: writing to standard output failed");
-                return Err(());
+                return Err(Stop::Write);
             }
         }
         s.count += 1;
@@ -274,7 +321,10 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         remove_flag: 0,
         is_count: false,
         count: 0,
+        rnhash: None,
+        filter: None,
     };
+    let mut no_pg = false;
     let mut is_header = false;
     let mut is_header_only = false;
     let mut out_format: u8 = 0;
@@ -358,7 +408,23 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                     return usage_err();
                 }
             }
-            c if c == longopt(b'P') => {}
+            c if c == longopt(b'P') => no_pg = true,
+            c if c == b'N' as i32 => {
+                let discard = a.first() == Some(&b'^');
+                if let Some((_, d)) = &s.rnhash
+                    && *d != discard
+                {
+                    eprintln!("samtools view: cannot mix include and exclude read-name files in the same command line");
+                    return 1;
+                }
+                let set = &mut s.rnhash.get_or_insert_with(|| (HashSet::new(), discard)).0;
+                let fname = String::from_utf8_lossy(&a[discard as usize..]).into_owned();
+                if read_name_list(&fname, set).is_err() {
+                    return 1;
+                }
+                s.rnhash.as_mut().unwrap().1 = discard;
+            }
+            c if c == b'e' as i32 => s.filter = Some(Filter::new(&a)),
             c if c == b'@' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
                 Some(v) => nthreads = v.max(0) as usize,
                 None => {
@@ -448,6 +514,11 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         }
     };
     let mut ret = 0;
+    if !s.is_count && !no_pg && h.add_pg_line(Some(&crate::arg_list())).is_err() {
+        eprintln!("samtools view: failed to add PG line to the header");
+        let _ = out.close();
+        return 1;
+    }
     if !s.is_count && (is_header || bam_out) {
         let ok = match &mut out {
             Out::Sam(t) => {
@@ -481,7 +552,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             loop {
                 match sam_read1(&mut rd, &h, &mut b) {
                     Ok(true) => {
-                        if process_one(&mut s, &h, &mut b, &mut out).is_err() {
+                        if process_one(&mut s, &mut h, &mut b, &mut out).is_err() {
                             eprintln!("samtools view: error reading file \"{fn_in}\"");
                             ret = 1;
                             break;
@@ -589,11 +660,11 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Bgzf, it: Iter, b: &mu
             }
             loop {
                 match sam_read1(rd, h, b) {
-                    Ok(true) => {
-                        if process_one(s, h, b, out).is_err() {
-                            return Err(());
-                        }
-                    }
+                    Ok(true) => match process_one(s, h, b, out) {
+                        Ok(()) => {}
+                        Err(Stop::Write) => return Err(()),
+                        Err(Stop::Other) => return Ok(()),
+                    },
                     Ok(false) => return Ok(()),
                     Err(_) => {
                         fail(b.tid);
@@ -626,8 +697,12 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Bgzf, it: Iter, b: &mu
                             return Ok(());
                         }
                         let rend = b.endpos();
-                        if rend > beg && end > rbeg && process_one(s, h, b, out).is_err() {
-                            return Err(());
+                        if rend > beg && end > rbeg {
+                            match process_one(s, h, b, out) {
+                                Ok(()) => {}
+                                Err(Stop::Write) => return Err(()),
+                                Err(Stop::Other) => return Ok(()),
+                            }
                         }
                     }
                     Ok(false) => return Ok(()),

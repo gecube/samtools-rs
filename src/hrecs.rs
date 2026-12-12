@@ -1,0 +1,679 @@
+//! htslib header.c: the parsed header (sam_hrecs_t) as htslib keeps it, so that text rebuilt from it
+//! (after @PG, @HD SO, merged @RG/@PG lines) is byte-identical: line order (@HD first, a new line
+//! after the last one of its type), tag order, @SQ stubs from the binary targets, @PG chains.
+
+use std::collections::HashMap;
+
+pub type Ty = [u8; 2];
+
+pub struct Line {
+    pub ty: Ty,
+    /// "XX:value" strings (for @CO: the comment text).
+    pub tags: Vec<Vec<u8>>,
+    gnext: usize,
+    gprev: usize,
+    next: usize,
+    prev: usize,
+}
+
+#[derive(Clone)]
+pub struct RefE {
+    pub name: Vec<u8>,
+    pub len: i64,
+    pub ty: Option<usize>,
+}
+
+struct RgE {
+    name: Vec<u8>,
+    ty: usize,
+}
+
+struct PgE {
+    name: Option<Vec<u8>>,
+    ty: usize,
+    prev_id: i32,
+}
+
+pub struct Hrecs {
+    pub lines: Vec<Line>,
+    first_line: Option<usize>,
+    /// Type -> first line of its ring.
+    types: HashMap<Ty, usize>,
+    type_order: Vec<Ty>,
+    pub refs: Vec<RefE>,
+    ref_hash: HashMap<Vec<u8>, usize>,
+    rgs: Vec<RgE>,
+    rg_hash: HashMap<Vec<u8>, usize>,
+    pgs: Vec<PgE>,
+    pg_hash: HashMap<Vec<u8>, usize>,
+    pg_end: Vec<i32>,
+    pub refs_changed: i64,
+    pgs_changed: bool,
+    id_cnt: i32,
+}
+
+pub type HResult<T> = Result<T, ()>;
+
+fn herr(msg: &str) -> HResult<()> {
+    eprintln!("[E::sam_hrecs] {msg}");
+    Err(())
+}
+
+fn strtoll10(s: &[u8]) -> i64 {
+    crate::getopt::strtol(s, 10).0
+}
+
+impl Default for Hrecs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hrecs {
+    pub fn new() -> Self {
+        Hrecs {
+            lines: Vec::new(),
+            first_line: None,
+            types: HashMap::new(),
+            type_order: Vec::new(),
+            refs: Vec::new(),
+            ref_hash: HashMap::new(),
+            rgs: Vec::new(),
+            rg_hash: HashMap::new(),
+            pgs: Vec::new(),
+            pg_hash: HashMap::new(),
+            pg_end: Vec::new(),
+            refs_changed: -1,
+            pgs_changed: false,
+            id_cnt: 1,
+        }
+    }
+
+    pub fn nref(&self) -> usize {
+        self.refs.len()
+    }
+
+    /// sam_hrecs_global_list_add
+    fn global_list_add(&mut self, h: usize, after: Option<usize>) {
+        let Some(first) = self.first_line else {
+            self.first_line = Some(h);
+            self.lines[h].gnext = h;
+            self.lines[h].gprev = h;
+            return;
+        };
+        let mut after = after;
+        let mut update_first = false;
+        if &self.lines[h].ty == b"HD" && &self.lines[first].ty != b"HD" {
+            after = Some(self.lines[first].gprev);
+            update_first = true;
+        }
+        let after = after.unwrap_or(self.lines[first].gprev);
+        let an = self.lines[after].gnext;
+        self.lines[h].gprev = after;
+        self.lines[h].gnext = an;
+        self.lines[after].gnext = h;
+        self.lines[an].gprev = h;
+        if update_first {
+            self.first_line = Some(h);
+        }
+    }
+
+    /// Adds a line to its type ring; returns whether the type is new.
+    fn ring_add(&mut self, h: usize) -> bool {
+        let ty = self.lines[h].ty;
+        match self.types.get(&ty) {
+            Some(&t) => {
+                let p = self.lines[t].prev;
+                self.lines[p].next = h;
+                self.lines[h].prev = p;
+                self.lines[t].prev = h;
+                self.lines[h].next = t;
+                false
+            }
+            None => {
+                self.types.insert(ty, h);
+                self.type_order.push(ty);
+                self.lines[h].next = h;
+                self.lines[h].prev = h;
+                true
+            }
+        }
+    }
+
+    fn new_line(&mut self, ty: Ty, tags: Vec<Vec<u8>>) -> usize {
+        self.lines.push(Line { ty, tags, gnext: 0, gprev: 0, next: 0, prev: 0 });
+        self.lines.len() - 1
+    }
+
+    /// sam_hrecs_parse_single_line on `hdr` (which may hold more lines); returns (line, length).
+    fn parse_single_line(&mut self, hdr: &[u8]) -> HResult<(usize, usize)> {
+        let at = |i: usize| -> u8 { *hdr.get(i).unwrap_or(&0) };
+        if at(0) != b'@' {
+            herr("Header line does not start with '@'")?;
+        }
+        if !at(1).is_ascii_alphabetic() || !at(2).is_ascii_alphabetic() {
+            herr("Header line does not have a two character key")?;
+        }
+        let ty: Ty = [at(1), at(2)];
+        if hdr.len() < 3 || at(3) == b'\n' {
+            return Err(());
+        }
+        let rest = &hdr[3..];
+        let mut tags = Vec::new();
+        let line_len;
+        if &ty == b"CO" {
+            if rest.is_empty() || rest[0] != b'\t' {
+                herr("Missing tab")?;
+            }
+            let mut j = 1;
+            while j < rest.len() && rest[j] != 0 && rest[j] != b'\n' {
+                j += 1;
+            }
+            tags.push(rest[1..j].to_vec());
+            line_len = j;
+        } else {
+            let len = rest.len();
+            let mut i = 0;
+            loop {
+                if i == len || rest[i] != b'\t' {
+                    herr("Missing tab")?;
+                }
+                i += 1;
+                let mut j = i;
+                while j < len && rest[j] != 0 && rest[j] != b'\n' && rest[j] != b'\t' {
+                    j += 1;
+                }
+                if j - i < 3 || rest[i + 2] != b':' {
+                    herr("Malformed key:value pair")?;
+                }
+                tags.push(rest[i..j].to_vec());
+                i = j;
+                if !(i < len && rest[i] != 0 && rest[i] != b'\n') {
+                    break;
+                }
+            }
+            line_len = i;
+        }
+        let h = self.new_line(ty, tags);
+        self.global_list_add(h, None);
+        self.ring_add(h);
+        Ok((h, line_len + 3))
+    }
+
+    /// sam_hrecs_parse_lines
+    pub fn parse_lines(&mut self, hdr: &[u8]) -> HResult<()> {
+        let len = hdr.len();
+        if len < 3 {
+            if len == 0 || hdr[0] == 0 {
+                return Ok(());
+            }
+            herr("Header line too short")?;
+        }
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        let mut i = 0;
+        while i < len - 3 && hdr[i] != 0 {
+            let (h, l) = self.parse_single_line(&hdr[i..])?;
+            i += l + 1;
+            if &self.lines[h].ty != b"HD" {
+                if first.is_none() {
+                    first = Some(h);
+                }
+                last = Some(h);
+            }
+        }
+        if let (Some(f), Some(l)) = (first, last) {
+            let mut h = self.lines[f].gprev;
+            loop {
+                h = self.lines[h].gnext;
+                let ty = self.lines[h].ty;
+                self.update_hashes(ty, h)?;
+                if h == l {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find_key(&self, h: usize, key: &[u8]) -> Option<usize> {
+        self.lines[h].tags.iter().position(|t| t.len() >= 2 && t[0] == key[0] && t[1] == key[1])
+    }
+
+    fn add_ref_altnames(&mut self, nref: usize, list: Option<Vec<u8>>) {
+        let Some(list) = list else { return };
+        for tok in list.split(|&c| c == b',') {
+            if tok.is_empty() {
+                continue;
+            }
+            self.ref_hash.entry(tok.to_vec()).or_insert(nref);
+        }
+    }
+
+    /// sam_hrecs_update_hashes
+    fn update_hashes(&mut self, ty: Ty, h: usize) -> HResult<()> {
+        if &ty == b"SQ" {
+            let mut name: Option<Vec<u8>> = None;
+            let mut alt: Option<Vec<u8>> = None;
+            let mut len: i64 = -1;
+            let mut inv_ln = false;
+            for t in &self.lines[h].tags {
+                if t.starts_with(b"SN") {
+                    name = Some(t[3..].to_vec());
+                } else if t.starts_with(b"LN") {
+                    let tmp = len;
+                    len = strtoll10(&t[3..]);
+                    if tmp != -1 && tmp != len {
+                        inv_ln = true;
+                    }
+                } else if t.starts_with(b"AN") {
+                    alt = Some(t[3..].to_vec());
+                }
+            }
+            let Some(name) = name else { return herr("Header includes @SQ line with no SN: tag") };
+            if len <= 0 {
+                return herr("Header includes @SQ line with invalid or no LN: tag");
+            }
+            if inv_ln {
+                return herr("Header includes @SQ line with multiple LN: tag with different values.");
+            }
+            let mut nref = self.refs.len();
+            if let Some(&k) = self.ref_hash.get(&name) {
+                nref = k;
+                if self.refs[nref].ty.is_none() {
+                    self.refs[nref].ty = Some(h);
+                    let mut changed = false;
+                    if len != self.refs[nref].len {
+                        let v = self.refs[nref].len.to_string().into_bytes();
+                        self.vupdate(h, &[(b"LN", &v)]);
+                        changed = true;
+                    }
+                    self.add_ref_altnames(nref, alt);
+                    if changed && (self.refs_changed < 0 || self.refs_changed > nref as i64) {
+                        self.refs_changed = nref as i64;
+                    }
+                    return Ok(());
+                }
+                if self.refs[nref].ty == Some(h) {
+                    let mut changed = false;
+                    if self.refs[nref].len != len {
+                        self.refs[nref].len = len;
+                        changed = true;
+                    }
+                    if self.refs[nref].name != name {
+                        self.refs[nref].name = name.clone();
+                        changed = true;
+                    }
+                    self.add_ref_altnames(nref, alt);
+                    if changed && (self.refs_changed < 0 || self.refs_changed > nref as i64) {
+                        self.refs_changed = nref as i64;
+                    }
+                    return Ok(());
+                }
+                if self.refs[nref].name == name {
+                    return herr("Duplicate entry in sam header");
+                }
+                nref = self.refs.len();
+            }
+            if nref == self.refs.len() {
+                self.refs.push(RefE { name: name.clone(), len, ty: Some(h) });
+            } else {
+                self.refs[nref] = RefE { name: name.clone(), len, ty: Some(h) };
+            }
+            self.ref_hash.insert(name, nref);
+            self.add_ref_altnames(nref, alt);
+            let n = self.refs.len() as i64 - 1;
+            if self.refs_changed < 0 || self.refs_changed > n {
+                self.refs_changed = n;
+            }
+        }
+        if &ty == b"RG" {
+            let Some(ti) = self.find_key(h, b"ID") else { return herr("Header includes @RG line with no ID: tag") };
+            let id = self.lines[h].tags[ti][3..].to_vec();
+            if let Some(&k) = self.rg_hash.get(&id) {
+                if self.rgs[k].ty == h {
+                    self.rgs[k].name = id;
+                }
+                return Ok(());
+            }
+            self.rgs.push(RgE { name: id.clone(), ty: h });
+            self.rg_hash.insert(id, self.rgs.len() - 1);
+        }
+        if &ty == b"PG" {
+            let npg = self.pgs.len();
+            let mut name: Option<Vec<u8>> = None;
+            let mut prev_id = -1;
+            let tags = self.lines[h].tags.clone();
+            for t in &tags {
+                if t.starts_with(b"ID") {
+                    if name.is_none() {
+                        name = Some(t[3..].to_vec());
+                    }
+                } else if t.starts_with(b"PP") {
+                    match self.pg_hash.get(&t[3..]) {
+                        Some(&p_id) => {
+                            prev_id = p_id as i32;
+                            let n = self.pg_end.len();
+                            if n > 0 && self.pg_end[n - 1] == p_id as i32 {
+                                self.pg_end.pop();
+                            } else {
+                                self.pg_end.retain(|&e| e != p_id as i32);
+                            }
+                        }
+                        None => prev_id = -1,
+                    }
+                }
+            }
+            let Some(nm) = name.clone() else { return Err(()) };
+            self.pgs.push(PgE { name, ty: h, prev_id });
+            self.pg_hash.insert(nm, npg);
+            self.pg_end.push(npg as i32);
+        }
+        Ok(())
+    }
+
+    /// sam_hrecs_vupdate: replace or append tags.
+    pub fn vupdate(&mut self, h: usize, kv: &[(&[u8], &[u8])]) {
+        for (k, v) in kv {
+            let mut s = Vec::with_capacity(3 + v.len());
+            s.extend_from_slice(&k[..2]);
+            s.push(b':');
+            s.extend_from_slice(v);
+            match self.find_key(h, k) {
+                Some(i) => self.lines[h].tags[i] = s,
+                None => self.lines[h].tags.push(s),
+            }
+        }
+    }
+
+    /// sam_hrecs_vadd: `explicit` pairs skip empty values, `extra` pairs do not.
+    pub fn vadd(&mut self, ty: Ty, explicit: &[(&[u8], &[u8])], extra: &[(&[u8], &[u8])]) -> HResult<()> {
+        if &ty == b"HD"
+            && let Some(&h) = self.types.get(&ty)
+        {
+            self.vupdate(h, extra);
+            return Ok(());
+        }
+        let h = self.new_line(ty, Vec::new());
+        let had = self.types.get(&ty).copied();
+        self.ring_add(h);
+        let after = had.map(|_| self.lines[h].prev);
+        self.global_list_add(h, after);
+        let co = &ty == b"CO";
+        let mk = |k: &[u8], v: &[u8]| -> Vec<u8> {
+            if co {
+                k.to_vec()
+            } else {
+                let mut s = k[..2].to_vec();
+                s.push(b':');
+                s.extend_from_slice(v);
+                s
+            }
+        };
+        for (k, v) in explicit {
+            if v.is_empty() {
+                continue;
+            }
+            let t = mk(k, v);
+            self.lines[h].tags.push(t);
+        }
+        for (k, v) in extra {
+            let t = mk(k, v);
+            self.lines[h].tags.push(t);
+        }
+        self.update_hashes(ty, h)?;
+        if &ty == b"PG" {
+            self.pgs_changed = true;
+        }
+        Ok(())
+    }
+
+    /// sam_hrecs_refs_from_targets_array
+    pub fn refs_from_targets(&mut self, names: &[Vec<u8>], lens: &[u32]) -> HResult<()> {
+        for (n, &l) in names.iter().zip(lens) {
+            if self.ref_hash.contains_key(n) {
+                return herr("Duplicate entry in target list");
+            }
+            self.refs.push(RefE { name: n.clone(), len: l as i64, ty: None });
+            self.ref_hash.insert(n.clone(), self.refs.len() - 1);
+        }
+        Ok(())
+    }
+
+    /// add_stub_ref_sq_lines
+    pub fn add_stub_sq_lines(&mut self) -> HResult<()> {
+        for tid in 0..self.refs.len() {
+            if self.refs[tid].ty.is_none() {
+                let name = self.refs[tid].name.clone();
+                let len = self.refs[tid].len.to_string().into_bytes();
+                self.vadd(*b"SQ", &[], &[(b"SN", &name), (b"LN", &len)])?;
+                if self.refs[tid].ty.is_none() {
+                    return herr("Reference stub could not be filled");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_line(&self, h: usize, out: &mut Vec<u8>) {
+        out.push(b'@');
+        out.extend_from_slice(&self.lines[h].ty);
+        for t in &self.lines[h].tags {
+            out.push(b'\t');
+            out.extend_from_slice(t);
+        }
+    }
+
+    /// sam_hrecs_rebuild_text
+    pub fn rebuild_text(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.types.is_empty() {
+            return out;
+        }
+        let Some(f) = self.first_line else { return out };
+        let mut t = f;
+        loop {
+            self.build_line(t, &mut out);
+            out.push(b'\n');
+            t = self.lines[t].gnext;
+            if t == f {
+                break;
+            }
+        }
+        out
+    }
+
+    /// sam_hrecs_find_type_id
+    pub fn find_type_id(&self, ty: &[u8], id_key: Option<&[u8]>, id_val: &[u8]) -> Option<usize> {
+        if let Some(k) = id_key {
+            if ty == b"SQ" && k == b"SN" {
+                return self.ref_hash.get(id_val).and_then(|&i| self.refs[i].ty);
+            }
+            if ty == b"RG" && k == b"ID" {
+                return self.rg_hash.get(id_val).map(|&i| self.rgs[i].ty);
+            }
+            if ty == b"PG" && k == b"ID" {
+                return self.pg_hash.get(id_val).map(|&i| self.pgs[i].ty);
+            }
+        }
+        let t: Ty = [ty[0], ty[1]];
+        let &first = self.types.get(&t)?;
+        let Some(k) = id_key else { return Some(first) };
+        let mut t1 = first;
+        loop {
+            for tag in &self.lines[t1].tags {
+                if tag.len() >= 3 && tag[0] == k[0] && tag[1] == k[1] {
+                    let v = &tag[3..];
+                    let v = match v.iter().position(|&c| c == 0) {
+                        Some(p) => &v[..p],
+                        None => v,
+                    };
+                    if v == id_val {
+                        return Some(t1);
+                    }
+                }
+            }
+            t1 = self.lines[t1].next;
+            if t1 == first {
+                return None;
+            }
+        }
+    }
+
+    /// sam_hrecs_find_type_pos
+    pub fn find_type_pos(&self, ty: &[u8], idx: usize) -> Option<usize> {
+        if ty == b"SQ" {
+            return self.refs.get(idx).and_then(|r| r.ty);
+        }
+        if ty == b"RG" {
+            return self.rgs.get(idx).map(|r| r.ty);
+        }
+        if ty == b"PG" {
+            return self.pgs.get(idx).map(|r| r.ty);
+        }
+        let first = self.find_type_id(ty, None, b"")?;
+        let mut itr = first;
+        let mut idx = idx;
+        while idx > 0 {
+            itr = self.lines[itr].next;
+            if itr == first {
+                break;
+            }
+            idx -= 1;
+        }
+        if idx == 0 { Some(itr) } else { None }
+    }
+
+    pub fn line_text(&self, h: usize) -> Vec<u8> {
+        let mut o = Vec::new();
+        self.build_line(h, &mut o);
+        o
+    }
+
+    /// sam_hdr_count_lines
+    pub fn count_lines(&self, ty: &[u8]) -> usize {
+        match ty {
+            b"SQ" => self.refs.len(),
+            b"RG" => self.rgs.len(),
+            b"PG" => self.pgs.len(),
+            _ => {
+                let Some(first) = self.find_type_id(ty, None, b"") else { return 0 };
+                let mut n = 1;
+                let mut t = self.lines[first].next;
+                while t != first {
+                    n += 1;
+                    t = self.lines[t].next;
+                }
+                n
+            }
+        }
+    }
+
+    /// The value of tag `key` on line `h` (None when absent or empty, as sam_hdr_find_tag_*).
+    pub fn tag_value(&self, h: usize, key: &[u8]) -> Option<Vec<u8>> {
+        let i = self.find_key(h, key)?;
+        let t = &self.lines[h].tags[i];
+        if t.len() < 4 { None } else { Some(t[3..].to_vec()) }
+    }
+
+    pub fn name2tid(&self, name: &[u8]) -> i32 {
+        self.ref_hash.get(name).map(|&i| i as i32).unwrap_or(-1)
+    }
+
+    /// sam_hrecs_remove_key on the first line of a type.
+    pub fn remove_key(&mut self, h: usize, key: &[u8]) {
+        if let Some(i) = self.find_key(h, key) {
+            if &self.lines[h].ty == b"SQ" && key == b"AN" {
+                // Alternative names pointing at this reference go away with the tag.
+                if let Some(sn) = self.tag_value(h, b"SN")
+                    && let Some(&r) = self.ref_hash.get(&sn)
+                {
+                    let list = self.lines[h].tags[i][3..].to_vec();
+                    for tok in list.split(|&c| c == b',') {
+                        if self.ref_hash.get(tok) == Some(&r) && tok != sn.as_slice() {
+                            self.ref_hash.remove(tok);
+                        }
+                    }
+                }
+            }
+            self.lines[h].tags.remove(i);
+        }
+    }
+
+    /// sam_hdr_link_pg
+    fn link_pg(&mut self) {
+        if !self.pgs_changed || self.pgs.is_empty() {
+            return;
+        }
+        let npg = self.pgs.len();
+        let mut pg_end: Vec<i32> = (0..npg as i32).collect();
+        let mut chain = vec![0i32; npg];
+        for i in 0..npg {
+            let ty = self.pgs[i].ty;
+            let Some(ti) = self.find_key(ty, b"PP") else { continue };
+            let pp = self.lines[ty].tags[ti][3..].to_vec();
+            let Some(&pp_idx) = self.pg_hash.get(&pp) else { continue };
+            if pp_idx == i {
+                continue;
+            }
+            self.pgs[i].prev_id = pp_idx as i32;
+            pg_end[pp_idx] = -1;
+            chain[i] = chain[pp_idx] + 1;
+        }
+        let mut last_end = -1;
+        let mut j = 0;
+        for i in 0..npg {
+            if pg_end[i] != -1 {
+                last_end = pg_end[i];
+                if chain[i] > 0 {
+                    pg_end[j] = pg_end[i];
+                    j += 1;
+                }
+            }
+        }
+        if j == 0 && !self.pg_end.is_empty() && last_end >= 0 {
+            pg_end[0] = last_end;
+            j = 1;
+        }
+        pg_end.truncate(j);
+        self.pg_end = pg_end;
+        self.pgs_changed = false;
+    }
+
+    /// sam_hdr_pg_id
+    fn pg_id(&mut self, name: &[u8]) -> Vec<u8> {
+        if !self.pg_hash.contains_key(name) {
+            return name.to_vec();
+        }
+        let n = &name[..name.len().min(1000)];
+        loop {
+            let mut id = n.to_vec();
+            id.push(b'.');
+            id.extend_from_slice(self.id_cnt.to_string().as_bytes());
+            self.id_cnt += 1;
+            if !self.pg_hash.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// sam_hdr_add_pg(h, name, "VN", vn, "CL", cl, NULL)
+    /// findings/noodles-sam-programs-add.md: noodles' Programs::add chains and names the new
+    /// lines differently (and panics on a dangling PP), so htslib's algorithm is ported.
+    pub fn add_pg(&mut self, name: &[u8], extra: &[(&[u8], &[u8])]) -> HResult<()> {
+        self.pgs_changed = true;
+        self.link_pg();
+        if !self.pg_end.is_empty() {
+            let ends = self.pg_end.clone();
+            for e in ends {
+                let id = self.pg_id(name);
+                let pp = self.pgs[e as usize].name.clone().unwrap_or_default();
+                self.vadd(*b"PG", &[(b"ID", &id), (b"PN", name), (b"PP", &pp)], extra)?;
+            }
+        } else {
+            let id = self.pg_id(name);
+            self.vadd(*b"PG", &[(b"ID", &id), (b"PN", name)], extra)?;
+        }
+        Ok(())
+    }
+}

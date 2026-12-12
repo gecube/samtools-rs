@@ -1,8 +1,12 @@
 //! samtools 1.25 (slice 1: view, index, idxstats, flagstat, quickcheck) over noodles.
 
 mod bam;
+mod catrh;
 mod cmds;
+mod expr;
+mod faidx;
 mod getopt;
+mod hrecs;
 mod hts;
 mod index;
 mod khash;
@@ -11,9 +15,25 @@ mod out;
 mod parsam;
 mod region;
 mod samfmt;
+mod sort;
 mod view;
 
 use std::os::unix::ffi::OsStrExt;
+use std::sync::OnceLock;
+
+static ARGV: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+
+/// stringify_argv(argc+1, argv-1): the whole command line, tabs turned into spaces (for @PG CL).
+pub fn arg_list() -> Vec<u8> {
+    let mut o = Vec::new();
+    for (i, a) in ARGV.get().map(|v| v.as_slice()).unwrap_or(&[]).iter().enumerate() {
+        if i > 0 {
+            o.push(b' ');
+        }
+        o.extend(a.iter().map(|&c| if c == b'\t' { b' ' } else { c }));
+    }
+    o
+}
 
 unsafe extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
@@ -26,6 +46,7 @@ fn main() {
         signal(13, 0);
     }
     let args: Vec<Vec<u8>> = std::env::args_os().map(|a| a.as_bytes().to_vec()).collect();
+    let _ = ARGV.set(args.clone());
     if args.len() < 2 {
         eprintln!("\nProgram: samtools (Tools for alignments in the SAM format)\nVersion: 1.25 (Rust port)\n\nUsage:   samtools <command> [options]\n");
         std::process::exit(1);
@@ -37,6 +58,11 @@ fn main() {
         b"idxstats" => cmds::idxstats(sub),
         b"flagstat" => cmds::flagstat(sub),
         b"quickcheck" => cmds::quickcheck(sub),
+        b"sort" => sort::sort_main(sub),
+        b"cat" => catrh::cat_main(sub),
+        b"faidx" => faidx::faidx_main(sub),
+        b"reheader" => catrh::reheader_main(sub),
+        b"merge" => sort::merge_main(sub),
         b"version" | b"--version" => {
             println!("samtools 1.25 (Rust port over noodles)");
             0

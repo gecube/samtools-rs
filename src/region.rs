@@ -89,6 +89,11 @@ fn parse_decimal(s: &[u8]) -> (i64, usize) {
 
 /// Returns (tid, beg, end) or None (invalid region or unknown reference).
 pub fn parse_region(s: &[u8], h: &mut Header) -> Option<(i32, i64, i64)> {
+    parse_region_with(s, &mut |n: &[u8]| h.name2tid(n))
+}
+
+/// hts_parse_region with a name -> id lookup.
+pub fn parse_region_with(s: &[u8], name2id: &mut dyn FnMut(&[u8]) -> i32) -> Option<(i32, i64, i64)> {
     let mut s_len = s.len();
     let mut quoted = 0usize;
     let mut colon: Option<usize> = None;
@@ -107,13 +112,13 @@ pub fn parse_region(s: &[u8], h: &mut Header) -> Option<(i32, i64, i64)> {
     let body = &s[st..st + s_len];
     let Some(colon) = colon else {
         let name = &body[..s_len - quoted];
-        let tid = h.name2tid(name);
+        let tid = name2id(name);
         return if tid >= 0 { Some((tid, 0, HTS_POS_MAX)) } else { None };
     };
     if quoted == 0 {
-        let tid = h.name2tid(body);
+        let tid = name2id(body);
         if tid >= 0 {
-            if h.name2tid(&s[..colon]) >= 0 {
+            if name2id(&s[..colon]) >= 0 {
                 eprintln!("[E::hts_parse_region] Range is ambiguous");
                 return None;
             }
@@ -121,7 +126,7 @@ pub fn parse_region(s: &[u8], h: &mut Header) -> Option<(i32, i64, i64)> {
         }
     }
     let name = &s[st..colon - quoted];
-    let tid = h.name2tid(name);
+    let tid = name2id(name);
     if tid < 0 {
         return None;
     }

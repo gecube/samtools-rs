@@ -82,6 +82,20 @@ impl Bgzf {
         }
     }
 
+    /// For block-level copies (cat, reheader): the rest of the current block's uncompressed data
+    /// (htslib's uncompressed_block + block_offset) and the compressed stream positioned after it.
+    pub fn into_remainder_and_raw(self) -> Option<(Vec<u8>, Src)> {
+        use std::io::BufRead;
+        match self.rd {
+            Rd::St(mut r) => {
+                let vp = r.virtual_position();
+                let rem = if vp.compressed() < r.position() { r.fill_buf().ok()?.to_vec() } else { Vec::new() };
+                Some((rem, r.into_inner()))
+            }
+            Rd::Mt(_) => None,
+        }
+    }
+
     /// bgzf_tell(): the virtual offset of the next byte to read.
     pub fn tell(&self) -> u64 {
         match &self.rd {

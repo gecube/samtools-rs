@@ -2,7 +2,7 @@
 //! Ports bam_hdr_read + sam_hdr_sanitise, bam_read1 (qname NUL fix-up, CG tag to CIGAR, CIGAR/SEQ
 //! check), bam_write1 and bam_hdr_write, bam_endpos, bam_aux_get.
 
-use std::collections::HashMap;
+use crate::hrecs::Hrecs;
 use std::io::{self, Write};
 
 use crate::hts::Bgzf;
@@ -11,6 +11,7 @@ pub const BAM_FPAIRED: u16 = 1;
 pub const BAM_FPROPER_PAIR: u16 = 2;
 pub const BAM_FUNMAP: u16 = 4;
 pub const BAM_FMUNMAP: u16 = 8;
+pub const BAM_FREVERSE: u16 = 16;
 pub const BAM_FREAD1: u16 = 64;
 pub const BAM_FREAD2: u16 = 128;
 pub const BAM_FSECONDARY: u16 = 256;
@@ -33,7 +34,9 @@ pub struct Header {
     /// Target names as C strings (up to the first NUL).
     pub names: Vec<Vec<u8>>,
     pub lens: Vec<u32>,
-    name_map: Option<HashMap<Vec<u8>, i32>>,
+    /// The parsed header (htslib's hrecs), built on demand; once present, output text is rebuilt
+    /// from it.
+    pub hrecs: Option<Hrecs>,
 }
 
 pub enum HdrErr {
@@ -96,7 +99,7 @@ impl Header {
             names.push(name);
             lens.push(u32::from_le_bytes(b4));
         }
-        let mut h = Header { text, names, lens, name_map: None };
+        let mut h = Header { text, names, lens, hrecs: None };
         if !h.sanitise() {
             return Err(HdrErr::Invalid);
         }
@@ -133,9 +136,14 @@ impl Header {
         true
     }
 
+    /// sam_hdr_init(): no text, no targets.
+    pub fn empty() -> Header {
+        Header { text: Vec::new(), names: Vec::new(), lens: Vec::new(), hrecs: None }
+    }
+
     /// A copy with the target names (for formatting on other threads).
     pub fn clone_for_format(&self) -> Header {
-        Header { text: Vec::new(), names: self.names.clone(), lens: self.lens.clone(), name_map: None }
+        Header { text: Vec::new(), names: self.names.clone(), lens: self.lens.clone(), hrecs: None }
     }
 
     pub fn n_targets(&self) -> i32 {
@@ -150,50 +158,88 @@ impl Header {
         }
     }
 
-    /// bam_name2id / sam_hdr_name2tid: names from the targets plus @SQ AN alternative names.
-    pub fn name2tid(&mut self, name: &[u8]) -> i32 {
-        if self.name_map.is_none() {
-            let mut m: HashMap<Vec<u8>, i32> = HashMap::new();
-            for (i, n) in self.names.iter().enumerate() {
-                m.entry(n.clone()).or_insert(i as i32);
-            }
-            // @SQ AN:alt1,alt2 (header.c sam_hrecs_update_hashes): alternative names map to the
-            // same reference unless already taken.
-            let text = self.text_cstr().to_vec();
-            for line in text.split(|&c| c == b'\n') {
-                if !line.starts_with(b"@SQ\t") {
-                    continue;
-                }
-                let mut sn: Option<&[u8]> = None;
-                let mut an: Option<&[u8]> = None;
-                for f in line.split(|&c| c == b'\t').skip(1) {
-                    if let Some(v) = f.strip_prefix(b"SN:") {
-                        sn = Some(v);
-                    } else if let Some(v) = f.strip_prefix(b"AN:") {
-                        an = Some(v);
-                    }
-                }
-                if let (Some(sn), Some(an)) = (sn, an)
-                    && let Some(&tid) = m.get(sn)
-                {
-                    for alt in an.split(|&c| c == b',') {
-                        if !alt.is_empty() {
-                            m.entry(alt.to_vec()).or_insert(tid);
-                        }
-                    }
-                }
-            }
-            self.name_map = Some(m);
+    /// sam_hdr_fill_hrecs: targets first, then the text, then stub @SQ lines for targets the
+    /// text lacks; target arrays follow the parsed @SQ lines when they differ.
+    pub fn fill_hrecs(&mut self) -> Result<(), ()> {
+        if self.hrecs.is_some() {
+            return Ok(());
         }
-        *self.name_map.as_ref().unwrap().get(name).unwrap_or(&-1)
+        let mut h = Hrecs::new();
+        if !self.names.is_empty() {
+            h.refs_from_targets(&self.names, &self.lens)?;
+        }
+        if !self.text.is_empty() {
+            h.parse_lines(&self.text)?;
+        }
+        h.add_stub_sq_lines()?;
+        self.hrecs = Some(h);
+        self.rebuild_target_arrays();
+        Ok(())
     }
 
-    /// bam_hdr_write (no hrecs: text and targets as read).
+    /// rebuild_target_arrays / sam_hdr_update_target_arrays
+    pub fn rebuild_target_arrays(&mut self) {
+        let Some(h) = self.hrecs.as_mut() else { return };
+        if h.refs_changed < 0 {
+            return;
+        }
+        let from = h.refs_changed as usize;
+        let n = h.nref();
+        self.names.truncate(n.max(from));
+        self.lens.truncate(n.max(from));
+        for i in from..n {
+            let r = &h.refs[i];
+            if i < self.names.len() {
+                self.names[i] = r.name.clone();
+                self.lens[i] = if r.len < u32::MAX as i64 { r.len as u32 } else { u32::MAX };
+            } else {
+                self.names.push(r.name.clone());
+                self.lens.push(if r.len < u32::MAX as i64 { r.len as u32 } else { u32::MAX });
+            }
+        }
+        self.names.truncate(n);
+        self.lens.truncate(n);
+        h.refs_changed = -1;
+    }
+
+    pub fn hrecs_mut(&mut self) -> Result<&mut Hrecs, ()> {
+        self.fill_hrecs()?;
+        Ok(self.hrecs.as_mut().unwrap())
+    }
+
+    /// The header text as written: rebuilt from hrecs when parsed, else as read.
+    pub fn out_text(&self) -> std::borrow::Cow<'_, [u8]> {
+        match &self.hrecs {
+            Some(h) => std::borrow::Cow::Owned(h.rebuild_text()),
+            None => std::borrow::Cow::Borrowed(&self.text),
+        }
+    }
+
+    /// bam_name2id / sam_hdr_name2tid (fills hrecs; -2 when the header cannot be parsed).
+    pub fn name2tid(&mut self, name: &[u8]) -> i32 {
+        if self.fill_hrecs().is_err() {
+            return -2;
+        }
+        self.hrecs.as_ref().unwrap().name2tid(name)
+    }
+
+    /// samtools_add_pg_line: "@PG ID:samtools[.N] PN:samtools [PP:..] VN:1.25 CL:<argv>".
+    pub fn add_pg_line(&mut self, cl: Option<&[u8]>) -> Result<(), ()> {
+        let h = self.hrecs_mut()?;
+        let mut extra: Vec<(&[u8], &[u8])> = vec![(b"VN", b"1.25")];
+        if let Some(c) = cl {
+            extra.push((b"CL", c));
+        }
+        h.add_pg(b"samtools", &extra)
+    }
+
+    /// bam_hdr_write (text rebuilt from hrecs when parsed).
     pub fn write_bam<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        let mut b = Vec::with_capacity(self.text.len() + 16 + self.names.len() * 16);
+        let text = self.out_text();
+        let mut b = Vec::with_capacity(text.len() + 16 + self.names.len() * 16);
         b.extend_from_slice(b"BAM\x01");
-        b.extend_from_slice(&(self.text.len() as u32).to_le_bytes());
-        b.extend_from_slice(&self.text);
+        b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        b.extend_from_slice(&text);
         b.extend_from_slice(&(self.names.len() as i32).to_le_bytes());
         for (n, l) in self.names.iter().zip(&self.lens) {
             b.extend_from_slice(&((n.len() + 1) as i32).to_le_bytes());
@@ -207,6 +253,10 @@ impl Header {
     /// sam_hdr_write for SAM text: the text as is (l_text bytes), then @SQ lines from the targets
     /// when the text has no "@SQ\t" line.
     pub fn write_sam(&self, out: &mut Vec<u8>) {
+        if let Some(h) = &self.hrecs {
+            out.extend_from_slice(&h.rebuild_text());
+            return;
+        }
         let t = self.text_cstr();
         let mut no_sq = true;
         let mut p = 0;
