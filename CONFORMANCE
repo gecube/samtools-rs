@@ -1,6 +1,6 @@
 # The gecube/hts-conformance commit this port last passed in full, and what ran.
-commit a42dcb37d6f362a5cf68d4ce250bc2f8bea2fa60
-date 2026-12-12
-platform macOS 26.7.3 arm64 and Linux x86-64 (GitHub Actions macos-latest, ubuntu-latest); oracle samtools/htslib 1.25 + libdeflate 1.27 built on each
-result slices 1-2: 43,736 / 43,736 comparisons on each (972 corpus files, the 1M-read BAM included), port at 569e7f5
-ci https://github.com/gecube/samtools-rs/actions/runs/49032840771
+commit 3a82c7c54b24a3f4b02a1d40d811a625b2676c3e
+date 2026-12-13
+platform macOS 27.0.1 arm64 (local, Mac16,7); oracle samtools/htslib 1.25 + libdeflate 1.27
+result slices 1-3: 69,988 / 69,997 comparisons, the 1M-read BAMs included; the 9 others are known (samtools#2447, spec/known.tsv), port at b827648
+ci pending: the CI run on this commit replaces this line when it is green

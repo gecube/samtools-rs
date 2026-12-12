@@ -10,14 +10,15 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 
 | Slice | Commands | Conformance (hts-conformance) |
 |---|---|---|
-| 1 | `view`, `index`, `idxstats`, `flagstat`, `quickcheck` | 19,016 / 19,016 |
-| 2 | `sort`, `merge`, `cat`, `reheader`, `faidx`; `view -N`, `-e`, `@PG` | 24,720 / 24,720 |
+| 1 | `view`, `index`, `idxstats`, `flagstat`, `quickcheck` | 19,577 / 19,577 |
+| 2 | `sort`, `merge`, `cat`, `reheader`, `faidx`; `view -N`, `-e`, `@PG` | 25,453 / 25,453 |
+| 3 | `collate`, `fixmate`, `markdup`, `fastq`/`fasta`, `import` | 24,958 / 24,967 (9 known: samtools#2447) |
 
-Next: slice 3 (`collate`, `fixmate`, `markdup`, `fastq`, `import`), then VCF/BCF and bcftools, `mpileup`/`call`, CRAM,
-minibwa.
+Next: slice 4, VCF/BCF and the simple bcftools commands (a `bcftools` binary next to `samtools`), then
+`mpileup`/`call`, CRAM, minibwa.
 
-Limits for now: input is BAM only (no SAM or CRAM input), and indexes are BAI only (no CSI). Speed matches samtools on
-the commands measured, with the same `-@` (`STATUS.md` in hts-conformance).
+Limits for now: input is BAM, SAM text or FASTQ/FASTA (no CRAM), and indexes are BAI only (no CSI). Speed matches samtools on
+the slice 1–2 commands measured, with the same `-@` (`STATUS.md` in hts-conformance).
 
 ## Build
 
