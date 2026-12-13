@@ -36,6 +36,91 @@ fn gt2alleles(igt: i32) -> (i32, i32) {
     (igt - k + b, b)
 }
 
+/// vcmp.c: allele comparison across records with REFs of different lengths.
+#[derive(Default)]
+pub struct Vcmp {
+    dref: Vec<u8>,
+    ndref: i32,
+}
+
+impl Vcmp {
+    /// vcmp_set_ref: 0 when one REF is a (case-insensitive) prefix of the other, -1 otherwise.
+    pub fn set_ref(&mut self, ref1: &[u8], ref2: &[u8]) -> i32 {
+        self.ndref = 0;
+        let mut i = 0;
+        while i < ref1.len() && i < ref2.len() && ref1[i].to_ascii_uppercase() == ref2[i].to_ascii_uppercase() {
+            i += 1;
+        }
+        if i == ref1.len() && i == ref2.len() {
+            return 0;
+        }
+        if i < ref1.len() && i < ref2.len() {
+            return -1;
+        }
+        if i < ref1.len() {
+            self.dref = ref1[i..].iter().map(|c| c.to_ascii_uppercase()).collect();
+            self.ndref = self.dref.len() as i32;
+            return 0;
+        }
+        self.dref = ref2[i..].iter().map(|c| c.to_ascii_uppercase()).collect();
+        self.ndref = -(self.dref.len() as i32);
+        0
+    }
+
+    /// vcmp_find_allele: the index of al2 in als1, or -1.
+    pub fn find_allele(&self, als1: &[Vec<u8>], al2: &[u8]) -> i32 {
+        for (i, a1) in als1.iter().enumerate() {
+            let mut k = 0;
+            while k < a1.len() && k < al2.len() && a1[k].to_ascii_uppercase() == al2[k].to_ascii_uppercase() {
+                k += 1;
+            }
+            let (a, b) = (&a1[k..], &al2[k..]);
+            if !a.is_empty() && !b.is_empty() {
+                continue;
+            }
+            if self.ndref == 0 {
+                if a.is_empty() && b.is_empty() {
+                    return i as i32;
+                }
+                continue;
+            }
+            if !a.is_empty() {
+                if self.ndref < 0 {
+                    continue;
+                }
+                let nd = self.ndref as usize;
+                let mut j = 0;
+                while j < nd {
+                    if j >= a.len() || a[j].to_ascii_uppercase() != self.dref[j] {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j != nd || j < a.len() {
+                    continue;
+                }
+                return i as i32;
+            }
+            if self.ndref > 0 {
+                continue;
+            }
+            let nd = (-self.ndref) as usize;
+            let mut j = 0;
+            while j < nd {
+                if j >= b.len() || b[j].to_ascii_uppercase() != self.dref[j] {
+                    break;
+                }
+                j += 1;
+            }
+            if j != nd || j < b.len() {
+                continue;
+            }
+            return i as i32;
+        }
+        -1
+    }
+}
+
 /** log(exp(a)+exp(b)) */
 fn logsumexp2(a: f64, b: f64) -> f64 {
     if a > b { (1.0 + (b - a).exp()).ln() + a } else { (1.0 + (a - b).exp()).ln() + b }
@@ -670,9 +755,160 @@ impl Call {
         }
     }
 
+    /// mcall_constrain_alleles: the record's alleles replaced by the -T ones (an allele the record lacks takes
+    /// the unseen allele's likelihoods), PL, QS and the Number=R FORMAT tags mapped to them.
+    fn constrain_alleles(&mut self, h: &Header, rec: &mut Record, unseen: &mut i32) -> Result<(), String> {
+        let tgt = self.tgt_als.clone().unwrap();
+        let tn = tgt.len();
+        if self.als_map.len() < tn + 1 {
+            self.als_map.resize(tn + 1, 0);
+        }
+        let npm = (tn + 1) * (tn + 2) / 2;
+        if self.pl_map.len() < npm {
+            self.pl_map.resize(npm, 0);
+        }
+        for i in 1..self.als_map.len() {
+            self.als_map[i] = -1;
+        }
+        let mut vcmp = Vcmp::default();
+        if vcmp.set_ref(&rec.alleles[0], &tgt[0]) < 0 {
+            return Err(format!(
+                "The reference alleles are not compatible at {}:{} .. {} vs {}\n",
+                String::from_utf8_lossy(h.ctg_name(rec.rid)),
+                rec.pos + 1,
+                String::from_utf8_lossy(&tgt[0]),
+                String::from_utf8_lossy(&rec.alleles[0])
+            ));
+        }
+        let mut als: Vec<Vec<u8>> = vec![tgt[0].clone()];
+        self.als_map[0] = 0;
+        let mut has_new = false;
+        let mut nals = 1usize;
+        for i in 1..tn {
+            als.push(tgt[i].clone());
+            let j = vcmp.find_allele(&rec.alleles[1..], &tgt[i]);
+            if j >= 0 {
+                self.als_map[nals] = j + 1;
+            } else {
+                self.als_map[nals] = if *unseen >= 0 { *unseen } else { rec.n_allele as i32 - 1 };
+                has_new = true;
+            }
+            nals += 1;
+        }
+        if *unseen != 0 {
+            if self.als_map.len() < nals + 1 {
+                self.als_map.resize(nals + 1, -1);
+            }
+            self.als_map[nals] = *unseen;
+            als.push(rec.alleles[*unseen as usize].clone());
+            nals += 1;
+        }
+        if !has_new && nals == rec.n_allele {
+            return Ok(());
+        }
+        update_alleles(rec, als);
+        let mut k = 0;
+        for i in 0..nals {
+            for j in 0..=i {
+                let (a, b) = (self.als_map[i], self.als_map[j]);
+                if k >= self.pl_map.len() {
+                    self.pl_map.resize(k + 1, 0);
+                }
+                self.pl_map[k] = if a > b { a * (a + 1) / 2 + b } else { b * (b + 1) / 2 + a };
+                k += 1;
+            }
+        }
+        let nsmpl = h.n_samples();
+        let ori = get_format_i32(h, rec, b"PL").unwrap_or_default();
+        let npls_ori = if nsmpl > 0 { ori.len() / nsmpl } else { 0 };
+        let npls_new = k;
+        let mut newpl = vec![0i32; npls_new * nsmpl];
+        for i in 0..nsmpl {
+            let op = &ori[i * npls_ori..];
+            for k in 0..npls_new {
+                let mut v = op[self.pl_map[k] as usize];
+                if v == INT32_MISSING && *unseen >= 0 {
+                    let (ia, ib) = gt2alleles(self.pl_map[k]);
+                    let mut k_ori = alleles2gt(ia, *unseen) as usize;
+                    if op[k_ori] == INT32_MISSING {
+                        k_ori = alleles2gt(ib, *unseen) as usize;
+                    }
+                    if op[k_ori] == INT32_MISSING {
+                        k_ori = alleles2gt(*unseen, *unseen) as usize;
+                    }
+                    v = op[k_ori];
+                }
+                if k == 0 && v == INT32_VEC_END {
+                    v = INT32_MISSING;
+                }
+                newpl[i * npls_new + k] = v;
+            }
+        }
+        update_format_i32(h, rec, b"PL", &newpl);
+        // QS
+        let qs = get_info_f32(h, rec, b"QS");
+        let nqs: i32 = match &qs {
+            Ok(v) => v.len() as i32,
+            Err(e) => *e,
+        };
+        {
+            let q = &mut self.grps[0].qsum;
+            if let Ok(v) = &qs {
+                if q.len() < v.len() {
+                    q.resize(v.len(), 0.0);
+                }
+                q[..v.len()].copy_from_slice(v);
+            }
+        }
+        let mut nq = vec![0f32; nals];
+        for i in 0..nals {
+            nq[i] = if self.als_map[i] < nqs { self.grps[0].qsum[self.als_map[i] as usize] } else { 0.0 };
+        }
+        update_info(h, rec, b"QS", Some(InfoVals::Float(&nq)));
+        // Number=R FORMAT tags (int or float, copied as 4-byte values)
+        let ids: Vec<(i32, usize)> = rec.fmt.iter().map(|f| (f.id, f.n)).collect();
+        for (id, fn_) in ids {
+            if length_of(h.id_info(id, HL_FMT)) != VL_R {
+                continue;
+            }
+            let typ = type_of(h.id_info(id, HL_FMT));
+            let name = h.ids[id as usize].clone();
+            if typ == HT_INT {
+                let Ok(v) = get_format_i32(h, rec, &name) else { continue };
+                if v.is_empty() {
+                    continue;
+                }
+                let mut out = vec![0i32; nsmpl * nals];
+                for j in 0..nsmpl {
+                    for k in 0..nals {
+                        out[j * nals + k] = v[j * fn_ + self.als_map[k] as usize];
+                    }
+                }
+                update_format_i32(h, rec, &name, &out);
+            } else if typ == HT_REAL {
+                let Some(v) = get_format_f32_bits(h, rec, id) else { continue };
+                let mut out = vec![0f32; nsmpl * nals];
+                for j in 0..nsmpl {
+                    for k in 0..nals {
+                        out[j * nals + k] = f32::from_bits(v[j * fn_ + self.als_map[k] as usize] as u32);
+                    }
+                }
+                update_format_f32(h, rec, &name, &out);
+            }
+        }
+        if *unseen != 0 {
+            *unseen = nals as i32 - 1;
+        }
+        Ok(())
+    }
+
     /// mcall: -2 skip the site, 0 not a variant, 1 a reference site, else the number of alleles.
     pub fn mcall(&mut self, h: &Header, rec: &mut Record) -> Result<i32, String> {
-        let unseen = self.unseen as i32;
+        let mut unseen = self.unseen as i32;
+        if self.flag & CALL_CONSTR_ALLELES != 0 {
+            self.constrain_alleles(h, rec, &mut unseen)?;
+        }
+        let unseen = unseen;
         let nsmpl = h.n_samples();
         let nals_ori = rec.n_allele;
         if self.ac.len() < nals_ori {

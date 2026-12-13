@@ -887,14 +887,19 @@ fn run(argv: &[String]) -> Result<i32, String> {
         return Err(format!("[init_data] Error: cannot write the header to {}\n", a.output_fname));
     }
 
-    let mut tgt_prev: Option<()> = None;
-    let _ = &mut tgt_prev;
+    let mut targets = targets;
     let mut rec = Record::default();
     let mut pending: Vec<Record> = Vec::new();
     loop {
         // next_line
         let got = if with_als {
-            next_line_alleles(&mut src, targets.as_ref().unwrap(), &mut pending, &mut rec, &mut call, a.samples_map.as_deref())
+            match next_line_alleles(&mut src, targets.as_mut().unwrap(), &mut pending, &mut call, a.samples_map.as_deref()) {
+                Some(r) => {
+                    rec = r;
+                    true
+                }
+                None => false,
+            }
         } else {
             next_line(&mut src, targets.as_ref(), &mut rec, a.samples_map.as_deref())
         };
@@ -1012,20 +1017,106 @@ fn next_line(src: &mut Source, tg: Option<&Targets>, rec: &mut Record, map: Opti
     }
 }
 
-/// next_line with -C alleles: records at one position are buffered and the one best matching an unused -T
-/// allele set is returned (with that set in call.tgt_als).
-fn next_line_alleles(
-    src: &mut Source,
-    tg: &Targets,
-    buf: &mut Vec<Record>,
-    rec: &mut Record,
-    call: &mut Call,
-    map: Option<&[usize]>,
-) -> bool {
-    let _ = (src, tg, buf, rec, call, map);
-    unimplemented_alleles()
+/// vcfcall.c is_indel (mpileup output: no MNPs, <*> only at SNP sites).
+fn is_indel_als(als: &[Vec<u8>]) -> bool {
+    if als.len() > 1 && als[1].first() == Some(&b'<') {
+        return false;
+    }
+    for a in als {
+        if a.first() == Some(&b'<') {
+            continue;
+        }
+        if a.len() > 1 {
+            return true;
+        }
+    }
+    false
 }
 
-fn unimplemented_alleles() -> bool {
-    false
+/// next_line with -C alleles: records at one position are buffered (vcfbuf) and the one best matching an unused
+/// -T allele set is returned, with that set in call.tgt_als (None: no unused set left at this position).
+fn next_line_alleles(src: &mut Source, tg: &mut Targets, buf: &mut Vec<Record>, call: &mut Call, map: Option<&[usize]>) -> Option<Record> {
+    let nbuf = buf.len();
+    let full = if nbuf <= 1 {
+        false
+    } else {
+        let (a, b) = (&buf[0], &buf[nbuf - 1]);
+        !(a.rid == b.rid && a.pos == b.pos)
+    };
+    if !full {
+        loop {
+            let mut rec = Record::default();
+            if !src.next(&mut rec) {
+                break;
+            }
+            let (_, hits) = tg.at(src.r.header.ctg_name(rec.rid), rec.pos);
+            if hits.is_empty() {
+                continue;
+            }
+            if let Some(m) = map {
+                super::cmd::subset_fmt(&mut rec, m);
+            }
+            rec.unpack();
+            let (rid, pos) = (rec.rid, rec.pos);
+            buf.push(rec);
+            if buf[0].rid != rid || buf[0].pos != pos {
+                break;
+            }
+        }
+    }
+    let nbuf = buf.len();
+    if nbuf == 0 {
+        return None;
+    }
+    let (rid0, pos0) = (buf[0].rid, buf[0].pos);
+    let mut n = nbuf;
+    while n > 1 {
+        if buf[n - 1].rid == rid0 && buf[n - 1].pos == pos0 {
+            break;
+        }
+        n -= 1;
+    }
+    let chr = src.r.header.ctg_name(rid0).to_vec();
+    let (iseq, hits) = tg.idx.overlaps(&chr, pos0 as u32, pos0 as u32);
+    let mut best: Option<(i32, usize, usize)> = None; // nmatch, ireg, ibuf
+    for i in 0..n {
+        let rec = &buf[i];
+        let rec_indel: i32 = if is_indel_als(&rec.alleles) { 1 } else { -1 };
+        for &ireg in &hits {
+            let l = &tg.idx.seqs[iseq];
+            if l.regs[ireg].0 as i64 != rec.pos {
+                continue;
+            }
+            let als = &l.dat[ireg];
+            if als.used {
+                continue;
+            }
+            let mut nmatch: i32 = 0;
+            let mut vcmp = Vcmp::default();
+            if vcmp.set_ref(&rec.alleles[0], &als.alleles[0]) == 0 {
+                nmatch += 1;
+                if rec.n_allele > 1 && als.alleles.len() > 1 {
+                    for j in 1..als.alleles.len() {
+                        if vcmp.find_allele(&rec.alleles[1..], &als.alleles[j]) >= 0 {
+                            nmatch += 1;
+                        }
+                    }
+                }
+            }
+            let als_indel: i32 = if is_indel_als(&als.alleles) { 1 } else { -1 };
+            nmatch *= rec_indel * als_indel;
+            if best.is_none() || nmatch > best.unwrap().0 {
+                best = Some((nmatch, ireg, i));
+            }
+        }
+    }
+    call.tgt_als = None;
+    let mut ibuf = 0;
+    if let Some((_, ireg, ib)) = best {
+        let d = &mut tg.idx.seqs[iseq].dat[ireg];
+        d.used = true;
+        call.tgt_als = Some(d.alleles.clone());
+        ibuf = ib;
+    }
+    Some(buf.remove(ibuf))
 }
