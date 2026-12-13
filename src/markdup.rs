@@ -1601,7 +1601,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
         if let Some(t) = tmp.as_mut() {
             st.kl.nodes[node].b.write_bam(&mut t.buf)?;
             if t.buf.len() >= 1 << 16 {
-                let r = t.out.as_mut().unwrap().write_all(&t.buf);
+                let r = t.out.as_mut().unwrap().write_bam_records(&t.buf);
                 t.buf.clear();
                 r.map_err(|_| eprintln!("samtools markdup: error, writing temp output failed on final write.\n"))?;
             }
@@ -1724,7 +1724,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
     }
     if let Some(mut t) = tmp.take() {
         let mut o = t.out.take().unwrap();
-        if o.write_all(&t.buf).is_err() || o.finish().is_err() {
+        if o.write_bam_records(&t.buf).is_err() || o.finish().is_err() {
             eprintln!("samtools markdup: error, unable to end tmp writing.\n");
             return fail(&Some(t));
         }

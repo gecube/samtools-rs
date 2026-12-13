@@ -291,7 +291,7 @@ impl Sink {
             Sink::Bam(w, buf) => {
                 b.write_bam(buf)?;
                 if buf.len() >= 1 << 20 {
-                    let r = w.write_all(buf);
+                    let r = w.write_bam_records(buf);
                     buf.clear();
                     r.map_err(|_| ())?;
                 }
@@ -308,7 +308,7 @@ impl Sink {
     fn close(self) -> Result<(), ()> {
         match self {
             Sink::Bam(mut w, buf) => {
-                w.write_all(&buf).map_err(|_| ())?;
+                w.write_bam_records(&buf).map_err(|_| ())?;
                 w.finish().map_err(|_| ())
             }
             Sink::Sam(mut t) => t.flush().map_err(|_| ()),

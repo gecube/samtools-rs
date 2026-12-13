@@ -174,7 +174,7 @@ impl Bin {
         b.write_bam(&mut self.buf)?;
         self.count += 1;
         if self.buf.len() >= 1 << 16 {
-            let r = self.out.as_mut().unwrap().write_all(&self.buf);
+            let r = self.out.as_mut().unwrap().write_bam_records(&self.buf);
             self.buf.clear();
             r.map_err(|_| ())?;
         }
@@ -327,7 +327,7 @@ fn bamshuf(
     let cleanup = |bins: &mut Vec<Bin>| {
         for b in bins.iter_mut() {
             if let Some(mut o) = b.out.take() {
-                let _ = o.write_all(&b.buf);
+                let _ = o.write_bam_records(&b.buf);
                 let _ = o.finish();
             }
         }
@@ -450,7 +450,7 @@ fn bamshuf(
     }
     for bin in bins.iter_mut() {
         let mut out = bin.out.take().unwrap();
-        let ok = out.write_all(&bin.buf).is_ok() && out.finish().is_ok();
+        let ok = out.write_bam_records(&bin.buf).is_ok() && out.finish().is_ok();
         bin.buf = Vec::new();
         if !ok {
             eprintln!("Error on closing '{}'", bin.path);

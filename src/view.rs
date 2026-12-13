@@ -107,7 +107,7 @@ impl Out {
             Out::Bam(w, buf) => {
                 b.write_bam(buf)?;
                 if buf.len() >= 1 << 20 {
-                    let r = w.write_all(buf);
+                    let r = w.write_bam_records(buf);
                     buf.clear();
                     r.map_err(|_| ())?;
                 }
@@ -122,7 +122,7 @@ impl Out {
             Out::Sam(mut t) => t.flush().is_ok(),
             Out::SamPar(p) => p.finish(),
             Out::Bam(mut w, buf) => {
-                let ok = w.write_all(&buf).is_ok();
+                let ok = w.write_bam_records(&buf).is_ok();
                 w.finish().is_ok() && ok
             }
             Out::None => true,

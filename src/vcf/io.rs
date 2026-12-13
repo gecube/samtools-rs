@@ -710,7 +710,12 @@ impl Writer {
         } else {
             h.format_line(&mut buf, r)?;
         }
-        let res = self.out(&buf).map_err(|_| ());
+        // htslib keeps a BGZF VCF line in one block (vcf_write's bgzf_flush_try); BCF records are not kept whole.
+        let res = match (&mut self.bg, self.is_bcf) {
+            (Some(bg), false) => bg.write_unit(&buf),
+            _ => self.out(&buf),
+        }
+        .map_err(|_| ());
         self.buf = buf;
         res
     }
