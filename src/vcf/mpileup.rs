@@ -1279,6 +1279,7 @@ pub fn main_mpileup(args: &[String]) -> i32 {
     let mut reg_fname: Option<String> = None;
     let mut reg_is_file = false;
     let mut output_type = 'v';
+    let mut clevel = -1i32;
     let mut output_fname: Option<String> = None;
     let mut use_orphan = false;
     let mut file_list: Option<String> = None;
@@ -1338,16 +1339,16 @@ pub fn main_mpileup(args: &[String]) -> i32 {
             "I" => conf.flag |= MPLP_NO_INDEL,
             "E" => conf.flag |= MPLP_REDO_BAQ,
             "6" => conf.flag |= MPLP_ILLUMINA13,
-            "O" => {
-                let c = v.chars().next().unwrap_or('v');
-                match c {
-                    'b' | 'u' | 'z' | 'v' => output_type = c,
-                    _ => {
-                        eprintln!("The output type \"{v}\" not recognised");
-                        return 255;
-                    }
+            "O" => match super::cmd::parse_otype_named(v, "--output-type") {
+                Ok((m, l)) => {
+                    output_type = m.unwrap_or(output_type);
+                    clevel = l.unwrap_or(clevel);
                 }
-            }
+                Err(e) => {
+                    eprint!("{e}");
+                    return 255;
+                }
+            },
             "C" => conf.capq_thres = atoi(v),
             "q" => conf.min_mq = atoi(v),
             "Q" => conf.min_baseq = atoi(v),
@@ -1416,7 +1417,7 @@ pub fn main_mpileup(args: &[String]) -> i32 {
         },
         None => rest.clone(),
     };
-    run(conf, files, bsmpl, fasta, fai_fname, record_cmd_line, reg_fname, reg_is_file, output_type, output_fname, args)
+    run(conf, files, bsmpl, fasta, fai_fname, record_cmd_line, reg_fname, reg_is_file, (output_type, clevel), output_fname, args)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1429,7 +1430,7 @@ fn run(
     record_cmd_line: bool,
     reg_fname: Option<String>,
     reg_is_file: bool,
-    output_type: char,
+    (output_type, clevel): (char, i32),
     output_fname: Option<String>,
     args: &[String],
 ) -> i32 {
@@ -1552,13 +1553,15 @@ fn run(
     };
     let nsmpl = bsmpl.smpl.len();
     eprintln!("[mpileup] {} samples in {} input files", nsmpl, infiles.len());
-    let mode = match output_type {
-        'b' => 'b',
-        'u' => 'u',
-        'z' => 'z',
-        _ => 'v',
+    // set_wmode: the output file's extension wins over -O (as in view, call and the rest).
+    let (mode, level) = match super::cmd::set_wmode(output_type, output_fname.as_deref().unwrap_or(""), clevel) {
+        Ok(x) => x,
+        Err(e) => {
+            eprint!("{e}");
+            return 255;
+        }
     };
-    let opened = Writer::create(output_fname.as_deref().unwrap_or("-"), mode, -1);
+    let opened = Writer::create(output_fname.as_deref().unwrap_or("-"), mode, level);
     let mut w = match opened {
         Ok(w) => w,
         Err(e) => {

@@ -147,6 +147,11 @@ pub fn append_version(h: &mut Header, args: &[String], cmd: &str) {
 /// bcftools' -O argument: a type letter (b u z v) with an optional level digit, or a bare level.
 /// Returns what it sets: the type, the level.
 pub fn parse_otype(a: &str) -> Result<(Option<char>, Option<i32>), String> {
+    parse_otype_named(a, "--compression-level")
+}
+
+/// parse_otype with the option name its "Could not parse argument" message gives (mpileup says --output-type).
+pub fn parse_otype_named(a: &str, opt: &str) -> Result<(Option<char>, Option<i32>), String> {
     let level = |s: &str| s.parse::<i32>().ok().filter(|l| (0..=9).contains(l));
     match a.chars().next() {
         None => Ok((None, None)),
@@ -157,7 +162,7 @@ pub fn parse_otype(a: &str) -> Result<(Option<char>, Option<i32>), String> {
             }
             match level(rest) {
                 Some(l) => Ok((Some(c), Some(l))),
-                None => Err(format!("Could not parse argument: --compression-level {}\n", rest)),
+                None => Err(format!("Could not parse argument: {} {}\n", opt, rest)),
             }
         }
         Some(_) => match level(a) {
