@@ -886,6 +886,10 @@ fn run(argv: &[String]) -> Result<i32, String> {
     hdr.hrecs.retain(|r| {
         !(r.typ == HL_INFO as i32 && r.find_key(b"ID").map(|i| r.vals[i] == b"QS" || r.vals[i] == b"I16").unwrap_or(false))
     });
+    call.ids = TagIds::new(&hdr);
+    if let Some(g) = gvcf.as_mut() {
+        g.set_ids(call.ids);
+    }
     if a.record_cmd_line {
         append_version(&mut hdr, argv, "call");
     }
@@ -960,12 +964,16 @@ fn run(argv: &[String]) -> Result<i32, String> {
         if aux_flag & CALL_VARONLY != 0 && ret == 0 && gvcf.is_none() {
             continue;
         }
-        finish(&hdr, &mut rec);
         let mut keep = true;
         if let Some(g) = gvcf.as_mut() {
             keep = g.write(&mut w, &hdr, Some(&mut rec), ret == 1)?;
         }
-        if keep && w.write(&hdr, &mut rec).is_err() {
+        if !keep {
+            continue;
+        }
+        // bcf1_sync and rlen only for a record that goes out (gVCF blocks read the unpacked fields)
+        finish(&hdr, &mut rec);
+        if w.write(&hdr, &mut rec).is_err() {
             return Err(format!("[main_vcfcall] Error: failed to write to {}\n", a.output_fname));
         }
     }

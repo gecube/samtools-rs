@@ -20,6 +20,8 @@ pub struct Gvcf {
     end: i64,
     min_dp: i32,
     als: Vec<Vec<u8>>,
+    tmp: Vec<i32>,
+    ids: TagIds,
 }
 
 fn strtol(s: &[u8]) -> (i64, usize) {
@@ -88,6 +90,8 @@ impl Gvcf {
             end: 0,
             min_dp: 0,
             als: Vec::new(),
+            tmp: Vec::new(),
+            ids: TagIds::new(&Header::new()),
         })
     }
 
@@ -96,15 +100,80 @@ impl Gvcf {
         h.append(b"##INFO=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Minimum per-sample depth in this gVCF block\">");
     }
 
-    /// gvcf_write: Ok(true) when `rec` is to be written by the caller (Some, possibly with MIN_DP added).
+    /// The output header's tag ids (call sets them once its header is final).
+    pub fn set_ids(&mut self, ids: TagIds) {
+        self.ids = ids;
+    }
+
+    /// dp_range for a minimum per-sample DP: the index of the first range above it (0: too low for a block).
+    pub fn dp_range_of(&self, min_dp: i32) -> i32 {
+        let mut i = 0;
+        while i < self.dp_range.len() {
+            if min_dp < self.dp_range[i] {
+                break;
+            }
+            i += 1;
+        }
+        i as i32
+    }
+
+    /// The open block goes out as one record (gvcf_write's flush); `next` is the record that ends it.
+    fn flush(&mut self, w: &mut Writer, h: &Header, next: Option<(i32, i64)>) -> Result<(), String> {
+        let nsmpl = h.n_samples();
+        if let Some((rid, pos)) = next {
+            if rid == self.rid && pos == self.end {
+                self.end -= 1;
+            }
+        }
+        self.end += 1;
+        let ids = self.ids;
+        let mut line = Record { rid: self.rid, pos: self.start, rlen: self.end - self.start, qual: FLOAT_MISSING, ..Default::default() };
+        line.id = b".".to_vec();
+        line.unpacked = true;
+        update_alleles(&mut line, self.als.clone());
+        if self.start + 1 < self.end {
+            update_info_id(h, &mut line, ids.end, Some(InfoVals::Int(&[self.end as i32])));
+        }
+        update_info_id(h, &mut line, ids.min_dp, Some(InfoVals::Int(&[self.min_dp])));
+        if self.nqsum > 0 {
+            let q = self.qsum[..self.nqsum as usize].to_vec();
+            update_info_id(h, &mut line, ids.qs, Some(InfoVals::Float(&q)));
+        }
+        if self.ngts != 0 {
+            let g = self.gts[..self.ngts.max(0) as usize].to_vec();
+            update_format_i32_id(h, &mut line, ids.gt, &g);
+        }
+        if self.npl > 0 {
+            let p = self.pl[..self.npl as usize].to_vec();
+            update_format_i32_id(h, &mut line, ids.pl, &p);
+        }
+        let d = self.dp[..nsmpl].to_vec();
+        update_format_i32_id(h, &mut line, ids.dp, &d);
+        line.n_sample = nsmpl;
+        finish(h, &mut line);
+        if w.write(h, &mut line).is_err() {
+            return Err("[gvcf_write] Error: failed to write the record\n".into());
+        }
+        self.prev_range = 0;
+        self.rid = -1;
+        self.npl = 0;
+        self.nqsum = 0;
+        self.ngts = 0;
+        Ok(())
+    }
+
+    /// gvcf_write: Ok(true) when `rec` is to be written by the caller (Some, possibly with MIN_DP added; the
+    /// caller syncs it before writing).
     pub fn write(&mut self, w: &mut Writer, h: &Header, rec: Option<&mut Record>, is_ref: bool) -> Result<bool, String> {
         let nsmpl = h.n_samples();
+        let ids = self.ids;
         let mut can_collapse = is_ref;
         let mut dp_range: i32 = 0;
         let mut min_dp: i32 = 0;
-        let mut tmp: Vec<i32> = Vec::new();
+        let mut tmp = std::mem::take(&mut self.tmp);
 
         if rec.is_none() && self.prev_range == 0 {
+            self.tmp = tmp;
             return Ok(false);
         }
         let mut needs_flush = !can_collapse;
@@ -112,23 +181,15 @@ impl Gvcf {
         if let Some(r) = rec.as_deref_mut() {
             if can_collapse {
                 r.unpack();
-                let dpv = get_format_i32(h, r, b"DP");
-                if n_of(&dpv) == nsmpl as i32 {
-                    tmp = dpv.unwrap();
+                let n = get_format_i32_into(h, r, ids.dp, &mut tmp);
+                if n == Ok(nsmpl) {
                     min_dp = tmp[0];
                     for i in 1..nsmpl {
                         if min_dp > tmp[i] {
                             min_dp = tmp[i];
                         }
                     }
-                    let mut i = 0;
-                    while i < self.dp_range.len() {
-                        if min_dp < self.dp_range[i] {
-                            break;
-                        }
-                        i += 1;
-                    }
-                    dp_range = i as i32;
+                    dp_range = self.dp_range_of(min_dp);
                     if dp_range == 0 {
                         needs_flush = true;
                         can_collapse = false;
@@ -151,55 +212,27 @@ impl Gvcf {
         }
 
         if self.prev_range != 0 && needs_flush {
-            if let Some(r) = rec.as_deref() {
-                if r.rid == self.rid && r.pos == self.end {
-                    self.end -= 1;
-                }
+            let next = rec.as_deref().map(|r| (r.rid, r.pos));
+            if let Err(e) = self.flush(w, h, next) {
+                self.tmp = tmp;
+                return Err(e);
             }
-            self.end += 1;
-            let mut line = Record { rid: self.rid, pos: self.start, rlen: self.end - self.start, qual: FLOAT_MISSING, ..Default::default() };
-            line.id = b".".to_vec();
-            line.unpacked = true;
-            update_alleles(&mut line, self.als.clone());
-            if self.start + 1 < self.end {
-                update_info(h, &mut line, b"END", Some(InfoVals::Int(&[self.end as i32])));
-            }
-            update_info(h, &mut line, b"MIN_DP", Some(InfoVals::Int(&[self.min_dp])));
-            if self.nqsum > 0 {
-                let q = self.qsum[..self.nqsum as usize].to_vec();
-                update_info(h, &mut line, b"QS", Some(InfoVals::Float(&q)));
-            }
-            if self.ngts != 0 {
-                let g = self.gts[..self.ngts.max(0) as usize].to_vec();
-                update_format_i32(h, &mut line, b"GT", &g);
-            }
-            if self.npl > 0 {
-                let p = self.pl[..self.npl as usize].to_vec();
-                update_format_i32(h, &mut line, b"PL", &p);
-            }
-            let d = self.dp[..nsmpl].to_vec();
-            update_format_i32(h, &mut line, b"DP", &d);
-            line.n_sample = nsmpl;
-            finish(h, &mut line);
-            if w.write(h, &mut line).is_err() {
-                return Err("[gvcf_write] Error: failed to write the record\n".into());
-            }
-            self.prev_range = 0;
-            self.rid = -1;
-            self.npl = 0;
-            self.nqsum = 0;
-            self.ngts = 0;
             if rec.is_none() {
+                self.tmp = tmp;
                 return Ok(false);
             }
         }
 
-        let Some(r) = rec else { return Ok(false) };
+        let Some(r) = rec else {
+            self.tmp = tmp;
+            return Ok(false);
+        };
         if can_collapse {
             if self.prev_range == 0 {
-                self.dp = tmp.clone();
+                self.dp.clear();
+                self.dp.extend_from_slice(&tmp);
                 self.dp.resize(nsmpl, 0);
-                let plv = get_format_i32(h, r, b"PL");
+                let plv = get_format_i32_id(h, r, ids.pl);
                 self.npl = n_of(&plv);
                 if let Ok(v) = plv {
                     // htslib's getter reuses the buffer: a shorter fetch leaves the old values after it
@@ -209,19 +242,19 @@ impl Gvcf {
                         self.pl[..v.len()].copy_from_slice(&v);
                     }
                 }
-                let qs = get_info_f32(h, r, b"QS");
+                let qs = get_info_f32_id(h, r, ids.qs);
                 self.nqsum = n_of(&qs);
                 if let Ok(v) = qs {
                     self.qsum = v;
                 }
-                let g = get_format_i32(h, r, b"GT");
+                let g = get_format_i32_id(h, r, ids.gt);
                 self.ngts = n_of(&g);
                 if let Ok(v) = g {
                     self.gts = v;
                 }
                 self.rid = r.rid;
                 self.start = r.pos;
-                self.als = r.alleles.clone();
+                self.als.clone_from(&r.alleles);
                 self.min_dp = min_dp;
             } else {
                 if self.min_dp > min_dp {
@@ -232,10 +265,11 @@ impl Gvcf {
                         self.dp[i] = tmp[i];
                     }
                 }
-                let plv = get_format_i32(h, r, b"PL");
+                let plv = get_format_i32_id(h, r, ids.pl);
                 let ret = n_of(&plv);
                 if ret >= 0 {
                     if ret != (nsmpl * 3) as i32 {
+                        self.tmp = tmp;
                         return Err("Unexpected number of PL fields\n".into());
                     }
                     let t = plv.unwrap();
@@ -256,17 +290,72 @@ impl Gvcf {
                 }
             }
             self.prev_range = dp_range;
-            match get_info_i32(h, r, b"END") {
+            match get_info_i32_id(h, r, ids.end) {
                 Ok(v) if v.len() == 1 => self.end = v[0] as i64 - 1,
                 _ => self.end = r.pos,
             }
+            self.tmp = tmp;
             return Ok(false);
         }
 
         if is_ref && min_dp != 0 {
-            update_info(h, r, b"MIN_DP", Some(InfoVals::Int(&[min_dp])));
-            finish(h, r);
+            update_info_id(h, r, ids.min_dp, Some(InfoVals::Int(&[min_dp])));
         }
+        self.tmp = tmp;
         Ok(true)
+    }
+
+    /// gvcf_write for a SNP site the fused mpileup-call knows to end in a reference block (SAMTOOLS_RS_ACCEL=gvcf):
+    /// what gvcf_write does with that site's record after mcall, from the values it reads of it. The record would
+    /// be is_ref with FORMAT/DP for every sample, alleles [REF], GT as mcall_set_ref_genotypes sets it, no PL, QS
+    /// or END (mcall removes PL and QS at a REF-only site), and min DP in a range (dp_range > 0), so it is always
+    /// taken into a block. `dp` and `gts` are per sample (gts two values each).
+    pub fn ref_site(&mut self, w: &mut Writer, h: &Header, rid: i32, pos: i64, refa: u8, dp: &[i32], gts: &[i32]) -> Result<(), String> {
+        let nsmpl = h.n_samples();
+        let mut min_dp = dp[0];
+        for i in 1..nsmpl {
+            if min_dp > dp[i] {
+                min_dp = dp[i];
+            }
+        }
+        let dp_range = self.dp_range_of(min_dp);
+        assert!(dp_range != 0, "gvcf fast path: a site below the first DP range");
+        let mut needs_flush = false;
+        if self.prev_range != 0 && self.prev_range != dp_range {
+            needs_flush = true;
+        }
+        if self.rid != rid || pos > self.end + 1 {
+            needs_flush = true;
+        }
+        if self.prev_range != 0 && needs_flush {
+            self.flush(w, h, Some((rid, pos)))?;
+        }
+        if self.prev_range == 0 {
+            self.dp.clear();
+            self.dp.extend_from_slice(&dp[..nsmpl]);
+            self.npl = -3; // PL removed: bcf_get_format_int32 returns -3, the buffer is kept
+            self.nqsum = -3;
+            self.gts.clear();
+            self.gts.extend_from_slice(gts);
+            self.ngts = gts.len() as i32;
+            self.rid = rid;
+            self.start = pos;
+            self.als.clear();
+            self.als.push(vec![refa]);
+            self.min_dp = min_dp;
+        } else {
+            if self.min_dp > min_dp {
+                self.min_dp = min_dp;
+            }
+            for i in 0..nsmpl {
+                if self.dp[i] > dp[i] {
+                    self.dp[i] = dp[i];
+                }
+            }
+            self.npl = 0;
+        }
+        self.prev_range = dp_range;
+        self.end = pos;
+        Ok(())
     }
 }

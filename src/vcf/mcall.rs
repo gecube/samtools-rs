@@ -195,6 +195,10 @@ pub struct Call {
     pub i16_id: i32,
     /// -C alleles: the -T alleles matched to this record.
     pub tgt_als: Option<Vec<Vec<u8>>>,
+    pls_buf: Vec<i32>,
+    f32_buf: Vec<f32>,
+    /// The output header's tag ids (set once the header is final).
+    pub ids: TagIds,
 }
 
 /// set_pdg: PLs to normalized P(D|G); PLs may be rewritten (missing values filled), as in C.
@@ -296,6 +300,9 @@ impl Call {
             qs_id: -1,
             i16_id: -1,
             tgt_als: None,
+            pls_buf: Vec::new(),
+            f32_buf: Vec::new(),
+            ids: TagIds::new(&Header::new()),
         }
     }
 
@@ -700,8 +707,7 @@ impl Call {
             src += npls_src;
             dst += npls_dst;
         }
-        let v = pls[..npls_dst * nsmpl].to_vec();
-        update_format_i32(h, rec, b"PL", &v);
+        update_format_i32_id(h, rec, self.ids.pl, &pls[..npls_dst * nsmpl]);
     }
 
     /// mcall_trim_and_update_numberR
@@ -709,27 +715,28 @@ impl Call {
         if nals_ori == nals_new {
             return;
         }
-        // INFO fields (QS is gone already; a float Number=R tag is written back as int32 bits, as C does)
-        let keys: Vec<i32> = rec.info.iter().map(|f| f.key).collect();
-        for key in keys {
+        // INFO fields (QS is gone already; a float Number=R tag is written back as int32 bits, as C does).
+        // Rewriting a tag keeps its place in the list, so the index walk sees every tag once.
+        let mut i = 0;
+        while i < rec.info.len() {
+            let key = rec.info[i].key;
+            i += 1;
             if length_of(h.id_info(key, HL_INFO)) != VL_R {
                 continue;
             }
-            let typ = type_of(h.id_info(key, HL_INFO));
-            let name = h.ids[key as usize].clone();
-            let vals: Vec<i32> = match typ {
-                HT_INT => match get_info_i32(h, rec, &name) {
+            let vals: Vec<i32> = match type_of(h.id_info(key, HL_INFO)) {
+                HT_INT => match get_info_i32_id(h, rec, key) {
                     Ok(v) if !v.is_empty() => v,
                     _ => continue,
                 },
-                HT_REAL => match get_info_f32(h, rec, &name) {
+                HT_REAL => match get_info_f32_id(h, rec, key) {
                     Ok(v) if !v.is_empty() => v.iter().map(|x| x.to_bits() as i32).collect(),
                     _ => continue,
                 },
                 _ => continue,
             };
             if nals_new == 1 {
-                update_info(h, rec, &name, Some(InfoVals::Int(&vals[..1])));
+                update_info_id(h, rec, key, Some(InfoVals::Int(&vals[..1])));
             } else {
                 let mut out = vec![0i32; nals_new];
                 for j in 0..nals_ori {
@@ -739,53 +746,44 @@ impl Call {
                     }
                     out[k as usize] = if j < vals.len() { vals[j] } else { 0 };
                 }
-                update_info(h, rec, &name, Some(InfoVals::Int(&out)));
+                update_info_id(h, rec, key, Some(InfoVals::Int(&out)));
             }
         }
         // FORMAT fields
-        let ids: Vec<i32> = rec.fmt.iter().map(|f| f.id).collect();
         let nsmpl = h.n_samples();
-        for id in ids {
+        let mut v: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < rec.fmt.len() {
+            let id = rec.fmt[i].id;
+            i += 1;
             if length_of(h.id_info(id, HL_FMT)) != VL_R {
                 continue;
             }
-            let typ = type_of(h.id_info(id, HL_FMT));
-            let name = h.ids[id as usize].clone();
-            match typ {
+            match type_of(h.id_info(id, HL_FMT)) {
                 HT_INT => {
-                    let Ok(v) = get_format_i32(h, rec, &name) else { continue };
-                    if v.is_empty() {
-                        continue;
+                    match get_format_i32_into(h, rec, id, &mut v) {
+                        Ok(n) if n > 0 => {}
+                        _ => continue,
                     }
-                    let mut out = vec![0i32; nals_new * nsmpl];
-                    for j in 0..nsmpl {
-                        for k in 0..nals_ori {
-                            let l = self.als_map[k];
-                            if l == -1 {
-                                continue;
-                            }
-                            out[j * nals_new + l as usize] = v[j * nals_ori + k];
-                        }
-                    }
-                    update_format_i32(h, rec, &name, &out);
                 }
                 HT_REAL => {
-                    let Some(v) = get_format_f32_bits(h, rec, id) else { continue };
-                    let mut out = vec![0i32; nals_new * nsmpl];
-                    for j in 0..nsmpl {
-                        for k in 0..nals_ori {
-                            let l = self.als_map[k];
-                            if l == -1 {
-                                continue;
-                            }
-                            out[j * nals_new + l as usize] = v[j * nals_ori + k];
-                        }
-                    }
-                    // written with bcf_update_format_int32, as C does
-                    update_format_i32(h, rec, &name, &out);
+                    let Some(x) = get_format_f32_bits(h, rec, id) else { continue };
+                    v = x;
                 }
-                _ => {}
+                _ => continue,
             }
+            let mut out = vec![0i32; nals_new * nsmpl];
+            for j in 0..nsmpl {
+                for k in 0..nals_ori {
+                    let l = self.als_map[k];
+                    if l == -1 {
+                        continue;
+                    }
+                    out[j * nals_new + l as usize] = v[j * nals_ori + k];
+                }
+            }
+            // written with bcf_update_format_int32 for either type, as C does
+            update_format_i32_id(h, rec, id, &out);
         }
     }
 
@@ -853,7 +851,7 @@ impl Call {
             }
         }
         let nsmpl = h.n_samples();
-        let ori = get_format_i32(h, rec, b"PL").unwrap_or_default();
+        let ori = get_format_i32_id(h, rec, self.ids.pl).unwrap_or_default();
         let npls_ori = if nsmpl > 0 { ori.len() / nsmpl } else { 0 };
         let npls_new = k;
         let mut newpl = vec![0i32; npls_new * nsmpl];
@@ -878,9 +876,9 @@ impl Call {
                 newpl[i * npls_new + k] = v;
             }
         }
-        update_format_i32(h, rec, b"PL", &newpl);
+        update_format_i32_id(h, rec, self.ids.pl, &newpl);
         // QS
-        let qs = get_info_f32(h, rec, b"QS");
+        let qs = get_info_f32_id(h, rec, self.ids.qs);
         let nqs: i32 = match &qs {
             Ok(v) => v.len() as i32,
             Err(e) => *e,
@@ -898,7 +896,7 @@ impl Call {
         for i in 0..nals {
             nq[i] = if self.als_map[i] < nqs { self.grps[0].qsum[self.als_map[i] as usize] } else { 0.0 };
         }
-        update_info(h, rec, b"QS", Some(InfoVals::Float(&nq)));
+        update_info_id(h, rec, self.ids.qs, Some(InfoVals::Float(&nq)));
         // Number=R FORMAT tags (int or float, copied as 4-byte values)
         let ids: Vec<(i32, usize)> = rec.fmt.iter().map(|f| (f.id, f.n)).collect();
         for (id, fn_) in ids {
@@ -956,28 +954,33 @@ impl Call {
             self.pl_map.resize(npl, 0);
         }
 
-        let plv = get_format_i32(h, rec, b"PL");
-        let n_pls: i64 = match &plv {
-            Ok(v) => v.len() as i64,
-            Err(e) => *e as i64,
+        let mut pls = std::mem::take(&mut self.pls_buf);
+        let n_pls: i64 = match get_format_i32_into(h, rec, self.ids.pl, &mut pls) {
+            Ok(n) => n as i64,
+            Err(e) => e as i64,
         };
         if n_pls != (nsmpl * npl) as i64 && n_pls != (nsmpl * nals_ori) as i64 {
             return Err(format!("Wrong number of PL fields? nals={} npl={}\n", nals_ori, n_pls));
         }
-        let mut pls = plv.unwrap();
+        let ret = self.mcall_body(h, rec, pls_take(&mut pls), nsmpl, nals_ori, npl, unseen);
+        self.pls_buf = pls;
+        ret
+    }
+
+    fn mcall_body(&mut self, h: &Header, rec: &mut Record, pls: &mut Vec<i32>, nsmpl: usize, nals_ori: usize, npl: usize, unseen: i32) -> Result<i32, String> {
         let ngts_ori = npl;
         if pls.len() < nsmpl * ngts_ori {
             pls.resize(nsmpl * ngts_ori, INT32_VEC_END);
         }
         self.pdg.clear();
         self.pdg.resize(nsmpl * ngts_ori, 0.0);
-        set_pdg(&self.pl2p, &mut pls, &mut self.pdg, nsmpl, ngts_ori, unseen);
+        set_pdg(&self.pl2p, pls, &mut self.pdg, nsmpl, ngts_ori, unseen);
 
         // QS: f_x = QS/N
-        let qs = get_info_f32(h, rec, b"QS");
-        let nqs = match &qs {
-            Ok(v) => v.len() as i32,
-            Err(e) => *e,
+        let qs = info_f32_into(h, rec, self.ids.qs, &mut self.f32_buf);
+        let nqs = match qs {
+            Ok(n) => n as i32,
+            Err(e) => e,
         };
         if nqs <= 0 {
             return Err(format!(
@@ -988,11 +991,11 @@ impl Call {
         }
         {
             let q = &mut self.grps[0].qsum;
-            let v = qs.unwrap();
+            let v = &self.f32_buf;
             if q.len() < v.len() {
                 q.resize(v.len(), 0.0);
             }
-            q[..v.len()].copy_from_slice(&v);
+            q[..v.len()].copy_from_slice(v);
             if (nqs as usize) < nals_ori {
                 if q.len() < nals_ori {
                     q.resize(nals_ori, 0.0);
@@ -1068,10 +1071,10 @@ impl Call {
         let mut n_ac: i32 = 0;
         if self.als_new == 1 {
             self.set_ref_genotypes(nals_ori, nsmpl);
-            update_format_i32(h, rec, b"PL", &[]);
+            update_format_i32_id(h, rec, self.ids.pl, &[]);
         } else if !is_variant {
             self.set_ref_genotypes(nals_ori, nsmpl);
-            self.trim_and_update_pls(h, rec, &mut pls, nals_ori, nals_new, nsmpl);
+            self.trim_and_update_pls(h, rec, pls, nals_ori, nals_new, nsmpl);
         } else {
             let ngts_new = nals_new * (nals_new + 1) / 2;
             // room for the indexes C may write past the per-sample block (an allele mapped beyond nals_new)
@@ -1108,13 +1111,13 @@ impl Call {
             }
             if self.output_tags & CALL_FMT_GP != 0 {
                 let v = self.gps[..nsmpl * ngts_new].to_vec();
-                update_format_f32(h, rec, b"GP", &v);
+                update_format_f32_id(h, rec, self.ids.gp, &v);
             }
             if self.output_tags & CALL_FMT_GQ != 0 {
                 let v = self.gqs.clone();
-                update_format_i32(h, rec, b"GQ", &v);
+                update_format_i32_id(h, rec, self.ids.gq, &v);
             }
-            self.trim_and_update_pls(h, rec, &mut pls, nals_ori, nals_new, nsmpl);
+            self.trim_and_update_pls(h, rec, pls, nals_ori, nals_new, nsmpl);
         }
         if nals_ori != nals_new {
             self.trim_and_update_number_r(h, rec, nals_ori, nals_new);
@@ -1134,37 +1137,32 @@ impl Call {
 
         // AC, AN
         if nals_new > 1 {
-            let v = self.ac[1..nals_new].to_vec();
-            update_info(h, rec, b"AC", Some(InfoVals::Int(&v)));
+            update_info_id(h, rec, self.ids.ac, Some(InfoVals::Int(&self.ac[1..nals_new])));
         }
         n_ac += self.ac[0];
-        update_info(h, rec, b"AN", Some(InfoVals::Int(&[n_ac])));
+        update_info_id(h, rec, self.ids.an, Some(InfoVals::Int(&[n_ac])));
 
         // Remove unused alleles
-        let mut als: Vec<Vec<u8>> = vec![Vec::new(); nals_ori.max(nals_new)];
+        let mut keep = [0usize; 32];
         for i in 0..nals_ori {
             let m = self.als_map[i];
-            if m >= 0 {
-                if m as usize >= als.len() {
-                    als.resize(m as usize + 1, Vec::new());
-                }
-                als[m as usize] = rec.alleles[i].clone();
+            if m >= 0 && (m as usize) < nals_new {
+                keep[m as usize] = i;
             }
         }
-        als.truncate(nals_new);
-        update_alleles(rec, als);
-        let g = self.gts[..nsmpl * 2].to_vec();
-        update_format_i32(h, rec, b"GT", &g);
+        keep_alleles(rec, &keep[..nals_new]);
+        update_format_i32_id(h, rec, self.ids.gt, &self.gts[..nsmpl * 2]);
 
         // DP4 and PV4 tags
         if self.i16_id >= 0 {
-            if let Some(a) = info_f32_by_id(rec, self.i16_id) {
-                if a.len() == 16 {
+            let mut a = [0f32; 16];
+            if info_f32_16(rec, self.i16_id, &mut a) {
+                {
                     let dp = [a[0] as i32, a[1] as i32, a[2] as i32, a[3] as i32];
-                    update_info(h, rec, b"DP4", Some(InfoVals::Int(&dp)));
+                    update_info_id(h, rec, self.ids.dp4, Some(InfoVals::Int(&dp)));
                     let dp4_sum: f32 = a[0] + a[1] + a[2] + a[3];
                     let mq: f32 = if dp4_sum > 0.0 { (a[8] + a[10]) / dp4_sum } else { 0.0 };
-                    update_info(h, rec, b"MQ", Some(InfoVals::Float(&[mq])));
+                    update_info_id(h, rec, self.ids.mq, Some(InfoVals::Float(&[mq])));
                 }
             }
             remove_info_id(rec, self.i16_id);
@@ -1206,11 +1204,26 @@ fn get_format_f32_bits(h: &Header, r: &Record, id: i32) -> Option<Vec<i32>> {
     Some(out)
 }
 
-/// bcf_get_info_float on a tag by id (the tag's header line may be gone: call removes QS/I16 from the header
-/// but keeps them in the dictionary, as bcf_hdr_remove does).
-pub fn info_f32_by_id(r: &Record, id: i32) -> Option<Vec<f32>> {
-    let f = r.info.iter().find(|f| f.key == id)?;
-    let mut out = Vec::with_capacity(f.len);
+pub fn remove_info_id(r: &mut Record, id: i32) {
+    if let Some(i) = r.info.iter().position(|f| f.key == id) {
+        r.remove_info_at(i);
+    }
+}
+
+fn pls_take(v: &mut Vec<i32>) -> &mut Vec<i32> {
+    v
+}
+
+/// bcf_get_info_float by id into a buffer: Ok(number of values) or the error code.
+fn info_f32_into(h: &Header, r: &Record, id: i32, out: &mut Vec<f32>) -> Result<usize, i32> {
+    out.clear();
+    if !idinfo_exists(h, HL_INFO, id) {
+        return Err(-1);
+    }
+    if type_of(h.id_info(id, HL_INFO)) != HT_REAL {
+        return Err(-2);
+    }
+    let Some(f) = r.info.iter().find(|f| f.key == id) else { return Err(-3) };
     for j in 0..f.len {
         match f.typ {
             BT_FLOAT => {
@@ -1227,15 +1240,39 @@ pub fn info_f32_by_id(r: &Record, id: i32) -> Option<Vec<f32>> {
                 }
                 out.push(f32::from_bits(v as i32 as u32));
             }
-            _ => return None,
+            _ => return Err(-2),
         }
     }
-    Some(out)
+    Ok(out.len())
 }
 
-pub fn remove_info_id(r: &mut Record, id: i32) {
-    if let Some(i) = r.info.iter().position(|f| f.key == id) {
-        r.info.remove(i);
-        r.n_info = r.info.len();
+/// info_f32_by_id when the tag has exactly 16 values (I16), without allocating.
+fn info_f32_16(r: &Record, id: i32, a: &mut [f32; 16]) -> bool {
+    let Some(f) = r.info.iter().find(|f| f.key == id) else { return false };
+    let mut n = 0;
+    for j in 0..f.len {
+        let x = match f.typ {
+            BT_FLOAT => {
+                let b = get_float_bits(&f.data, j);
+                if b == FLOAT_VEC_END {
+                    break;
+                }
+                f32::from_bits(b)
+            }
+            BT_INT8 | BT_INT16 | BT_INT32 => {
+                let v = get_int(f.typ, &f.data, j);
+                if v == INT32_VEC_END as i64 {
+                    break;
+                }
+                f32::from_bits(v as i32 as u32)
+            }
+            _ => return false,
+        };
+        if n == 16 {
+            return false;
+        }
+        a[n] = x;
+        n += 1;
     }
+    n == 16
 }

@@ -77,6 +77,10 @@ pub struct Record {
     pub flt: Vec<i32>,
     pub info: Vec<InfoField>,
     pub fmt: Vec<FmtField>,
+    /// Fields (and allele buffers) no longer in use, kept with their allocations for the next unpack or update.
+    pub info_pool: Vec<InfoField>,
+    pub fmt_pool: Vec<FmtField>,
+    pub al_pool: Vec<Vec<u8>>,
 }
 
 pub fn enc_size(s: &mut Vec<u8>, size: usize, typ: u8) {
@@ -249,17 +253,25 @@ impl Record {
         self.id.clear();
         super::text::fmt_array(&mut self.id, n, t, &p[..ln]);
         p = &p[ln..];
-        self.alleles.clear();
+        // the alleles, INFO and FORMAT fields reuse the buffers the record had (or its pools)
         self.al_len.clear();
-        for _ in 0..self.n_allele {
+        for i in 0..self.n_allele {
             let (n, t, m) = dec_size(p);
             p = &p[m..];
             let ln = n << TYPE_SHIFT[t as usize];
             self.al_len.push(n);
-            let mut a = Vec::new();
-            super::text::fmt_array(&mut a, n, t, &p[..ln]);
-            self.alleles.push(a);
+            if i == self.alleles.len() {
+                let a = self.al_pool.pop().unwrap_or_default();
+                self.alleles.push(a);
+            }
+            let a = &mut self.alleles[i];
+            a.clear();
+            super::text::fmt_array(a, n, t, &p[..ln]);
             p = &p[ln..];
+        }
+        while self.alleles.len() > self.n_allele {
+            let a = self.alleles.pop().unwrap();
+            self.al_pool.push(a);
         }
         self.flt.clear();
         if p[0] >> 4 != 0 {
@@ -272,19 +284,30 @@ impl Record {
         } else {
             p = &p[1..];
         }
-        self.info.clear();
-        for _ in 0..self.n_info {
+        for i in 0..self.n_info {
             let (key, m1) = dec_typed_int1(p);
             p = &p[m1..];
             let (n, t, m) = dec_size(p);
             p = &p[m..];
             let ln = n << TYPE_SHIFT[t as usize];
-            self.info.push(InfoField { key, typ: t, len: n, data: p[..ln].to_vec() });
+            if i == self.info.len() {
+                let f = self.info_pool.pop().unwrap_or_default();
+                self.info.push(f);
+            }
+            let f = &mut self.info[i];
+            f.key = key;
+            f.typ = t;
+            f.len = n;
+            f.data.clear();
+            f.data.extend_from_slice(&p[..ln]);
             p = &p[ln..];
         }
-        self.fmt.clear();
-        let mut q: &[u8] = &self.indiv;
-        let mut fmts = Vec::new();
+        while self.info.len() > self.n_info {
+            let f = self.info.pop().unwrap();
+            self.info_pool.push(f);
+        }
+        let ind = std::mem::take(&mut self.indiv);
+        let mut q: &[u8] = &ind;
         let mut i = 0;
         while i < self.n_fmt && !q.is_empty() {
             let (id, m1) = dec_typed_int1(q);
@@ -292,11 +315,24 @@ impl Record {
             let (n, t, m) = dec_size(q);
             q = &q[m..];
             let ln = self.n_sample * (n << TYPE_SHIFT[t as usize]);
-            fmts.push(FmtField { id, typ: t, n, data: q[..ln].to_vec() });
+            if i == self.fmt.len() {
+                let f = self.fmt_pool.pop().unwrap_or_default();
+                self.fmt.push(f);
+            }
+            let f = &mut self.fmt[i];
+            f.id = id;
+            f.typ = t;
+            f.n = n;
+            f.data.clear();
+            f.data.extend_from_slice(&q[..ln]);
             q = &q[ln..];
             i += 1;
         }
-        self.fmt = fmts;
+        while self.fmt.len() > i {
+            let f = self.fmt.pop().unwrap();
+            self.fmt_pool.push(f);
+        }
+        self.indiv = ind;
         self.shared = sh;
     }
 
@@ -353,6 +389,27 @@ impl Record {
         self.n_fmt = self.fmt.len();
         self.unpacked = false;
         self.unpack();
+    }
+
+    /// An INFO field to fill (from the pool when there is one).
+    pub fn new_info(&mut self) -> InfoField {
+        self.info_pool.pop().unwrap_or_default()
+    }
+    /// A FORMAT field to fill (from the pool when there is one).
+    pub fn new_fmt(&mut self) -> FmtField {
+        self.fmt_pool.pop().unwrap_or_default()
+    }
+    /// Drops INFO field i, keeping its buffer.
+    pub fn remove_info_at(&mut self, i: usize) {
+        let f = self.info.remove(i);
+        self.info_pool.push(f);
+        self.n_info = self.info.len();
+    }
+    /// Drops FORMAT field i, keeping its buffer.
+    pub fn remove_fmt_at(&mut self, i: usize) {
+        let f = self.fmt.remove(i);
+        self.fmt_pool.push(f);
+        self.n_fmt = self.fmt.len();
     }
 
     pub fn find_info(&self, id: i32) -> Option<&InfoField> {

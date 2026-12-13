@@ -495,18 +495,19 @@ impl Reader {
     }
 
     fn read_bcf(&mut self, rec: &mut Record) -> Result<bool, ()> {
-        let x = match self.read_full(32) {
-            Ok(None) => return Ok(false),
-            Ok(Some(x)) => x,
+        let mut x = [0u8; 32];
+        match self.read_into(32, |b| x.copy_from_slice(b)) {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
             Err(_) => return Err(()),
-        };
+        }
         let u = |i: usize| u32::from_le_bytes(x[i..i + 4].try_into().unwrap());
         let l_shared = u(0) as usize;
         let l_indiv = u(4) as usize;
         if l_shared < 24 {
             return Err(());
         }
-        *rec = Record::default();
+        // a fresh record, but the buffers of the old one (and its unpacked fields' allocations) are reused
         rec.rid = u(8) as i32;
         rec.pos = u(12) as i32 as i64;
         rec.rlen = u(16) as i32 as i64;
@@ -517,12 +518,20 @@ impl Reader {
         let b = u(28);
         rec.n_sample = (b & 0xffffff) as usize;
         rec.n_fmt = (b >> 24) as usize;
-        let body = match self.read_full(l_shared - 24 + l_indiv) {
-            Ok(Some(b)) => b,
+        rec.errcode = 0;
+        rec.is_64bit = false;
+        rec.unpacked = false;
+        let (sh, ind) = (&mut rec.shared, &mut rec.indiv);
+        sh.clear();
+        ind.clear();
+        let ns = l_shared - 24;
+        match self.read_into(ns + l_indiv, |b| {
+            sh.extend_from_slice(&b[..ns]);
+            ind.extend_from_slice(&b[ns..]);
+        }) {
+            Ok(true) => {}
             _ => return Err(()),
-        };
-        rec.shared = body[..l_shared - 24].to_vec();
-        rec.indiv = body[l_shared - 24..].to_vec();
+        }
         if rec.rid < 0 || rec.rid as usize >= self.header.ctgs.len() {
             warn(&format!(
                 "[E::bcf_record_check] Bad BCF record at ?:{}: Invalid CONTIG id {}",
@@ -532,6 +541,23 @@ impl Reader {
             return Err(());
         }
         Ok(true)
+    }
+
+    /// read_full handing the bytes to `f` without a copy when they are in the current block: Ok(false) at EOF.
+    fn read_into<F: FnOnce(&[u8])>(&mut self, n: usize, f: F) -> io::Result<bool> {
+        if self.bg.is_some() && self.blk.len() - self.blk_pos >= n {
+            f(&self.blk[self.blk_pos..self.blk_pos + n]);
+            self.blk_pos += n;
+            self.set_tell();
+            return Ok(true);
+        }
+        match self.read_full(n)? {
+            None => Ok(false),
+            Some(b) => {
+                f(&b);
+                Ok(true)
+            }
+        }
     }
 
     /// Positions a BGZF input at a virtual offset.
