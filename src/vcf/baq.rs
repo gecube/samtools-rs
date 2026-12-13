@@ -10,6 +10,22 @@ use crate::bam::Record;
 pub(crate) const EI: f64 = 0.25;
 pub(crate) const EM: f64 = 0.33333333333;
 
+/// C's `(int)` of a double as the oracle's CPU does it. x86 (cvttsd2si) gives INT_MIN for NaN and for anything whose
+/// integer part does not fit; arm64 (fcvtzs) saturates and gives 0 for NaN, as Rust's `as` does. It matters where C
+/// converts an infinity: BAQ's `(int)(-4.343 * log(1 - max) + .499)` when max is exactly 1, which happens after the
+/// overlapping-mate tweak has set a base's quality to 200 (q 99 on arm64, 0 on x86).
+#[inline(always)]
+pub fn c_int(x: f64) -> i32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if x > -2147483649.0 && x < 2147483648.0 { x as i32 } else { i32::MIN }
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        x as i32
+    }
+}
+
 /// `a*b + c` as the oracle's C compiler evaluates a contractible expression: one fused multiply-add where Apple
 /// clang on arm64 (-ffp-contract=on) emits fmadd (the sites are read off the oracle objects' disassembly), and a
 /// rounded multiply then add elsewhere (x86-64 builds have no FMA instruction at the baseline ISA).
@@ -221,7 +237,9 @@ pub fn probaln_glocal(
             }
         }
         pr1 = fmac((p * l_ref as f64 * lq as f64).ln(), -4.343, pr1);
-        (pr1 + 0.499) as i32
+        // A read whose qualities the overlapping-mate tweak set to 0 has likelihood 0: Pr1 is +inf, and C's (int) of
+        // it is INT_MIN on x86, which sam_prob_realn takes for a failure (no BAQ for that read), INT_MAX on arm64.
+        c_int(pr1 + 0.499)
     };
     let Some((state, q)) = out else {
         return pr;
@@ -289,7 +307,7 @@ pub fn probaln_glocal(
         }
         max /= sum;
         state[(i - 1) as usize] = max_k;
-        let k = fmac((1. - max).ln(), -4.343, 0.499) as i32;
+        let k = c_int(fmac((1. - max).ln(), -4.343, 0.499));
         q[(i - 1) as usize] = if k > 100 { 99 } else { k as u8 };
     }
     pr
@@ -419,7 +437,7 @@ pub fn sam_cap_mapq(b: &Record, rf: &[u8], ref_len: i64, mut thres: i32) -> i32 
         t = 0.;
     }
     t = ((thres as f64 - t) / thres as f64).sqrt() * thres as f64;
-    (t + 0.499) as i32
+    c_int(t + 0.499)
 }
 
 /// realn_check_tag: a Z tag whose string is exactly l_qseq long.

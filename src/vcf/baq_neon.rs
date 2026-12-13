@@ -1,8 +1,9 @@
 //! BAQ's HMM (probaln_glocal with the backward pass and MAP) on NEON, 2N reads of one shape at a time: N vectors
 //! of two f64 lanes per cell, one read per lane. Every lane performs exactly the scalar operations of
 //! baq::probaln_glocal in the same order (fused multiply-adds where the scalar code fuses them), so each read's
-//! state and q are the scalar ones bit for bit. The likelihood (forward-only result) is not computed: BAQ does not
-//! use it. Buffers are reused between calls; only the cells a row reads before writing them are zeroed (the guard
+//! state and q are the scalar ones bit for bit. The likelihood (forward-only result) is not computed: BAQ uses it
+//! only to tell a failure (INT_MIN), which C's saturating (int) on arm64 gives only for a likelihood overflowing to
+//! infinity, out of reach of the scaled forward pass (x86, where +inf also gives INT_MIN, takes the scalar path). Buffers are reused between calls; only the cells a row reads before writing them are zeroed (the guard
 //! cell on each side of a row's band), except when the band spans the whole reference row, where the C code reads
 //! across rows and everything is zeroed as calloc would.
 //!
