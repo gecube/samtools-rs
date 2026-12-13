@@ -29,7 +29,7 @@ is built in), its minimum macOS is 26.0, and it is arm64. The release workflow c
 their release tarballs (the oracle) and on the port, and compares stdout, the files written (BAM decoded, BGZF text
 decompressed), and exit codes. The cases are GenACGT's own calls, taken from its sources: the flags it passes, on
 upstream test data and on synthetic data made for the purpose (a small genome with planted variants, a male and a
-female sample, chrM at 600x). Slices 1-5 pass on macOS: 105,869 of 105,884 comparisons, the other 15 being known
+female sample, chrM at 600x; a bgzipped reference too). Slices 1-5 pass on macOS: 105,985 of 106,000 comparisons, the other 15 being known
 misbehaviours of samtools/bcftools themselves (filed upstream). BGZF output (BAM, compressed VCF, BCF) is byte for
 byte htslib's: the same libdeflate levels and the same block boundaries.
 
@@ -63,7 +63,9 @@ SAMTOOLS_RS_ACCEL=all bcftools mpileup-call -f REF -r REGION -G readgroups.txt -
 
 Its output is the pipe's, byte for byte (`piece.vcf.gz` included), and its exit status is the pipe's as one process
 gives it: mpileup's when mpileup fails, else call's. The mpileup part's `-O` is accepted and ignored; `-o` there is
-refused. The input must be a BAM (with its index): for a CRAM keep the stock pipe.
+refused. The input must be a BAM (with its index): for a CRAM keep the stock pipe. The reference may be plain or
+bgzipped (`.fa.gz` with its `.fai` and `.gzi`), as with bcftools; a missing index is built beside it as bcftools
+builds it.
 
 `SAMTOOLS_RS_ACCEL` turns on the port's accelerations; the output is the same with or without it (the release
 workflow runs slice 5, mpileup and call, both ways):
@@ -103,5 +105,6 @@ Any difference is a bug in the port: please send the command and the input regio
 
 - macOS on Apple silicon only.
 - No CRAM.
-- On Linux (x86-64) the hts-conformance CI finds differences in the mpileup/call cases (a read's base qualities after
-  BAQ differ in a few places); they are being investigated. The macOS build is not affected.
+- bcftools itself computes BAQ differently on x86-64 and on arm64 (a read with zero alignment likelihood gets BAQ on
+  arm64 and not on x86-64); the port follows the CPU it is built for, so this macOS build matches bcftools on
+  Apple silicon.
