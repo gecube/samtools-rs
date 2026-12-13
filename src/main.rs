@@ -88,7 +88,12 @@ fn main() {
         b"import" => import::import_main(sub),
         b"markdup" => markdup::markdup_main(sub),
         b"version" | b"--version" => {
-            println!("samtools 1.25 (Rust port over noodles)");
+            println!(
+                "samtools 1.25 (samtools-rs {})\nA Rust port of samtools 1.25's command-line interface, its output checked against \
+                 samtools 1.25 (https://github.com/gecube/hts-conformance).\nNo htslib inside: BAM and BGZF through noodles and \
+                 libdeflate 1.27.\nLicense: MIT (https://github.com/gecube/samtools-rs).",
+                env!("CARGO_PKG_VERSION")
+            );
             0
         }
         other => {

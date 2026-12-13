@@ -26,7 +26,13 @@ pub fn main(args: Vec<String>) -> i32 {
         "mpileup" => super::mpileup::main_mpileup(&args),
         "mpileup-call" => super::fuse::main_mpileup_call(&args),
         "--version" => {
-            println!("bcftools 1.25\nUsing htslib 1.25\nCopyright (C) 2026 Genome Research Ltd.");
+            println!(
+                "bcftools 1.25 (samtools-rs {})\nA Rust port of bcftools 1.25's command-line interface (view, query, index, \
+                 sort, concat, filter, mpileup, call; mpileup-call is the port's own), its output checked against bcftools 1.25 \
+                 (https://github.com/gecube/hts-conformance).\nNo htslib inside.\nLicense: MIT \
+                 (https://github.com/gecube/samtools-rs).",
+                env!("CARGO_PKG_VERSION")
+            );
             0
         }
         c => {
