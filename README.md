@@ -13,11 +13,14 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 | 1 | `view`, `index`, `idxstats`, `flagstat`, `quickcheck` | 19,577 / 19,577 |
 | 2 | `sort`, `merge`, `cat`, `reheader`, `faidx`; `view -N`, `-e`, `@PG` | 25,453 / 25,453 |
 | 3 | `collate`, `fixmate`, `markdup`, `fastq`/`fasta`, `import` | 25,770 / 25,779 (9 known: samtools#2447) |
-| 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter` | 33,929 / 33,935 (6 known: bcftools#2629, #2630) |
+| 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter` | 34,365 / 34,371 (6 known: bcftools#2629, #2630) |
+| 5 | bcftools `mpileup`, `call` (GenACGT's arguments: gVCF, ploidy, `-R` panels, `-V indels`) | 498 / 498 |
 
-The build gives two binaries, `samtools` and `bcftools`.
+The build gives two binaries, `samtools` and `bcftools`. BGZF output (BAM, compressed VCF, BCF) is byte for byte
+htslib's: the same libdeflate levels and the same block boundaries. In mpileup and call the floating point is the
+oracle's bit for bit (C's float/double types, its fused multiply-adds where Apple clang put them, libm).
 
-Next: slice 5, `mpileup`/`call`, then CRAM and minibwa.
+Next: speed in mpileup/call with the output unchanged, then CRAM and minibwa.
 
 Limits for now: input is BAM, SAM text or FASTQ/FASTA (no CRAM), and indexes are BAI only (no CSI). Speed matches samtools on
 the slice 1–2 commands measured, with the same `-@` (`STATUS.md` in hts-conformance).

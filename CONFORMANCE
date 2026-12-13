@@ -1,6 +1,6 @@
 # The gecube/hts-conformance commit this port last passed in full, and what ran.
-commit 51daf744069e624d901e1d6c3a93f4e83f36f3aa
+commit a80f4adfcc7382d74fe914a9a76bfc73cb7fcc39
 date 2026-12-13
 platform macOS 27.0.1 arm64 (local, Mac16,7); oracle samtools/htslib 1.25 + libdeflate 1.27
-result slices 1-4: 104,729 / 104,744 comparisons locally, the 1M-read BAMs included; the 15 others are known (spec/known.tsv), port at 556bae4
-ci https://github.com/gecube/samtools-rs/actions/runs/49100173319 (port at 33bdb60: stdin read in hFILE-sized chunks): macOS 104,623 / 104,638 with 15 known, Linux 104,611 / 104,638 with 27 known (CI leaves out the two 1M-read BAMs)
+result slices 1-5: 105,663 / 105,678 comparisons locally, the 1M-read BAMs included; the 15 others are known (spec/known.tsv), port at c5c178e
+ci pending for slice 5 (last green: https://github.com/gecube/samtools-rs/actions/runs/49100173319 (port at 33bdb60: stdin read in hFILE-sized chunks): macOS 104,623 / 104,638 with 15 known, Linux 104,611 / 104,638 with 27 known (CI leaves out the two 1M-read BAMs))
