@@ -1,0 +1,628 @@
+//! VCF (plain, gzip, BGZF) and BCF input with htslib's virtual offsets, and VCF/BCF output.
+//! Follows the Go port's internal/vcf/io.go; BGZF blocks are read here (libdeflate, CRC checked) so a line's
+//! virtual offset is taken at its end exactly as htslib's bgzf_getline leaves bgzf_tell.
+
+use super::hdr::*;
+use super::rec::*;
+use crate::hts::{open_src, Src};
+use crate::out::{open_out, BgzfOut};
+use crate::textin::Gunzip;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Comp {
+    Plain,
+    Gzip,
+    Bgzf,
+}
+
+#[derive(Debug)]
+pub enum OpenErr {
+    Format,
+    Empty,
+    Io(io::Error),
+}
+
+/// BGZF blocks read one by one: (compressed address, data). Empty blocks are skipped as htslib does for tell.
+struct Blocks {
+    src: Src,
+    addr: u64,
+    dec: libdeflater::Decompressor,
+    ateof: bool,
+}
+
+impl Blocks {
+    fn read_exactish(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            match self.src.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(n)
+    }
+
+    /// The next block with data: Ok(Some((addr, data))), Ok(None) at EOF, Err on a damaged block.
+    fn next(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
+        if self.ateof {
+            return Ok(None);
+        }
+        loop {
+            let mut h = [0u8; 18];
+            let n = self.read_exactish(&mut h)?;
+            if n == 0 {
+                self.ateof = true;
+                return Ok(None);
+            }
+            let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad BGZF block");
+            if n < 18 || h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 || h[3] & 4 == 0 {
+                return Err(bad());
+            }
+            let xlen = u16::from_le_bytes([h[10], h[11]]) as usize;
+            if xlen < 6 || h[12] != b'B' || h[13] != b'C' {
+                return Err(bad());
+            }
+            let bsize = u16::from_le_bytes([h[16], h[17]]) as usize + 1;
+            if bsize < 18 + 8 + (xlen - 6) {
+                return Err(bad());
+            }
+            let mut rest = vec![0u8; bsize - 18];
+            if self.read_exactish(&mut rest)? < rest.len() {
+                return Err(bad());
+            }
+            let base = self.addr;
+            self.addr += bsize as u64;
+            let cdata = &rest[xlen - 6..rest.len() - 8];
+            let crc = u32::from_le_bytes(rest[rest.len() - 8..rest.len() - 4].try_into().unwrap());
+            let mut out = vec![0u8; 65536];
+            let k = self.dec.deflate_decompress(cdata, &mut out).map_err(|_| bad())?;
+            out.truncate(k);
+            if libdeflater::crc32(&out) != crc {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "CRC32 checksum mismatch"));
+            }
+            if out.is_empty() {
+                continue;
+            }
+            return Ok(Some((base, out)));
+        }
+    }
+
+    fn seek(&mut self, addr: u64) -> io::Result<()> {
+        self.src.seek(SeekFrom::Start(addr))?;
+        self.addr = addr;
+        self.ateof = false;
+        Ok(())
+    }
+}
+
+pub struct Reader {
+    pub name: String,
+    pub comp: Comp,
+    pub is_bcf: bool,
+    pub header: Header,
+    pub no_eof: bool,
+    /// A damaged input (BGZF/BCF read error), as opposed to a VCF parse error.
+    pub read_err: bool,
+    bg: Option<Blocks>,
+    text: Option<Box<dyn BufRead + Send>>,
+    blk: Vec<u8>,
+    blk_pos: usize,
+    blk_base: u64,
+    blk_off0: i64,
+    next_tell: u64,
+    last_end: u64,
+    hdr_end: u64,
+    err: Option<io::ErrorKind>,
+    pending: Option<Vec<u8>>,
+    line: Vec<u8>,
+}
+
+fn has_eof(path: &str) -> bool {
+    crate::hts::check_eof_path(path) == 1
+}
+
+fn trim_cr(l: &mut Vec<u8>) {
+    if l.last() == Some(&b'\r') {
+        l.pop();
+    }
+}
+
+impl Reader {
+    /// Opens a file ("-" = stdin) and reads the header.
+    pub fn open(name: &str) -> Result<Reader, (Option<Reader>, OpenErr)> {
+        let mut src = open_src(name).map_err(|e| (None, OpenErr::Io(e)))?;
+        if name != "-" {
+            if let Ok(md) = std::fs::metadata(name) {
+                if md.is_dir() {
+                    return Err((None, OpenErr::Io(io::Error::other("Is a directory"))));
+                }
+            }
+        }
+        let head = src.peek(18).map_err(|e| (None, OpenErr::Io(e)))?.to_vec();
+        let mut comp = Comp::Plain;
+        if head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b {
+            comp = Comp::Gzip;
+            if head.len() >= 18 && head[3] & 4 != 0 && &head[12..16] == b"BC\x02\x00" {
+                comp = Comp::Bgzf;
+            }
+        }
+        let mut r = Reader {
+            name: name.to_string(),
+            comp,
+            is_bcf: false,
+            header: Header::new(),
+            no_eof: false,
+            read_err: false,
+            bg: None,
+            text: None,
+            blk: Vec::new(),
+            blk_pos: 0,
+            blk_base: 0,
+            blk_off0: 0,
+            next_tell: 0,
+            last_end: 0,
+            hdr_end: 0,
+            err: None,
+            pending: None,
+            line: Vec::new(),
+        };
+        match comp {
+            Comp::Bgzf => {
+                r.bg = Some(Blocks { src, addr: 0, dec: libdeflater::Decompressor::new(), ateof: false });
+            }
+            Comp::Gzip => match Gunzip::new(src) {
+                Ok(g) => r.text = Some(Box::new(BufReader::with_capacity(1 << 16, g))),
+                Err(e) => return Err((None, OpenErr::Io(e))),
+            },
+            Comp::Plain => r.text = Some(Box::new(BufReader::with_capacity(1 << 16, src))),
+        }
+        let peek = r.peek(5).to_vec();
+        if peek.is_empty() {
+            if r.err.is_none() || r.err == Some(io::ErrorKind::UnexpectedEof) {
+                return Err((Some(r), OpenErr::Empty));
+            }
+            let k = r.err.unwrap();
+            return Err((Some(r), OpenErr::Io(io::Error::from(k))));
+        }
+        if r.comp == Comp::Bgzf && name != "-" && !has_eof(name) {
+            r.no_eof = true;
+            warn(&format!("[W::bcf_sr_add_hreader] No BGZF EOF marker; file '{}' may be truncated", name));
+        }
+        if peek.len() >= 3 && &peek[..3] == b"BCF" {
+            r.is_bcf = true;
+            let res = r.read_bcf_header();
+            r.hdr_end = r.last_end;
+            return match res {
+                Ok(()) => Ok(r),
+                Err(e) => Err((Some(r), e)),
+            };
+        }
+        if r.peek(16) != b"##fileformat=VCF" {
+            return Err((Some(r), OpenErr::Format));
+        }
+        let res = r.read_vcf_header();
+        r.hdr_end = r.last_end;
+        match res {
+            Ok(()) => Ok(r),
+            Err(e) => Err((Some(r), e)),
+        }
+    }
+
+    pub fn header_end(&self) -> u64 {
+        self.hdr_end
+    }
+
+    fn peek(&mut self, n: usize) -> &[u8] {
+        if self.bg.is_some() {
+            while self.blk.len() - self.blk_pos < n {
+                if !self.next_block() {
+                    return &self.blk[self.blk_pos..];
+                }
+            }
+            return &self.blk[self.blk_pos..self.blk_pos + n];
+        }
+        let t = self.text.as_mut().unwrap();
+        // BufRead's buffer holds at least the first bytes of the stream.
+        match t.fill_buf() {
+            Ok(b) => &b[..n.min(b.len())],
+            Err(e) => {
+                self.err = Some(e.kind());
+                &[]
+            }
+        }
+    }
+
+    fn next_block(&mut self) -> bool {
+        if self.err.is_some() {
+            return false;
+        }
+        let bg = self.bg.as_mut().unwrap();
+        match bg.next() {
+            Ok(Some((addr, data))) => {
+                let next_addr = bg.addr;
+                let carry: Vec<u8> = self.blk[self.blk_pos..].to_vec();
+                let carry_len = carry.len();
+                self.blk = carry;
+                self.blk.extend_from_slice(&data);
+                self.blk_pos = 0;
+                self.blk_base = addr;
+                self.blk_off0 = -(carry_len as i64);
+                self.next_tell = next_addr << 16;
+                true
+            }
+            Ok(None) => {
+                self.err = Some(io::ErrorKind::UnexpectedEof);
+                false
+            }
+            Err(e) => {
+                self.err = Some(e.kind());
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    self.err = Some(io::ErrorKind::InvalidData);
+                }
+                false
+            }
+        }
+    }
+
+    fn at_eof_err(&self) -> bool {
+        self.err == Some(io::ErrorKind::UnexpectedEof)
+    }
+
+    /// bgzf_tell after the last line or record read.
+    pub fn tell(&self) -> u64 {
+        self.last_end
+    }
+
+    fn set_tell(&mut self) {
+        if self.bg.is_none() {
+            return;
+        }
+        if self.blk_pos == self.blk.len() {
+            self.last_end = self.next_tell;
+            return;
+        }
+        let off = self.blk_off0 + self.blk_pos as i64;
+        self.last_end = self.blk_base << 16 | off as u64;
+    }
+
+    fn set_tell_eof(&mut self) {
+        if self.bg.is_some() {
+            self.last_end = self.next_tell;
+        }
+    }
+
+    /// The next line without '\n' into self.line; Ok(false) at EOF.
+    fn read_line_inner(&mut self) -> io::Result<bool> {
+        self.line.clear();
+        if self.bg.is_none() {
+            let t = self.text.as_mut().unwrap();
+            let n = t.read_until(b'\n', &mut self.line)?;
+            if n == 0 {
+                return Ok(false);
+            }
+            if self.line.last() == Some(&b'\n') {
+                self.line.pop();
+            }
+            trim_cr(&mut self.line);
+            return Ok(true);
+        }
+        loop {
+            if let Some(i) = self.blk[self.blk_pos..].iter().position(|&c| c == b'\n') {
+                self.line.extend_from_slice(&self.blk[self.blk_pos..self.blk_pos + i]);
+                self.blk_pos += i + 1;
+                self.set_tell();
+                trim_cr(&mut self.line);
+                return Ok(true);
+            }
+            if !self.next_block() {
+                if !self.at_eof_err() {
+                    return Err(io::Error::from(self.err.unwrap()));
+                }
+                if self.blk_pos < self.blk.len() {
+                    self.line.extend_from_slice(&self.blk[self.blk_pos..]);
+                    self.blk_pos = self.blk.len();
+                    self.set_tell();
+                    trim_cr(&mut self.line);
+                    return Ok(true);
+                }
+                self.set_tell_eof();
+                return Ok(false);
+            }
+        }
+    }
+
+    fn read_full(&mut self, n: usize) -> io::Result<Option<Vec<u8>>> {
+        if self.bg.is_none() {
+            let t = self.text.as_mut().unwrap();
+            let mut b = vec![0u8; n];
+            let mut k = 0;
+            while k < n {
+                match t.read(&mut b[k..]) {
+                    Ok(0) => break,
+                    Ok(m) => k += m,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if k == 0 {
+                return Ok(None);
+            }
+            if k < n {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            return Ok(Some(b));
+        }
+        while self.blk.len() - self.blk_pos < n {
+            if !self.next_block() {
+                if self.at_eof_err() {
+                    if self.blk.len() == self.blk_pos {
+                        self.set_tell_eof();
+                        return Ok(None);
+                    }
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                return Err(io::Error::from(self.err.unwrap()));
+            }
+        }
+        let b = self.blk[self.blk_pos..self.blk_pos + n].to_vec();
+        self.blk_pos += n;
+        self.set_tell();
+        Ok(Some(b))
+    }
+
+    fn read_vcf_header(&mut self) -> Result<(), OpenErr> {
+        let mut txt = Vec::new();
+        loop {
+            match self.read_line_inner() {
+                Err(e) => return Err(OpenErr::Io(e)),
+                Ok(false) => break,
+                Ok(true) => {}
+            }
+            if self.line.is_empty() || self.line[0] != b'#' {
+                self.pending = Some(self.line.clone());
+                break;
+            }
+            txt.extend_from_slice(&self.line);
+            txt.push(b'\n');
+            if self.line.starts_with(b"#CHROM") {
+                break;
+            }
+        }
+        if txt.is_empty() {
+            return Err(OpenErr::Format);
+        }
+        match Header::parse(&txt) {
+            Some(h) => {
+                self.header = h;
+                Ok(())
+            }
+            None => Err(OpenErr::Format),
+        }
+    }
+
+    fn read_bcf_header(&mut self) -> Result<(), OpenErr> {
+        let magic = match self.read_full(5) {
+            Ok(Some(m)) => m,
+            _ => return Err(OpenErr::Format),
+        };
+        if &magic[..3] != b"BCF" {
+            return Err(OpenErr::Format);
+        }
+        if magic[3] != 2 {
+            warn("[E::bcf_hdr_read] Unsupported BCF version");
+            return Err(OpenErr::Format);
+        }
+        let lb = match self.read_full(4) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Err(OpenErr::Format),
+            Err(e) => return Err(OpenErr::Io(e)),
+        };
+        let n = u32::from_le_bytes(lb[..4].try_into().unwrap()) as usize;
+        let t = match self.read_full(n) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Err(OpenErr::Format),
+            Err(e) => return Err(OpenErr::Io(e)),
+        };
+        let end = t.iter().position(|&c| c == 0).unwrap_or(t.len());
+        match Header::parse(&t[..end]) {
+            Some(h) => {
+                self.header = h;
+                Ok(())
+            }
+            None => Err(OpenErr::Format),
+        }
+    }
+
+    /// The next record: Ok(true), Ok(false) at EOF, Err on a parse or read error.
+    pub fn read(&mut self, rec: &mut Record) -> Result<bool, ()> {
+        if self.is_bcf {
+            let r = self.read_bcf(rec);
+            if r.is_err() {
+                self.read_err = true;
+            }
+            return r;
+        }
+        let mut line = match self.pending.take() {
+            Some(l) => l,
+            None => match self.read_line_inner() {
+                Err(_) => {
+                    self.read_err = true;
+                    return Err(());
+                }
+                Ok(false) => return Ok(false),
+                Ok(true) => std::mem::take(&mut self.line),
+            },
+        };
+        while line.is_empty() {
+            match self.read_line_inner() {
+                Err(_) => return Err(()),
+                Ok(false) => return Ok(false),
+                Ok(true) => line = std::mem::take(&mut self.line),
+            }
+        }
+        let res = self.header.parse_vcf_line(&line, rec);
+        self.line = line;
+        res.map(|_| true)
+    }
+
+    /// The next raw data line (text input), for tabix indexing.
+    pub fn read_raw_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if let Some(l) = self.pending.take() {
+            return Ok(Some(l));
+        }
+        if self.read_line_inner()? { Ok(Some(std::mem::take(&mut self.line))) } else { Ok(None) }
+    }
+
+    fn read_bcf(&mut self, rec: &mut Record) -> Result<bool, ()> {
+        let x = match self.read_full(32) {
+            Ok(None) => return Ok(false),
+            Ok(Some(x)) => x,
+            Err(_) => return Err(()),
+        };
+        let u = |i: usize| u32::from_le_bytes(x[i..i + 4].try_into().unwrap());
+        let l_shared = u(0) as usize;
+        let l_indiv = u(4) as usize;
+        if l_shared < 24 {
+            return Err(());
+        }
+        *rec = Record::default();
+        rec.rid = u(8) as i32;
+        rec.pos = u(12) as i32 as i64;
+        rec.rlen = u(16) as i32 as i64;
+        rec.qual = u(20);
+        let a = u(24);
+        rec.n_info = (a & 0xffff) as usize;
+        rec.n_allele = (a >> 16) as usize;
+        let b = u(28);
+        rec.n_sample = (b & 0xffffff) as usize;
+        rec.n_fmt = (b >> 24) as usize;
+        let body = match self.read_full(l_shared - 24 + l_indiv) {
+            Ok(Some(b)) => b,
+            _ => return Err(()),
+        };
+        rec.shared = body[..l_shared - 24].to_vec();
+        rec.indiv = body[l_shared - 24..].to_vec();
+        if rec.rid < 0 || rec.rid as usize >= self.header.ctgs.len() {
+            warn(&format!(
+                "[E::bcf_record_check] Bad BCF record at ?:{}: Invalid CONTIG id {}",
+                rec.pos + 1,
+                rec.rid
+            ));
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// Positions a BGZF input at a virtual offset.
+    pub fn seek(&mut self, voff: u64) -> io::Result<()> {
+        let Some(bg) = self.bg.as_mut() else { return Err(io::Error::other("not seekable")) };
+        bg.seek(voff >> 16)?;
+        self.blk.clear();
+        self.blk_pos = 0;
+        self.err = None;
+        self.pending = None;
+        let within = (voff & 0xffff) as usize;
+        if within > 0 {
+            if !self.next_block() {
+                return Err(io::Error::other("seek past the data"));
+            }
+            self.blk_pos = within.min(self.blk.len());
+        }
+        Ok(())
+    }
+}
+
+/// VCF (plain or BGZF) or BCF (BGZF; level 0 for -Ou) output.
+pub struct Writer {
+    pub is_bcf: bool,
+    bg: Option<BgzfOut>,
+    plain: Option<Box<dyn Write + Send>>,
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    /// mode is one of "v", "z", "b", "u" (bcftools -O); level -1 is the default.
+    pub fn create(name: &str, mode: char, level: i32) -> io::Result<Writer> {
+        let out = open_out(if name.is_empty() || name == "-" { None } else { Some(name) })?;
+        let lvl = |l: i32| if l < 0 { None } else { Some(l.min(9) as u8) };
+        let (is_bcf, bg, plain) = match mode {
+            'z' => (false, Some(BgzfOut::new(out, lvl(level), 0)), None),
+            'b' => (true, Some(BgzfOut::new(out, lvl(level), 0)), None),
+            'u' => (true, Some(BgzfOut::new(out, Some(0), 0)), None),
+            _ => (false, None, Some(Box::new(io::BufWriter::with_capacity(1 << 16, out)) as Box<dyn Write + Send>)),
+        };
+        Ok(Writer { is_bcf, bg, plain, buf: Vec::new() })
+    }
+
+    fn out(&mut self, b: &[u8]) -> io::Result<()> {
+        match (&mut self.bg, &mut self.plain) {
+            (Some(bg), _) => bg.write_all(b),
+            (None, Some(p)) => p.write_all(b),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn write_header(&mut self, h: &Header) -> io::Result<()> {
+        if self.is_bcf {
+            let txt = h.format(true);
+            let mut b = b"BCF\x02\x02".to_vec();
+            b.extend_from_slice(&((txt.len() + 1) as u32).to_le_bytes());
+            b.extend_from_slice(&txt);
+            b.push(0);
+            self.out(&b)?;
+        } else {
+            let txt = h.format(false);
+            self.out(&txt)?;
+        }
+        if let Some(bg) = &mut self.bg {
+            bg.flush_block()?;
+        }
+        Ok(())
+    }
+
+    /// Writes one record formatted with `h` (the reader's header as it is now: parsing may have added lines).
+    pub fn write(&mut self, h: &Header, r: &mut Record) -> Result<(), ()> {
+        let ctg = String::from_utf8_lossy(h.ctg_name(r.rid)).into_owned();
+        if self.is_bcf && r.errcode & !ERR_LIMITS != 0 {
+            warn(&format!("[E::bcf_write] Unchecked error ({}) at {}:{}", r.errcode, ctg, r.pos + 1));
+            return Err(());
+        }
+        if r.n_sample != h.n_samples() {
+            warn(&format!(
+                "[E::bcf_write] Broken VCF record, the number of columns at {}:{} does not match the number of samples ({} vs {})",
+                ctg,
+                r.pos + 1,
+                r.n_sample,
+                h.n_samples()
+            ));
+            return Err(());
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        if self.is_bcf {
+            r.append_bcf(&mut buf);
+        } else {
+            h.format_line(&mut buf, r)?;
+        }
+        let res = self.out(&buf).map_err(|_| ());
+        self.buf = buf;
+        res
+    }
+
+    pub fn write_raw(&mut self, b: &[u8]) -> io::Result<()> {
+        self.out(b)
+    }
+
+    pub fn close(mut self) -> io::Result<()> {
+        if let Some(bg) = self.bg.take() {
+            bg.finish()?;
+        }
+        if let Some(mut p) = self.plain.take() {
+            p.flush()?;
+        }
+        Ok(())
+    }
+}

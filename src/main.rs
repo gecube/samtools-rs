@@ -25,6 +25,7 @@ mod samfmt;
 mod samin;
 mod sort;
 mod textin;
+mod vcf;
 mod view;
 
 use std::os::unix::ffi::OsStrExt;
@@ -56,6 +57,12 @@ fn main() {
     }
     let args: Vec<Vec<u8>> = std::env::args_os().map(|a| a.as_bytes().to_vec()).collect();
     let _ = ARGV.set(args.clone());
+    // One binary, two tools: built as `samtools` and as `bcftools` (Cargo.toml), dispatched on argv[0] as the
+    // harness and a shell call them.
+    if args.first().map(|a| a.rsplit(|&c| c == b'/').next() == Some(b"bcftools".as_slice())).unwrap_or(false) {
+        let rest: Vec<String> = args[1..].iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        std::process::exit(vcf::cmd::main(rest));
+    }
     if args.len() < 2 {
         eprintln!("\nProgram: samtools (Tools for alignments in the SAM format)\nVersion: 1.25 (Rust port)\n\nUsage:   samtools <command> [options]\n");
         std::process::exit(1);

@@ -1,0 +1,878 @@
+//! CSI and TBI indexes for VCF/BCF: htslib's hts_idx_* with min_shift/n_lvls as parameters (the BAI builder in
+//! index.rs fixes them at 14/5), the CSI/TBI writers, a loader, and bcf_index_build3 / tbx_index.
+
+use super::hdr::*;
+use super::io::{Comp, Reader};
+use super::rec::Record;
+use crate::bam::reg2bin;
+use crate::khash::KHash;
+use std::collections::HashMap;
+
+const HTS_MIN_MARKER_DIST: u64 = 0x10000;
+
+#[derive(Default)]
+pub struct Bins {
+    pub list: Vec<(u64, u64)>,
+    pub loff: u64,
+}
+
+#[derive(Default)]
+struct Lidx {
+    offset: Vec<u64>,
+    n: i64,
+}
+
+pub struct Index {
+    min_shift: i32,
+    n_lvls: i32,
+    n_bins: u32,
+    bidx: Vec<Option<KHash<Bins>>>,
+    lidx: Vec<Lidx>,
+    n: usize,
+    n_no_coor: u64,
+    save_tid: i32,
+    last_tid: i32,
+    save_bin: u32,
+    last_bin: u32,
+    save_off: u64,
+    last_off: u64,
+    off_beg: u64,
+    off_end: u64,
+    last_coor: i64,
+    n_mapped: u64,
+    n_unmapped: u64,
+    finished: bool,
+}
+
+fn bin_first(l: i32) -> u32 {
+    ((1u32 << ((l << 1) + l)) - 1) / 7
+}
+fn bin_parent(b: u32) -> u32 {
+    (b - 1) >> 3
+}
+
+fn insert_to_b(b: &mut KHash<Bins>, bin: u32, beg: u64, end: u64) {
+    let (k, ret) = b.put(bin);
+    let v = &mut b.vals[k as usize];
+    if ret != 0 {
+        v.list.clear();
+        v.loff = 0;
+    }
+    v.list.push((beg, end));
+}
+
+fn insert_to_l(l: &mut Lidx, beg: i64, end: i64, offset: u64, min_shift: i32) {
+    let beg = beg >> min_shift;
+    let end = (end - 1) >> min_shift;
+    if (l.offset.len() as i64) < end + 1 {
+        l.offset.resize((end + 1) as usize, u64::MAX);
+    }
+    for i in beg..=end {
+        let o = &mut l.offset[i as usize];
+        if *o == u64::MAX {
+            *o = offset;
+        }
+    }
+    if l.n < end + 1 {
+        l.n = end + 1;
+    }
+}
+
+impl Index {
+    /// hts_idx_init(n, fmt, offset0, min_shift, n_lvls)
+    pub fn new(n: usize, offset0: u64, min_shift: i32, n_lvls: i32) -> Index {
+        let mut bidx = Vec::new();
+        bidx.resize_with(n, || None);
+        let mut lidx = Vec::new();
+        lidx.resize_with(n, Lidx::default);
+        Index {
+            min_shift,
+            n_lvls,
+            n_bins: (((1i64 << (3 * n_lvls + 3)) - 1) / 7) as u32,
+            bidx,
+            lidx,
+            n,
+            n_no_coor: 0,
+            save_tid: -1,
+            last_tid: -1,
+            save_bin: 0xffff_ffff,
+            last_bin: 0xffff_ffff,
+            save_off: offset0,
+            last_off: offset0,
+            off_beg: offset0,
+            off_end: offset0,
+            last_coor: 0xffff_ffff,
+            n_mapped: 0,
+            n_unmapped: 0,
+            finished: false,
+        }
+    }
+
+    fn maxpos(&self) -> i64 {
+        1i64 << (self.min_shift + self.n_lvls * 3)
+    }
+
+    fn meta_bin(&self) -> u32 {
+        self.n_bins + 1
+    }
+
+    fn bidx_mut(&mut self, tid: i32) -> &mut KHash<Bins> {
+        self.bidx[tid as usize].get_or_insert_with(KHash::new)
+    }
+
+    /// hts_idx_push
+    pub fn push(&mut self, tid: i32, mut beg: i64, mut end: i64, offset: u64, is_mapped: bool) -> Result<(), ()> {
+        if tid < 0 {
+            beg = -1;
+            end = 0;
+        }
+        let maxpos = self.maxpos();
+        if tid >= 0 && (beg > maxpos || end > maxpos) {
+            let kind = if self.min_shift == 14 && self.n_lvls == 5 { "tbi" } else { "csi" };
+            warn(&format!(
+                "[E::hts_idx_check_range] Region {}..{} cannot be stored in a {} index. Try using a csi index",
+                beg, end, kind
+            ));
+            return Err(());
+        }
+        if tid >= 0 && tid as usize >= self.bidx.len() {
+            self.bidx.resize_with(tid as usize + 1, || None);
+            self.lidx.resize_with(tid as usize + 1, Lidx::default);
+        }
+        if (self.n as i64) < tid as i64 + 1 {
+            self.n = tid as usize + 1;
+        }
+        if self.finished {
+            return Ok(());
+        }
+        if self.last_tid != tid || (self.last_tid >= 0 && tid < 0) {
+            if tid >= 0 && self.n_no_coor != 0 {
+                warn("[E::hts_idx_push] NO_COOR reads not in a single block at the end");
+                return Err(());
+            }
+            if tid >= 0 && self.bidx[tid as usize].is_some() {
+                warn("[E::hts_idx_push] Chromosome blocks not continuous");
+                return Err(());
+            }
+            self.last_tid = tid;
+            self.last_bin = 0xffff_ffff;
+        } else if tid >= 0 && self.last_coor > beg {
+            warn(&format!(
+                "[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}",
+                tid + 1,
+                self.last_coor + 1,
+                beg + 1
+            ));
+            return Err(());
+        }
+        if end < beg {
+            warn("[E::hts_idx_push] Invalid record on sequence");
+            return Err(());
+        }
+        if tid >= 0 {
+            self.bidx_mut(tid);
+            if beg < 0 {
+                beg = 0;
+            }
+            if end <= 0 {
+                end = 1;
+            }
+            let lo = self.last_off;
+            let ms = self.min_shift;
+            insert_to_l(&mut self.lidx[tid as usize], beg, end, lo, ms);
+        } else {
+            self.n_no_coor += 1;
+        }
+        let bin = reg2bin(beg, end, self.min_shift, self.n_lvls) as u32;
+        if self.last_bin != bin {
+            if self.save_bin != 0xffff_ffff {
+                let (st, sb, so, lo) = (self.save_tid, self.save_bin, self.save_off, self.last_off);
+                insert_to_b(self.bidx_mut(st), sb, so, lo);
+            }
+            if self.last_bin == 0xffff_ffff && self.save_bin != 0xffff_ffff {
+                self.off_end = self.last_off;
+                let mb = self.meta_bin();
+                let (st, ob, oe, nm, nu) = (self.save_tid, self.off_beg, self.off_end, self.n_mapped, self.n_unmapped);
+                let b = self.bidx_mut(st);
+                insert_to_b(b, mb, ob, oe);
+                insert_to_b(b, mb, nm, nu);
+                self.n_mapped = 0;
+                self.n_unmapped = 0;
+                self.off_beg = self.off_end;
+            }
+            self.save_off = self.last_off;
+            self.save_bin = bin;
+            self.last_bin = bin;
+            self.save_tid = tid;
+        }
+        if is_mapped {
+            self.n_mapped += 1;
+        } else {
+            self.n_unmapped += 1;
+        }
+        self.last_off = offset;
+        self.last_coor = beg;
+        Ok(())
+    }
+
+    /// hts_idx_finish
+    pub fn finish(&mut self, final_offset: u64) {
+        if self.finished {
+            return;
+        }
+        if self.save_tid >= 0 {
+            let mb = self.meta_bin();
+            let (st, sb, so, ob, nm, nu) =
+                (self.save_tid, self.save_bin, self.save_off, self.off_beg, self.n_mapped, self.n_unmapped);
+            let b = self.bidx_mut(st);
+            insert_to_b(b, sb, so, final_offset);
+            insert_to_b(b, mb, ob, final_offset);
+            insert_to_b(b, mb, nm, nu);
+        }
+        for i in 0..self.n {
+            self.update_loff(i);
+            self.compress_binning(i);
+        }
+        self.finished = true;
+    }
+
+    fn bin_bot(&self, bin: u32) -> u32 {
+        let mut l = 0;
+        let mut b = bin;
+        while b > 0 {
+            l += 1;
+            b = bin_parent(b);
+        }
+        (bin - bin_first(l)) << ((self.n_lvls - l) * 3)
+    }
+
+    fn update_loff(&mut self, i: usize) {
+        let n_bins = self.n_bins;
+        let bots: Vec<(u32, u32)>;
+        {
+            let lidx = &mut self.lidx[i];
+            let mut l = lidx.n - 2;
+            while l >= 0 {
+                if lidx.offset[l as usize] == u64::MAX {
+                    lidx.offset[l as usize] = lidx.offset[l as usize + 1];
+                }
+                l -= 1;
+            }
+        }
+        let Some(bidx) = self.bidx[i].as_ref() else { return };
+        bots = (0..bidx.n_buckets)
+            .filter(|&k| bidx.exists(k))
+            .map(|k| (k, bidx.keys[k as usize]))
+            .collect();
+        let bots: Vec<(u32, u64)> = bots
+            .into_iter()
+            .map(|(k, key)| {
+                let loff = if key < n_bins {
+                    let bot = self.bin_bot(key);
+                    let lidx = &self.lidx[i];
+                    if (bot as i64) < lidx.n { lidx.offset[bot as usize] } else { 0 }
+                } else {
+                    0
+                };
+                (k, loff)
+            })
+            .collect();
+        let bidx = self.bidx[i].as_mut().unwrap();
+        for (k, loff) in bots {
+            bidx.vals[k as usize].loff = loff;
+        }
+    }
+
+    fn compress_binning(&mut self, i: usize) {
+        let n_bins = self.n_bins;
+        let n_lvls = self.n_lvls;
+        let Some(bidx) = self.bidx[i].as_mut() else { return };
+        for l in (1..=n_lvls).rev() {
+            let start = bin_first(l);
+            for k in 0..bidx.n_buckets {
+                if !bidx.exists(k) {
+                    continue;
+                }
+                let key = bidx.keys[k as usize];
+                if key >= n_bins || key < start {
+                    continue;
+                }
+                {
+                    let p = &mut bidx.vals[k as usize];
+                    if l < n_lvls && p.list.len() > 1 {
+                        p.list.sort_by_key(|c| c.0);
+                    }
+                    let n = p.list.len();
+                    if (p.list[n - 1].1 >> 16).wrapping_sub(p.list[0].0 >> 16) >= HTS_MIN_MARKER_DIST {
+                        continue;
+                    }
+                }
+                let kp = bidx.get(bin_parent(key));
+                if kp == bidx.n_buckets {
+                    continue;
+                }
+                let moved = std::mem::take(&mut bidx.vals[k as usize].list);
+                bidx.vals[kp as usize].list.extend_from_slice(&moved);
+                bidx.del(k);
+            }
+        }
+        let k0 = bidx.get(0);
+        if k0 != bidx.n_buckets {
+            bidx.vals[k0 as usize].list.sort_by_key(|c| c.0);
+        }
+        for k in 0..bidx.n_buckets {
+            if !bidx.exists(k) || bidx.keys[k as usize] >= n_bins {
+                continue;
+            }
+            let p = &mut bidx.vals[k as usize].list;
+            let mut m = 0usize;
+            for l in 1..p.len() {
+                if p[m].1 >> 16 >= p[l].0 >> 16 {
+                    if p[m].1 < p[l].1 {
+                        p[m].1 = p[l].1;
+                    }
+                } else {
+                    m += 1;
+                    p[m] = p[l];
+                }
+            }
+            p.truncate(m + 1);
+        }
+    }
+
+    /// Uncompressed CSI bytes (hts_idx_save_as, HTS_FMT_CSI).
+    pub fn csi_bytes(&self, meta: &[u8]) -> Vec<u8> {
+        let mut d = b"CSI\x01".to_vec();
+        d.extend_from_slice(&(self.min_shift as u32).to_le_bytes());
+        d.extend_from_slice(&(self.n_lvls as u32).to_le_bytes());
+        d.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        d.extend_from_slice(meta);
+        self.core(&mut d, meta, true);
+        d
+    }
+
+    /// Uncompressed TBI bytes (meta: the tabix conf and names).
+    pub fn tbi_bytes(&self, meta: &[u8]) -> Vec<u8> {
+        let mut d = b"TBI\x01".to_vec();
+        self.core(&mut d, meta, false);
+        d
+    }
+
+    fn core(&self, d: &mut Vec<u8>, meta: &[u8], csi: bool) {
+        let vcf = meta.len() >= 4 && u32::from_le_bytes(meta[..4].try_into().unwrap()) == 2;
+        let mut nids = self.n;
+        if vcf {
+            nids = (0..self.n).filter(|&i| self.bidx.get(i).map(|b| b.is_some()).unwrap_or(false)).count();
+        }
+        d.extend_from_slice(&(nids as u32).to_le_bytes());
+        if !csi && !meta.is_empty() {
+            d.extend_from_slice(meta);
+        }
+        for i in 0..self.n {
+            let b = self.bidx.get(i).and_then(|b| b.as_ref());
+            if nids == self.n || b.is_some() {
+                d.extend_from_slice(&(b.map(|b| b.size).unwrap_or(0) as u32).to_le_bytes());
+            }
+            if let Some(b) = b {
+                for k in 0..b.n_buckets {
+                    if !b.exists(k) {
+                        continue;
+                    }
+                    let p = &b.vals[k as usize];
+                    d.extend_from_slice(&b.keys[k as usize].to_le_bytes());
+                    if csi {
+                        d.extend_from_slice(&p.loff.to_le_bytes());
+                    }
+                    d.extend_from_slice(&(p.list.len() as u32).to_le_bytes());
+                    for &(u, v) in &p.list {
+                        d.extend_from_slice(&u.to_le_bytes());
+                        d.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            if !csi {
+                let l = &self.lidx[i];
+                d.extend_from_slice(&(l.n.max(0) as u32).to_le_bytes());
+                for j in 0..l.n.max(0) as usize {
+                    d.extend_from_slice(&l.offset[j].to_le_bytes());
+                }
+            }
+        }
+        d.extend_from_slice(&self.n_no_coor.to_le_bytes());
+    }
+}
+
+fn bin_maxpos(min_shift: i32, n_lvls: i32) -> i64 {
+    1i64 << (min_shift + n_lvls * 3)
+}
+
+/// hts_adjust_csi_settings
+fn adjust_csi(max_len_in: i64, min_shift: i32, n_lvls: i32) -> (i32, i32) {
+    const MAX_N_LVLS: i32 = 9;
+    let max_len = max_len_in + 256;
+    if max_len <= bin_maxpos(min_shift, MAX_N_LVLS) {
+        let mut n_lvls = n_lvls;
+        let mut maxpos = bin_maxpos(min_shift, n_lvls);
+        while max_len > maxpos {
+            n_lvls += 1;
+            maxpos *= 8;
+        }
+        return (min_shift, n_lvls);
+    }
+    let n_lvls = MAX_N_LVLS;
+    let mut ms = min_shift;
+    let mut maxpos = bin_maxpos(ms, n_lvls);
+    while max_len > maxpos {
+        ms += 1;
+        maxpos *= 2;
+    }
+    warn(&format!(
+        "[W::hts_adjust_csi_settings] Adjusted min_shift from {} to {} due to longest reference of {} bases.",
+        min_shift, ms, max_len_in
+    ));
+    (ms, n_lvls)
+}
+
+fn tbx_meta(names: &[Vec<u8>]) -> Vec<u8> {
+    let mut m = Vec::new();
+    for v in [2u32, 1, 2, 0, b'#' as u32, 0] {
+        m.extend_from_slice(&v.to_le_bytes());
+    }
+    let l: usize = names.iter().map(|n| n.len() + 1).sum();
+    m.extend_from_slice(&(l as u32).to_le_bytes());
+    for n in names {
+        m.extend_from_slice(n);
+        m.push(0);
+    }
+    m
+}
+
+/// bcf_index_build3: a CSI (min_shift > 0) or TBI (0) for a BGZF VCF or BCF; the uncompressed index bytes,
+/// or the error code (-2 open, -3 not BGZF, -1 other).
+pub fn build_index(path: &str, min_shift: i32) -> Result<Vec<u8>, i32> {
+    let mut r = match Reader::open(path) {
+        Ok(r) => r,
+        Err((Some(r), _)) => {
+            return Err(if r.comp != Comp::Bgzf { -3 } else { -1 });
+        }
+        Err((None, _)) => return Err(-2),
+    };
+    if r.comp != Comp::Bgzf {
+        return Err(-3);
+    }
+    if r.is_bcf {
+        if min_shift == 0 {
+            warn("[E::bcf_index_build3] TBI indices for BCF files are not supported");
+            return Err(-1);
+        }
+        let h = &r.header;
+        let mut max_len = 0i64;
+        let mut nids = 0;
+        for i in 0..h.ctgs.len() {
+            if h.ctgs[i].is_empty() {
+                continue;
+            }
+            max_len = max_len.max(h.ctg_len(i as i32));
+            nids += 1;
+        }
+        if max_len == 0 {
+            max_len = (1i64 << 31) - 1;
+        }
+        let (ms, nl) = adjust_csi(max_len, min_shift, 0);
+        let mut idx = Index::new(nids, r.tell(), ms, nl);
+        let mut rec = Record::default();
+        loop {
+            match r.read(&mut rec) {
+                Err(()) => return Err(-1),
+                Ok(false) => break,
+                Ok(true) => {}
+            }
+            let t = r.tell();
+            if idx.push(rec.rid, rec.pos, rec.pos + rec.rlen, t, true).is_err() {
+                return Err(-1);
+            }
+        }
+        idx.finish(r.tell());
+        return Ok(idx.csi_bytes(&[]));
+    }
+    // VCF: tbx_index
+    let fmt_csi = min_shift > 0;
+    let (mut min_shift, mut n_lvls) = if fmt_csi { (min_shift, (31 - min_shift + 2) / 3) } else { (14, 5) };
+    let mut max_ref_len = 0i64;
+    for hr in &r.header.hrecs {
+        if hr.key != b"contig" {
+            continue;
+        }
+        let mut line = Vec::new();
+        hr.format(true, &mut line);
+        if let Some(i) = line[8..].windows(6).position(|w| w == b"length") {
+            let mut p = &line[8 + i + 6..];
+            while p.first().map(|&c| c == b' ' || c == b'=').unwrap_or(false) {
+                p = &p[1..];
+            }
+            let (v, _) = strtoll(p);
+            max_ref_len = max_ref_len.max(v);
+        }
+    }
+    let mut last_off = r.tell();
+    let mut idx: Option<Index> = None;
+    let mut tids: HashMap<Vec<u8>, i32> = HashMap::new();
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let line = match r.read_raw_line() {
+            Err(_) => return Err(-1),
+            Ok(None) => break,
+            Ok(Some(l)) => l,
+        };
+        if line.first() == Some(&b'#') {
+            last_off = r.tell();
+            continue;
+        }
+        if idx.is_none() {
+            if fmt_csi {
+                if max_ref_len > 0 {
+                    let (a, b) = adjust_csi(max_ref_len, min_shift, n_lvls);
+                    min_shift = a;
+                    n_lvls = b;
+                } else {
+                    const MAX_N: i32 = 9;
+                    n_lvls = if min_shift < 10 {
+                        MAX_N
+                    } else if min_shift < 25 {
+                        MAX_N - (min_shift - 10) / 3
+                    } else {
+                        4
+                    };
+                }
+            }
+            idx = Some(Index::new(0, last_off, min_shift, n_lvls));
+        }
+        let Some((name, beg, end)) = tbx_parse(&line) else { return Err(-1) };
+        let tid = match tids.get(&name) {
+            Some(&t) => t,
+            None => {
+                let t = names.len() as i32;
+                tids.insert(name.clone(), t);
+                names.push(name);
+                t
+            }
+        };
+        let t = r.tell();
+        if idx.as_mut().unwrap().push(tid, beg, end, t, true).is_err() {
+            return Err(-1);
+        }
+    }
+    let mut idx = idx.unwrap_or_else(|| Index::new(0, last_off, min_shift, n_lvls));
+    idx.finish(r.tell());
+    let meta = tbx_meta(&names);
+    Ok(if fmt_csi { idx.csi_bytes(&meta) } else { idx.tbi_bytes(&meta) })
+}
+
+/// "KEY=" at the start of INFO or after ';' (strstr semantics of tbx_parse1).
+fn info_value(s: &[u8], key: &[u8]) -> Option<usize> {
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let i = find(s, key)?;
+    if i == 0 {
+        return Some(key.len());
+    }
+    let mut k = vec![b';'];
+    k.extend_from_slice(key);
+    let j = find(s, &k)?;
+    Some(j + 1 + key.len())
+}
+
+fn svlen_on_ref(a: &[u8]) -> bool {
+    if a.len() < 5 || a[0] != b'<' || (a[4] != b'>' && a[4] != b':') {
+        return false;
+    }
+    matches!(&a[..4], b"<CNV" | b"<DEL" | b"<DUP" | b"<INV") && a[a.len() - 1] == b'>'
+}
+
+/// tbx_parse1 for the VCF preset: name, 0-based begin, end.
+fn tbx_parse(line: &[u8]) -> Option<(Vec<u8>, i64, i64)> {
+    let mut name: Option<Vec<u8>> = None;
+    let mut beg: i64 = -1;
+    let mut end: i64 = -1;
+    let mut alcnt = 0usize;
+    let mut use_svlen = false;
+    let mut getlen = false;
+    let mut svl: HashMap<usize, bool> = HashMap::new();
+    let (mut reflen, mut svlen, mut fmtlen) = (0i64, 0i64, 0i64);
+    let mut lenpos: i64 = -1;
+    let mut id = 1;
+    let mut b = 0usize;
+    let mut i = 0usize;
+    while i <= line.len() {
+        if i < line.len() && line[i] != b'\t' {
+            i += 1;
+            continue;
+        }
+        let f = &line[b..i];
+        if id == 1 {
+            name = Some(f.to_vec());
+        } else if id == 2 {
+            let (v, n) = strtoll(f);
+            if n == 0 {
+                return None;
+            }
+            beg = v;
+            end = beg;
+            beg -= 1;
+            if beg < 0 {
+                warn("[W::tbx_parse1] Coordinate <= 0 detected. Did you forget to use the -0 option?");
+                beg = 0;
+            }
+            if end < 1 {
+                end = 1;
+            }
+        } else if id == 4 {
+            if b < i {
+                end = beg + (i - b) as i64;
+            }
+            alcnt += 1;
+            reflen = (i - b) as i64;
+        } else if id == 5 {
+            for a in f.split(|&c| c == b',') {
+                alcnt += 1;
+                if alcnt > 65535 {
+                    break;
+                }
+                if svlen_on_ref(a) {
+                    svl.insert(alcnt - 1, true);
+                    use_svlen = true;
+                } else if a == b"<*>" || a == b"<NON_REF>" {
+                    getlen = true;
+                }
+            }
+        } else if id == 8 {
+            if let Some(p) = info_value(f, b"END=") {
+                if p < f.len() && f[p] != b'.' {
+                    let (v, _) = strtoll(&f[p..]);
+                    if v <= beg {
+                        super::text::warn_once(
+                            "tbxend",
+                            &format!(
+                                "[W::tbx_parse1] VCF INFO/END={} is smaller than POS at {}:{}\nThis tag will be ignored. Note: only one invalid END tag will be reported.",
+                                v,
+                                String::from_utf8_lossy(name.as_deref().unwrap_or(b"")),
+                                beg
+                            ),
+                        );
+                    } else {
+                        end = v;
+                    }
+                }
+            }
+            if let Some(p) = info_value(f, b"SVLEN=") {
+                let mut d = 1;
+                let mut rest = &f[p..];
+                while d < alcnt {
+                    let mut tmp;
+                    if use_svlen && svl.get(&d).copied().unwrap_or(false) {
+                        tmp = strtoll(rest).0;
+                        if tmp < 0 {
+                            tmp = -tmp;
+                        }
+                    } else {
+                        tmp = 1;
+                    }
+                    if svlen < tmp {
+                        svlen = tmp;
+                    }
+                    let c = rest.iter().position(|&x| x == b',');
+                    d += 1;
+                    match c {
+                        None => break,
+                        Some(c) => rest = &rest[c + 1..],
+                    }
+                }
+            }
+        } else if getlen && id == 9 {
+            for (k, key) in f.split(|&c| c == b':').enumerate() {
+                if key == b"LEN" {
+                    lenpos = k as i64;
+                    break;
+                }
+            }
+        } else if id > 9 && getlen && lenpos != -1 {
+            let parts: Vec<&[u8]> = f.split(|&c| c == b':').collect();
+            let tmp = if (lenpos as usize) < parts.len() { strtoll(parts[lenpos as usize]).0 } else { 0 };
+            if fmtlen < tmp {
+                fmtlen = tmp;
+            }
+        }
+        if getlen && id == 9 && lenpos == -1 {
+            break;
+        }
+        b = i + 1;
+        id += 1;
+        i += 1;
+    }
+    let mut tmp = reflen.max(svlen).max(fmtlen);
+    tmp += beg;
+    if end < tmp {
+        end = tmp;
+    }
+    let name = name?;
+    if beg < 0 || end < 0 {
+        return None;
+    }
+    Some((name, beg, end))
+}
+
+/// A CSI or TBI index read back: per reference the chunks of every bin, the meta block, the stats.
+#[derive(Default)]
+pub struct Loaded {
+    pub min_shift: i32,
+    pub n_lvls: i32,
+    pub meta: Vec<u8>,
+    pub refs: Vec<LoadedRef>,
+    pub n_no_coor: u64,
+    pub tbi: bool,
+}
+
+#[derive(Default)]
+pub struct LoadedRef {
+    pub bins: Vec<(u32, Vec<(u64, u64)>)>,
+    pub stats: (u64, u64),
+    pub has: bool,
+}
+
+impl Loaded {
+    pub fn parse(b: &[u8]) -> Option<Loaded> {
+        if b.len() < 8 {
+            return None;
+        }
+        let mut p = 4usize;
+        let u32_ = |p: &mut usize| -> Option<u32> {
+            let v = u32::from_le_bytes(b.get(*p..*p + 4)?.try_into().ok()?);
+            *p += 4;
+            Some(v)
+        };
+        let u64_ = |p: &mut usize| -> Option<u64> {
+            let v = u64::from_le_bytes(b.get(*p..*p + 8)?.try_into().ok()?);
+            *p += 8;
+            Some(v)
+        };
+        let mut l = Loaded::default();
+        let csi = match &b[..4] {
+            b"CSI\x01" => {
+                l.min_shift = u32_(&mut p)? as i32;
+                l.n_lvls = u32_(&mut p)? as i32;
+                let lm = u32_(&mut p)? as usize;
+                l.meta = b.get(p..p + lm)?.to_vec();
+                p += lm;
+                true
+            }
+            b"TBI\x01" => {
+                l.tbi = true;
+                l.min_shift = 14;
+                l.n_lvls = 5;
+                false
+            }
+            _ => return None,
+        };
+        let n = u32_(&mut p)? as usize;
+        if l.tbi {
+            let lnm = u32::from_le_bytes(b.get(p + 24..p + 28)?.try_into().ok()?) as usize;
+            l.meta = b.get(p..p + 28 + lnm)?.to_vec();
+            p += 28 + lnm;
+        }
+        let n_bins = (((1i64 << (3 * l.n_lvls + 3)) - 1) / 7) as u32;
+        for _ in 0..n {
+            let mut r = LoadedRef::default();
+            let nb = u32_(&mut p)?;
+            r.has = nb > 0;
+            for _ in 0..nb {
+                let bin = u32_(&mut p)?;
+                if csi {
+                    u64_(&mut p)?;
+                }
+                let nc = u32_(&mut p)?;
+                let mut ch = Vec::with_capacity(nc as usize);
+                for _ in 0..nc {
+                    let a = u64_(&mut p)?;
+                    let z = u64_(&mut p)?;
+                    ch.push((a, z));
+                }
+                if bin == n_bins + 1 {
+                    if ch.len() >= 2 {
+                        r.stats = (ch[1].0, ch[1].1);
+                    }
+                    continue;
+                }
+                r.bins.push((bin, ch));
+            }
+            if !csi {
+                let nl = u32_(&mut p)?;
+                for _ in 0..nl {
+                    u64_(&mut p)?;
+                }
+            }
+            l.refs.push(r);
+        }
+        if let Some(v) = b.get(p..p + 8) {
+            l.n_no_coor = u64::from_le_bytes(v.try_into().unwrap());
+        }
+        Some(l)
+    }
+
+    /// Reads a (gzip/BGZF-compressed) CSI or TBI file.
+    pub fn load(path: &str) -> Option<Loaded> {
+        let f = std::fs::File::open(path).ok()?;
+        let mut g = crate::textin::Gunzip::new(f).ok()?;
+        let mut b = Vec::new();
+        use std::io::Read;
+        g.read_to_end(&mut b).ok()?;
+        Loaded::parse(&b)
+    }
+
+    pub fn meta_bin_stats(&self, i: i32) -> (u64, u64, bool) {
+        match self.refs.get(i as usize) {
+            Some(r) if i >= 0 => (r.stats.0, r.stats.1, r.has),
+            _ => (0, 0, false),
+        }
+    }
+
+    /// The smallest chunk start of ref i (where its records begin).
+    pub fn first_offset(&self, i: i32) -> Option<u64> {
+        if i < 0 {
+            return None;
+        }
+        let r = self.refs.get(i as usize)?;
+        r.bins.iter().flat_map(|(_, ch)| ch.iter().map(|c| c.0)).min()
+    }
+
+    /// The sequence names of a tabix meta block.
+    pub fn tbx_names(&self) -> Option<Vec<Vec<u8>>> {
+        let m = &self.meta;
+        if m.len() < 28 {
+            return None;
+        }
+        let l = u32::from_le_bytes(m[24..28].try_into().unwrap()) as usize;
+        if 28 + l > m.len() {
+            return None;
+        }
+        Some(m[28..28 + l].split(|&c| c == 0).filter(|n| !n.is_empty()).map(|n| n.to_vec()).collect())
+    }
+}
+
+/// The index path for a VCF/BCF file (bcf_index_load / tbx_index_load order).
+pub fn find_index(path: &str, is_bcf: bool) -> Option<String> {
+    let c = if is_bcf { [".csi", ".tbi"] } else { [".tbi", ".csi"] };
+    for ext in c {
+        let p = format!("{}{}", path, ext);
+        if std::fs::metadata(&p).map(|m| !m.is_dir()).unwrap_or(false) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// hts_idx_save_as: the index bytes BGZF-compressed.
+pub fn write_index_file(path: &str, data: &[u8]) -> std::io::Result<()> {
+    let f = std::fs::File::create(path)?;
+    let mut w = crate::out::BgzfOut::new(Box::new(f), None, 0);
+    w.write_all(data)?;
+    w.finish()
+}

@@ -362,6 +362,7 @@ dependencies = [
 name = "samtools-rs"
 version = "0.1.0"
 dependencies = [
+ "libdeflater",
  "noodles-bam",
  "noodles-bgzf",
  "noodles-core",

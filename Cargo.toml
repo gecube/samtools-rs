@@ -8,12 +8,18 @@ publish = false
 name = "samtools"
 path = "src/main.rs"
 
+# The same program as bcftools (slice 4): main() dispatches on argv[0].
+[[bin]]
+name = "bcftools"
+path = "src/main.rs"
+
 [dependencies]
 noodles-bgzf = { version = "0.54", features = ["libdeflate"] }
 noodles-bam = "0.100"
 noodles-sam = "0.95"
 noodles-csi = "0.64"
 noodles-core = "0.21"
+libdeflater = "1.27"
 
 [profile.release]
 lto = true
