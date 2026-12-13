@@ -16,7 +16,34 @@ pub const BGZF_EOF: [u8; 28] = [
 
 enum SrcKind {
     File(File),
-    Stdin(io::Stdin),
+    Stdin(io::BufReader<Fd0>),
+}
+
+/// fd 0, read directly rather than through std's 8 KiB `Stdin` buffer. Wrapped in a buffer of the size htslib's
+/// hFILE gives it (hfile.c `blksize`, clamped by `hfile_init` for reading: 128 KiB for a pipe, else st_blksize), so a
+/// command reads a pipe in the same chunks samtools does. That decides how much of an upstream writer's output is
+/// taken before a command exits early: with 8 KiB reads, `bcftools view -Ou | bcftools query` with a format the
+/// header lacks left the writer blocked on a full Linux pipe and killed by SIGPIPE where bcftools' view exits 0.
+pub struct Fd0(std::mem::ManuallyDrop<File>);
+
+impl Read for Fd0 {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+fn stdin_src() -> io::BufReader<Fd0> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    const MAXCAP: usize = 128 * 1024;
+    // SAFETY: fd 0 stays open for the life of the process; ManuallyDrop keeps it from being closed here.
+    let f = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
+    let cap = match f.metadata() {
+        Ok(m) if m.file_type().is_fifo() => MAXCAP,
+        Ok(m) if m.blksize() > 0 => (m.blksize() as usize).min(MAXCAP),
+        _ => MAXCAP,
+    };
+    io::BufReader::with_capacity(cap, Fd0(f))
 }
 
 /// The compressed stream, tracking its offset (shared with the multithreaded reader's thread) so
@@ -113,7 +140,7 @@ impl Seek for Src {
 }
 
 pub fn open_src(path: &str) -> io::Result<Src> {
-    let kind = if path == "-" { SrcKind::Stdin(io::stdin()) } else { SrcKind::File(File::open(path)?) };
+    let kind = if path == "-" { SrcKind::Stdin(stdin_src()) } else { SrcKind::File(File::open(path)?) };
     Ok(Src { kind, pos: Arc::new(AtomicU64::new(0)), pre: Vec::new(), pre_off: 0 })
 }
 
