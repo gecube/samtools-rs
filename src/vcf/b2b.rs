@@ -4,7 +4,7 @@
 //! Floating point follows the C build exactly: f32 where C has float, the same evaluation order, and fused
 //! multiply-adds where Apple clang -O2 contracted them (read off the disassembly of bam2bcf.o, errmod.o, kfunc.o).
 
-use super::baq::{SEQ_NT16_INT, qat, seqi};
+use super::baq::{SEQ_NT16_INT, exp10, fmac, qat, seqi};
 use super::plp::{Node, Pileup1};
 use crate::bam::{BAM_FREVERSE, BAM_FUNMAP, Record};
 
@@ -45,7 +45,6 @@ pub const B2B_INDEL_NULL: i32 = 10000;
 unsafe extern "C" {
     fn lgamma(x: f64) -> f64;
     fn log1p(x: f64) -> f64;
-    fn __exp10(x: f64) -> f64;
     fn drand48() -> f64;
     fn srand48(seed: std::ffi::c_long);
 }
@@ -54,11 +53,6 @@ unsafe extern "C" {
 pub fn hts_srand48(seed: i64) {
     // SAFETY: plain libc calls.
     unsafe { srand48(seed as std::ffi::c_long) }
-}
-
-pub fn exp10(x: f64) -> f64 {
-    // SAFETY: libm function.
-    unsafe { __exp10(x) }
 }
 
 /// errmod_t (depcorr 0.17, eta 0.03); the beta table is filled per (q, n) row on first use.
@@ -79,7 +73,7 @@ impl Errmod {
         fk[0] = 1.0;
         let base = 1. - depcorr;
         for (n, v) in fk.iter_mut().enumerate().skip(1) {
-            *v = base.powf(n as f64).mul_add(1.0 - eta, eta);
+            *v = fmac(base.powf(n as f64), 1.0 - eta, eta);
         }
         let mut lc = vec![0f64; 256 * 256];
         for n in 1..256usize {
@@ -100,7 +94,7 @@ impl Errmod {
         let mut lhet = vec![0f64; 256 * 256];
         for n in 0..256usize {
             for k in 0..256usize {
-                lhet[n << 8 | k] = (-ln2).mul_add(n as f64, lc[n << 8 | k]);
+                lhet[n << 8 | k] = fmac(-ln2, n as f64, lc[n << 8 | k]);
             }
         }
         Errmod { fk, lc, beta: vec![0f64; 64 * 256 * 256], beta_done: vec![false; 64 * 256], lhet, le, le1 }
@@ -114,12 +108,12 @@ impl Errmod {
         let (le, le1) = (self.le[q], self.le1[q]);
         let m10 = f64::from_bits(0xc0115f2ced384f28); // -10. / M_LN10
         let row = q << 16 | n << 8;
-        let mut sum1 = (n as f64).mul_add(le, self.lc[n << 8 | n]);
+        let mut sum1 = fmac(n as f64, le, self.lc[n << 8 | n]);
         self.beta[row + n] = f64::INFINITY;
         let mut k = n as i64 - 1;
         while k >= 0 {
             let ku = k as usize;
-            let t = ((n - ku) as f64).mul_add(le1, (ku as f64).mul_add(le, self.lc[n << 8 | ku])) - sum1;
+            let t = fmac((n - ku) as f64, le1, fmac(ku as f64, le, self.lc[n << 8 | ku])) - sum1;
             // SAFETY: libm log1p.
             let sum = sum1 + unsafe { log1p(t.exp()) };
             self.beta[row + ku] = m10 * (sum1 - sum);
@@ -163,7 +157,7 @@ impl Errmod {
             self.beta_row(qual, n);
             let fk = self.fk[w[basestrand]];
             fsum[base] += fk;
-            bsum[base] = fk.mul_add(self.beta[qual << 16 | n << 8 | c[base] as usize], bsum[base]);
+            bsum[base] = fmac(fk, self.beta[qual << 16 | n << 8 | c[base] as usize], bsum[base]);
             c[base] += 1;
             w[basestrand] += 1;
         }
@@ -193,7 +187,7 @@ impl Errmod {
                     tmp2 += c[i];
                 }
                 let lh = self.lhet[cjk << 8 | c[k] as usize];
-                let v = if tmp2 != 0 { lh.mul_add(-4.343, tmp1 as f64) as f32 } else { (lh * -4.343) as f32 };
+                let v = if tmp2 != 0 { fmac(lh, -4.343, tmp1 as f64) as f32 } else { (lh * -4.343) as f32 };
                 q[j * m + k] = v;
                 q[k * m + j] = v;
             }
@@ -615,9 +609,9 @@ pub fn kf_erfc(x: f64) -> f64 {
     }
     let expntl = (z * z * -0.5).exp();
     let p = if z < 10. / std::f64::consts::SQRT_2 {
-        let num = z.mul_add(P6, P5).mul_add(z, P4).mul_add(z, P3).mul_add(z, P2).mul_add(z, P1).mul_add(z, P0);
+        let num = fmac(fmac(fmac(fmac(fmac(fmac(z, P6, P5), z, P4), z, P3), z, P2), z, P1), z, P0);
         let den =
-            z.mul_add(Q7, Q6).mul_add(z, Q5).mul_add(z, Q4).mul_add(z, Q3).mul_add(z, Q2).mul_add(z, Q1).mul_add(z, Q0);
+            fmac(fmac(fmac(fmac(fmac(fmac(fmac(z, Q7, Q6), z, Q5), z, Q4), z, Q3), z, Q2), z, Q1), z, Q0);
         expntl * num / den
     } else {
         expntl / 2.506628274631001 / (z + 1. / (z + 2. / (z + 3. / (z + 4. / (z + 0.65)))))
@@ -665,7 +659,7 @@ pub fn calc_vdb(pos: &[i32]) -> f64 {
             continue;
         }
         let ad = ((i as u32 as f32) - mean_pos).abs() as f64;
-        mean_diff = (v as f64).mul_add(ad, mean_diff as f64) as f32;
+        mean_diff = fmac(v as f64, ad, mean_diff as f64) as f32;
     }
     mean_diff /= dp as u32 as f32;
     let ipos = mean_diff as i32;
@@ -712,7 +706,7 @@ pub fn mwu_bias_z(a: &[i32], b: &[i32]) -> f64 {
         l += a[i] as i64 * nb;
         let s = na + nb;
         let p = a[i] as i64 + b[i] as i64;
-        d = (3.0 * s as f64 * p as f64).mul_add((s + p) as f64, d);
+        d = fmac(3.0 * s as f64 * p as f64, (s + p) as f64, d);
         na += a[i] as i64;
         nb += b[i] as i64;
     }
@@ -720,7 +714,7 @@ pub fn mwu_bias_z(a: &[i32], b: &[i32]) -> f64 {
         return f64::INFINITY;
     }
     let nn = (na + nb) as f64;
-    let u = (e as f64).mul_add(0.5, l as f64);
+    let u = fmac(e as f64, 0.5, l as f64);
     let m = na as f64 * nb as f64 / 2.0;
     let var2 = na as f64 * nb as f64 * d / (12.0 * nn * (nn - 1.));
     if var2 <= 0. {
@@ -761,12 +755,12 @@ pub fn calc_seg_bias(bcr: &[CallRet], call: &mut Call) {
         let tmp;
         if oi != 0 {
             let oif = oi as f64;
-            let t = logsumexp2(log_2_1f, oif.mul_add(log2, log_f) - q);
-            tmp = t + ((oif.mul_add(log_qp, log_f) - q) + p);
+            let t = logsumexp2(log_2_1f, fmac(oif, log2, log_f) - q);
+            tmp = t + ((fmac(oif, log_qp, log_f) - q) + p);
         } else {
             let a = 2. * f * (1. - f);
             let x = (f * f) * (-2. * q).exp();
-            tmp = (1. - f).mul_add(1. - f, a.mul_add((-q).exp(), x)).ln() + p;
+            tmp = fmac(1. - f, 1. - f, fmac(a, (-q).exp(), x)).ln() + p;
         }
         sum += tmp;
     }

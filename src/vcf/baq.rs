@@ -10,6 +10,38 @@ use crate::bam::Record;
 const EI: f64 = 0.25;
 const EM: f64 = 0.33333333333;
 
+/// `a*b + c` as the oracle's C compiler evaluates a contractible expression: one fused multiply-add where Apple
+/// clang on arm64 (-ffp-contract=on) emits fmadd (the sites are read off the oracle objects' disassembly), and a
+/// rounded multiply then add elsewhere (x86-64 builds have no FMA instruction at the baseline ISA).
+#[inline(always)]
+pub fn fmac(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+    {
+        a * b + c
+    }
+}
+
+/// `pow(10, x)` as the oracle calls it: clang on Apple platforms turns it into `__exp10(x)`; gcc keeps `pow`.
+pub fn exp10(x: f64) -> f64 {
+    #[cfg(target_vendor = "apple")]
+    {
+        unsafe extern "C" {
+            fn __exp10(x: f64) -> f64;
+        }
+        // SAFETY: a libm function.
+        unsafe { __exp10(x) }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        // the base hidden from the optimizer, which would otherwise rewrite pow(10, x) itself
+        std::hint::black_box(10f64).powf(x)
+    }
+}
+
 pub const BAQ_APPLY: i32 = 1;
 pub const BAQ_EXTEND: i32 = 2;
 pub const BAQ_REDO: i32 = 4;
@@ -28,7 +60,7 @@ fn qual2prob() -> &'static [f32; 256] {
     T.get_or_init(|| {
         let mut t = [0f32; 256];
         for (i, v) in t.iter_mut().enumerate() {
-            *v = 10f64.powf(-(i as f64) / 10.) as f32; // g_qual2prob[i] = pow(10, -i/10.) into a float
+            *v = exp10(-(i as f64) / 10.) as f32; // g_qual2prob[i] = pow(10, -i/10.) into a float
         }
         t
     })
@@ -156,7 +188,7 @@ pub fn probaln_glocal(
             }
             let a = mm * f[row + u];
             let cc = mm * f[row + u + 1];
-            sum += a.mul_add(s_m, cc * s_i);
+            sum += fmac(a, s_m, cc * s_i);
         }
         s[lq as usize + 1] = sum;
     }
@@ -167,11 +199,11 @@ pub fn probaln_glocal(
         for i in 0..=(lq as usize + 1) {
             p *= s[i];
             if p < 1e-100 {
-                pr1 = p.ln().mul_add(-4.343, pr1);
+                pr1 = fmac(p.ln(), -4.343, pr1);
                 p = 1.;
             }
         }
-        pr1 = (p * l_ref as f64 * lq as f64).ln().mul_add(-4.343, pr1);
+        pr1 = fmac((p * l_ref as f64 * lq as f64).ln(), -4.343, pr1);
         (pr1 + 0.499) as i32
     };
     let Some((state, q)) = out else {
@@ -206,9 +238,9 @@ pub fn probaln_glocal(
         while k >= beg {
             let (x, yy) = (xi as usize, yi as usize);
             let e = if k >= l_ref { 0. } else { ee[cond(rf[k as usize], qyi1)] * b[yy + 3] };
-            let v1 = e.mul_add(m[3], e4 * b[yy + 1]);
-            let v0 = m[2].mul_add(xi_5, e.mul_add(m[0], e1 * b[yy + 1]));
-            let v2 = e.mul_add(m[6], m[8] * xi_5) * y;
+            let v1 = fmac(e, m[3], e4 * b[yy + 1]);
+            let v0 = fmac(m[2], xi_5, fmac(e, m[0], e1 * b[yy + 1]));
+            let v2 = fmac(e, m[6], m[8] * xi_5) * y;
             xi_5 = v2;
             b[x + 1] = n * v1;
             b[x] = n * v0;
@@ -240,7 +272,7 @@ pub fn probaln_glocal(
         }
         max /= sum;
         state[(i - 1) as usize] = max_k;
-        let k = (1. - max).ln().mul_add(-4.343, 0.499) as i32;
+        let k = fmac((1. - max).ln(), -4.343, 0.499) as i32;
         q[(i - 1) as usize] = if k > 100 { 99 } else { k as u8 };
     }
     pr
@@ -362,7 +394,7 @@ pub fn sam_cap_mapq(b: &Record, rf: &[u8], ref_len: i64, mut thres: i32) -> i32 
         t *= len as f64 / (i + 1) as f64;
     }
     // t = q - 4.343 * log(t) + clip_q / 5.;  (q - 4.343*log(t) fused)
-    t = t.ln().mul_add(-4.343, q as f64) + clip_q as f64 / 5.;
+    t = fmac(t.ln(), -4.343, q as f64) + clip_q as f64 / 5.;
     if t > thres as f64 {
         return -1;
     }

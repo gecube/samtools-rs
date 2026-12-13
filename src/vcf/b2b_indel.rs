@@ -3,7 +3,7 @@
 //! `(score&0xff)*.8 + iscore*2` and the indelQ reduction `(1. - tmp/111.) * indelQ + .499`.
 
 use super::b2b::{B2B_INDEL_NULL, CallAux};
-use super::baq::{ProbalnPar, SEQ_NT16_INT, SEQ_NT16_TABLE, probaln_glocal, qat, seqi};
+use super::baq::{ProbalnPar, SEQ_NT16_INT, SEQ_NT16_TABLE, fmac, probaln_glocal, qat, seqi};
 use super::plp::{Node, Pileup1};
 use crate::bam::{BAM_FUNMAP, Record};
 
@@ -542,7 +542,7 @@ fn align_score(
             }
         }
     }
-    let l = ((score & 0xff) as f64).mul_add(0.8, (iscore * 2) as f64) as i32;
+    let l = fmac((score & 0xff) as f64, 0.8, (iscore * 2) as f64) as i32;
     score = (score & !0xff) | if 255 < l { 255 } else { l };
     score
 }
@@ -594,7 +594,7 @@ fn compute_indel_q(
             }
             let mut seq_q = seq_q0;
             let tmp = sc[0] >> 6 & 0xff;
-            indel_q = if tmp > 111 { 0 } else { (1. - tmp as f64 / 111.).mul_add(indel_q as f64, 0.499) as i32 };
+            indel_q = if tmp > 111 { 0 } else { fmac(1. - tmp as f64 / 111., indel_q as f64, 0.499) as i32 };
             if indel_q > seq_q {
                 indel_q = seq_q;
             }

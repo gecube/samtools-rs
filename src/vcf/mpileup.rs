@@ -900,7 +900,7 @@ fn mplp_realn(cols: &[Vec<Pileup1>], nodes: &mut [Node], flag: u32, max_read_len
                     if lm >= realn_dist * 4 && rm >= realn_dist * 4 {
                         continue;
                     }
-                    let frac = 0.05f64.mul_add((nt > 20) as i32 as f64, 0.15);
+                    let frac = super::baq::fmac(0.05, (nt > 20) as i32 as f64, 0.15);
                     if lm >= realn_dist && rm >= realn_dist && (has_clip as f64) < frac * nt as f64 {
                         continue;
                     }
