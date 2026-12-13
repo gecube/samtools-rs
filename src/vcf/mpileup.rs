@@ -44,24 +44,43 @@ fn atoi(s: &str) -> i32 {
     (if neg { -v } else { v }) as i32
 }
 
-/// strtod's prefix: (value, bytes used)
+/// strtod on a decimal prefix (leading space, sign, digits, fraction, exponent): (value, bytes used; 0 when no
+/// number was read).
 fn strtod(s: &[u8]) -> (f64, usize) {
-    let mut end = 0;
-    let mut best = (0f64, 0usize);
-    while end < s.len() {
-        end += 1;
-        if let Ok(st) = std::str::from_utf8(&s[..end]) {
-            let t = st.trim_start();
-            if let Ok(v) = t.parse::<f64>() {
-                if !t.ends_with(['e', 'E', '+', '-', '.']) || t == "." {
-                    best = (v, end);
-                } else {
-                    best = (v, end);
-                }
-            }
+    let mut i = 0;
+    while i < s.len() && isspace(s[i]) {
+        i += 1;
+    }
+    let start = i;
+    if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
+        i += 1;
+    }
+    let digits = |i: &mut usize| {
+        let b = *i;
+        while *i < s.len() && s[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i - b
+    };
+    let mut nd = digits(&mut i);
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        nd += digits(&mut i);
+    }
+    if nd == 0 {
+        return (0., 0);
+    }
+    if i < s.len() && (s[i] == b'e' || s[i] == b'E') {
+        let mut j = i + 1;
+        if j < s.len() && (s[j] == b'+' || s[j] == b'-') {
+            j += 1;
+        }
+        if digits(&mut j) > 0 {
+            i = j;
         }
     }
-    best
+    let v = std::str::from_utf8(&s[start..i]).ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.);
+    (v, i)
 }
 
 // ---------------------------------------------------------------- samples (bam_sample.c)
@@ -198,11 +217,15 @@ impl BamSmpl {
             let qid = find(text, p2, b"\tID:").map(|x| x + 4);
             let rsm = find(text, p2, b"\tSM:").map(|x| x + 4);
             let (Some(qi), Some(ri)) = (qid, rsm) else { break };
-            let end_of = |s: usize| s + text[s..].iter().position(|&c| c == 0 || c == b'\t' || c == b'\n').unwrap_or(text.len() - s);
+            let end_of = |s: usize| {
+                s + text[s..].iter().position(|&c| c == 0 || c == b'\t' || c == b'\n').unwrap_or(text.len() - s)
+            };
             let id = text[qi..end_of(qi)].to_vec();
             let mut r = text[ri..end_of(ri)].to_vec();
             if id == b"*" || id == b"?" {
-                eprintln!("Error: the read group IDs \"*\" and \"?\" have a special meaning in the mpileup code. Please fix the code or the bam: {fname}");
+                eprintln!(
+                    "Error: the read group IDs \"*\" and \"?\" have a special meaning in the mpileup code. Please fix the code or the bam: {fname}"
+                );
                 std::process::exit(255);
             }
             let mut accept = true;
@@ -1042,7 +1065,8 @@ fn call2bcf(bc: &mut Call, bca: &CallAux, ids: &Ids, fmt_flag: u32, rf: Option<&
     fmt_ints(&mut ind, ids.pl, &bc.pl[..npl], n);
     let mut n_fmt = 1;
     if fmt_flag & B2B_FMT_DP != 0 {
-        let v: Vec<i32> = (0..n).map(|i| bc.dp4[4 * i] + bc.dp4[4 * i + 1] + bc.dp4[4 * i + 2] + bc.dp4[4 * i + 3]).collect();
+        let v: Vec<i32> =
+            (0..n).map(|i| bc.dp4[4 * i] + bc.dp4[4 * i + 1] + bc.dp4[4 * i + 2] + bc.dp4[4 * i + 3]).collect();
         fmt_ints(&mut ind, ids.fdp, &v, n);
         n_fmt += 1;
     }
@@ -1258,7 +1282,8 @@ pub fn main_mpileup(args: &[String]) -> i32 {
     for (k, v) in &pairs {
         match k.as_str() {
             "x" => conf.flag &= !MPLP_SMART_OVERLAPS,
-            "nu" | "skip-any-unset" | "lu" | "rf" | "skip-all-unset" | "ns" | "ff" | "skip-any-set" | "ls" | "skip-all-set" => {
+            "nu" | "skip-any-unset" | "lu" | "rf" | "skip-all-unset" | "ns" | "ff" | "skip-any-set" | "ls"
+            | "skip-all-set" => {
                 let f = crate::view::str2flag(v.as_bytes());
                 if f < 0 {
                     eprintln!("Could not parse --{k} {v}");
@@ -1365,7 +1390,9 @@ pub fn main_mpileup(args: &[String]) -> i32 {
         return 1;
     }
     if fasta.is_none() && !noref {
-        eprintln!("Error: mpileup requires the --fasta-ref option by default; use --no-reference to run without a fasta reference");
+        eprintln!(
+            "Error: mpileup requires the --fasta-ref option by default; use --no-reference to run without a fasta reference"
+        );
         return 1;
     }
     let files: Vec<String> = match file_list {
@@ -1410,7 +1437,11 @@ fn run(
                 Ok(data) => {
                     let tab = true;
                     let lower = rf.to_ascii_lowercase();
-                    if lower.ends_with(".bed") || lower.ends_with(".bed.gz") || lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") {
+                    if lower.ends_with(".bed")
+                        || lower.ends_with(".bed.gz")
+                        || lower.ends_with(".vcf")
+                        || lower.ends_with(".vcf.gz")
+                    {
                         eprintln!("[mpileup] BED/VCF regions files are not supported by this port: {rf}");
                         return 1;
                     }
@@ -1504,7 +1535,7 @@ fn run(
         }
         i += 1;
     }
-    let Some(mut hdr) = hdr else {
+    let Some(hdr) = hdr else {
         eprintln!("[mpileup] failed to find a file header with usable read groups");
         return 1;
     };
@@ -1520,10 +1551,7 @@ fn run(
     let mut w = match opened {
         Ok(w) => w,
         Err(e) => {
-            eprintln!(
-                "[mpileup] failed to write to {}: {e}",
-                output_fname.as_deref().unwrap_or("standard output")
-            );
+            eprintln!("[mpileup] failed to write to {}: {e}", output_fname.as_deref().unwrap_or("standard output"));
             return 1;
         }
     };
@@ -1559,30 +1587,46 @@ fn run(
     }
     add("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Raw read depth\">");
     if ff & B2B_INFO_VDB != 0 {
-        add("##INFO=<ID=VDB,Number=1,Type=Float,Description=\"Variant Distance Bias for filtering splice-site artefacts in RNA-seq data (bigger is better)\",Version=\"3\">");
+        add(
+            "##INFO=<ID=VDB,Number=1,Type=Float,Description=\"Variant Distance Bias for filtering splice-site artefacts in RNA-seq data (bigger is better)\",Version=\"3\">",
+        );
     }
     if ff & B2B_INFO_RPBZ != 0 {
-        add("##INFO=<ID=RPBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Read Position Bias (closer to 0 is better)\">");
+        add(
+            "##INFO=<ID=RPBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Read Position Bias (closer to 0 is better)\">",
+        );
     }
     if ff & B2B_INFO_MQBZ != 0 {
-        add("##INFO=<ID=MQBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Mapping Quality Bias (closer to 0 is better)\">");
+        add(
+            "##INFO=<ID=MQBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Mapping Quality Bias (closer to 0 is better)\">",
+        );
     }
     if ff & B2B_INFO_BQBZ != 0 {
-        add("##INFO=<ID=BQBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Base Quality Bias (closer to 0 is better)\">");
+        add(
+            "##INFO=<ID=BQBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Base Quality Bias (closer to 0 is better)\">",
+        );
     }
     if ff & B2B_INFO_MQSBZ != 0 {
-        add("##INFO=<ID=MQSBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Mapping Quality vs Strand Bias (closer to 0 is better)\">");
+        add(
+            "##INFO=<ID=MQSBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Mapping Quality vs Strand Bias (closer to 0 is better)\">",
+        );
     }
     if ff & B2B_INFO_SCBZ != 0 {
-        add("##INFO=<ID=SCBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Soft-Clip Length Bias (closer to 0 is better)\">");
+        add(
+            "##INFO=<ID=SCBZ,Number=1,Type=Float,Description=\"Mann-Whitney U-z test of Soft-Clip Length Bias (closer to 0 is better)\">",
+        );
     }
     if ff & B2B_INFO_SGB != 0 {
-        add("##INFO=<ID=SGB,Number=1,Type=Float,Description=\"Segregation based metric, http://samtools.github.io/bcftools/rd-SegBias.pdf\">");
+        add(
+            "##INFO=<ID=SGB,Number=1,Type=Float,Description=\"Segregation based metric, http://samtools.github.io/bcftools/rd-SegBias.pdf\">",
+        );
     }
     if ff & B2B_INFO_MQ0F != 0 {
         add("##INFO=<ID=MQ0F,Number=1,Type=Float,Description=\"Fraction of MQ0 reads (smaller is better)\">");
     }
-    add("##INFO=<ID=I16,Number=16,Type=Float,Description=\"Auxiliary tag used for calling, see description of bcf_callret1_t in bam2bcf.h\">");
+    add(
+        "##INFO=<ID=I16,Number=16,Type=Float,Description=\"Auxiliary tag used for calling, see description of bcf_callret1_t in bam2bcf.h\">",
+    );
     add("##INFO=<ID=QS,Number=R,Type=Float,Description=\"Auxiliary tag used for calling\">");
     add("##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"List of Phred-scaled genotype likelihoods\">");
     if ff & B2B_FMT_DP != 0 {
@@ -1678,8 +1722,15 @@ fn run(
     mplp.set_maxcnt(conf.max_depth);
     conf.max_indel_depth *= nsmpl as i32;
     let confr = &conf;
-    let mut inputs =
-        Inputs { conf: confr, files: infiles, bam_ids, hdr: hdr.clone_for_mpileup(), bsmpl, fasta, refs: RefCache { slots: [(-1, None), (-1, None)] } };
+    let mut inputs = Inputs {
+        conf: confr,
+        files: infiles,
+        bam_ids,
+        hdr,
+        bsmpl,
+        fasta,
+        refs: RefCache { slots: [(-1, None), (-1, None)] },
+    };
     let mut ctx = Ctx { mplp, bca, bc, bcr, ids, nsmpl, w, vh };
     let mut ret = 0;
     match regs {
@@ -1689,7 +1740,7 @@ fn run(
                     for fi in 0..nfiles {
                         let fname = inputs.bsmpl.files[inputs.bam_ids[fi]].fname.clone();
                         let idx = inputs.files[fi].idx.take().unwrap();
-                        match open_region(&idx, &mut hdr, seq, *beg, *end, &fname) {
+                        match open_region(&idx, &mut inputs.hdr, seq, *beg, *end, &fname) {
                             Ok(it) => inputs.files[fi].it = Some(it),
                             Err(code) => return code,
                         }
@@ -1728,15 +1779,6 @@ fn open_region(idx: &Index, h: &mut Header, seq: &[u8], beg: u32, end: u32, fnam
     }
     eprintln!("[E::mpileup] the sequence \"{}\" not found: {fname}", String::from_utf8_lossy(seq));
     Err(1)
-}
-
-trait HeaderClone {
-    fn clone_for_mpileup(&self) -> Header;
-}
-impl HeaderClone for Header {
-    fn clone_for_mpileup(&self) -> Header {
-        Header { text: self.text.clone(), names: self.names.clone(), lens: self.lens.clone(), hrecs: None }
-    }
 }
 
 struct Ctx {

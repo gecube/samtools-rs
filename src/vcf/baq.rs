@@ -47,7 +47,13 @@ fn cond(r: u8, qb: u8) -> usize {
 
 /// probaln_glocal: the phred-scaled likelihood; with `out` (state, q) also the backward pass and MAP.
 /// Returns i32::MIN on invalid input.
-pub fn probaln_glocal(rf: &[u8], query: &[u8], iqual: &[u8], c: &ProbalnPar, out: Option<(&mut [i32], &mut [u8])>) -> i32 {
+pub fn probaln_glocal(
+    rf: &[u8],
+    query: &[u8],
+    iqual: &[u8],
+    c: &ProbalnPar,
+    out: Option<(&mut [i32], &mut [u8])>,
+) -> i32 {
     let l_ref = rf.len() as i32;
     let lq = query.len() as i32;
     if lq >= i32::MAX - 2 {
@@ -94,7 +100,13 @@ pub fn probaln_glocal(rf: &[u8], query: &[u8], iqual: &[u8], c: &ProbalnPar, out
         let mut sum = 0.;
         for k in 1..=end {
             let (rr, qb) = (rf[(k - 1) as usize], query[0]);
-            let e = if rr > 3 || qb > 3 { 1. } else if rr == qb { 1. - qual[0] } else { qual[0] * EM };
+            let e = if rr > 3 || qb > 3 {
+                1.
+            } else if rr == qb {
+                1. - qual[0]
+            } else {
+                qual[0] * EM
+            };
             let u = i_dim + set_u(bw, 1, k);
             f[u] = e * b_m;
             f[u + 1] = EI * b_i;
@@ -391,10 +403,7 @@ pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32
     let mut bq = b.aux_find(*b"BQ");
     if let Some(t) = bq {
         if !redo_baq && !check_tag(b, t) {
-            eprintln!(
-                "[W::realn_check_tag] Read {} BQ tag is wrong length",
-                String::from_utf8_lossy(b.qname())
-            );
+            eprintln!("[W::realn_check_tag] Read {} BQ tag is wrong length", String::from_utf8_lossy(b.qname()));
             fix_bq = true;
         }
     }
@@ -565,7 +574,8 @@ pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32
                 }
                 for i in y..y + l {
                     let iu = i as usize;
-                    bq[iu] = if (state[iu] & 3) != 0 || (state[iu] >> 2) as i64 != x - xb + (i - y) { 0 } else { q[iu] };
+                    bq[iu] =
+                        if (state[iu] & 3) != 0 || (state[iu] >> 2) as i64 != x - xb + (i - y) { 0 } else { q[iu] };
                 }
                 let (yu, lu) = (y as usize, l as usize);
                 if lu > 0 {

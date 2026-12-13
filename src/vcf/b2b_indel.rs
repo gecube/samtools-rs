@@ -130,7 +130,13 @@ fn cigar2qlen(b: &Record) -> i32 {
 }
 
 /// bcf_cgp_find_types: (types, max_rd_len, ref_type, N) or None.
-fn find_types(plps: &[Vec<Pileup1>], nodes: &[Node], pos: i32, bca: &mut CallAux, rf: &[u8]) -> Option<(Vec<i32>, i32, usize, usize)> {
+fn find_types(
+    plps: &[Vec<Pileup1>],
+    nodes: &[Node],
+    pos: i32,
+    bca: &mut CallAux,
+    rf: &[u8],
+) -> Option<(Vec<i32>, i32, usize, usize)> {
     let n_total: usize = plps.iter().map(|v| v.len()).sum();
     bca.max_support = 0;
     bca.max_frac = 0.;
@@ -229,7 +235,8 @@ fn ref_sample(plps: &[Vec<Pileup1>], nodes: &[Node], rf: &[u8], left: i32, right
                         let j_end = if right - x < l { right - x } else { l };
                         while j < j_end {
                             let idx = (x + j - left) as usize;
-                            cns[idx] = cns[idx].wrapping_add(if seqi(b, (y + j) as usize) == ref0[idx] { 1 } else { 1 << 16 });
+                            cns[idx] =
+                                cns[idx].wrapping_add(if seqi(b, (y + j) as usize) == ref0[idx] { 1 } else { 1 << 16 });
                             j += 1;
                         }
                     }
@@ -742,7 +749,9 @@ pub fn gap_prep(plps: &mut [Vec<Pileup1>], nodes: &[Node], pos: i32, bca: &mut C
                 if t == 0 {
                     let (sc_len, _slen, epos) = get_pos(bca, p, b);
                     if !(epos >= 0 && (epos as usize) < bca.npos) || !(0..100).contains(&sc_len) {
-                        eprintln!("Assertion failed: (epos >= 0 && epos < bca->npos), function bcf_call_gap_prep, file bam2bcf_indel.c, line 838.");
+                        eprintln!(
+                            "Assertion failed: (epos >= 0 && epos < bca->npos), function bcf_call_gap_prep, file bam2bcf_indel.c, line 838."
+                        );
                         std::process::abort();
                     }
                     if p.indel != 0 {

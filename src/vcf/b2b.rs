@@ -5,7 +5,7 @@
 //! multiply-adds where Apple clang -O2 contracted them (read off the disassembly of bam2bcf.o, errmod.o, kfunc.o).
 
 use super::baq::{SEQ_NT16_INT, qat, seqi};
-use super::plp::{CD_SOFT_CLIP, Node, Pileup1};
+use super::plp::{Node, Pileup1};
 use crate::bam::{BAM_FREVERSE, BAM_FUNMAP, Record};
 
 pub const B2B_FMT_DP: u32 = 1 << 0;
@@ -446,7 +446,6 @@ pub fn glfgen(pl: &[Pileup1], nodes: &[Node], ref_base: i32, bca: &mut CallAux, 
     for p in pl {
         let node = &nodes[p.node];
         let b = &node.b;
-        let _ = node.cd & CD_SOFT_CLIP;
         if p.is_refskip || b.flag & BAM_FUNMAP != 0 {
             continue;
         }
@@ -555,11 +554,15 @@ pub fn glfgen(pl: &[Pileup1], nodes: &[Node], ref_base: i32, bca: &mut CallAux, 
                 }
             }
             if !(epos >= 0 && (epos as usize) < bca.npos) {
-                eprintln!("Assertion failed: (epos>=0 && epos<bca->npos), function bcf_call_glfgen, file bam2bcf.c, line 503.");
+                eprintln!(
+                    "Assertion failed: (epos>=0 && epos<bca->npos), function bcf_call_glfgen, file bam2bcf.c, line 503."
+                );
                 std::process::abort();
             }
             if !(sc_len >= 0 && (sc_len as usize) < bca.npos) {
-                eprintln!("Assertion failed: (sc_len>=0 && sc_len<bca->npos), function bcf_call_glfgen, file bam2bcf.c, line 504.");
+                eprintln!(
+                    "Assertion failed: (sc_len>=0 && sc_len<bca->npos), function bcf_call_glfgen, file bam2bcf.c, line 504."
+                );
                 std::process::abort();
             }
         }
@@ -613,7 +616,8 @@ pub fn kf_erfc(x: f64) -> f64 {
     let expntl = (z * z * -0.5).exp();
     let p = if z < 10. / std::f64::consts::SQRT_2 {
         let num = z.mul_add(P6, P5).mul_add(z, P4).mul_add(z, P3).mul_add(z, P2).mul_add(z, P1).mul_add(z, P0);
-        let den = z.mul_add(Q7, Q6).mul_add(z, Q5).mul_add(z, Q4).mul_add(z, Q3).mul_add(z, Q2).mul_add(z, Q1).mul_add(z, Q0);
+        let den =
+            z.mul_add(Q7, Q6).mul_add(z, Q5).mul_add(z, Q4).mul_add(z, Q3).mul_add(z, Q2).mul_add(z, Q1).mul_add(z, Q0);
         expntl * num / den
     } else {
         expntl / 2.506628274631001 / (z + 1. / (z + 2. / (z + 3. / (z + 4. / (z + 0.65)))))
@@ -893,8 +897,7 @@ pub fn call_combine(calls: &mut [CallRet], bca: &CallAux, ref_base: i32, call: &
     call.depth = 0;
     call.mq0 = 0;
     for r in calls.iter().take(n) {
-        call.depth =
-            call.depth.wrapping_add((r.anno[0] + r.anno[1] + r.anno[2] + r.anno[3]) as u32);
+        call.depth = call.depth.wrapping_add((r.anno[0] + r.anno[1] + r.anno[2] + r.anno[3]) as u32);
         call.ori_depth += r.ori_depth;
         call.mq0 += r.mq0;
         for j in 0..16 {
