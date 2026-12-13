@@ -1,0 +1,604 @@
+//! BAQ and mapping-quality capping as bcftools mpileup uses them: htslib 1.25 probaln.c (probaln_glocal, the
+//! compiled non-PROBALN_ORIG path) and realn.c (sam_prob_realn, sam_cap_mapq).
+//!
+//! Bit-exact with the C build: the same operations in the same order, f32 where C has float, and a fused
+//! multiply-add exactly where Apple clang -O2 fused one (found in the disassembly of probaln.o and realn.o):
+//! the backward pass, the last-row sum, the likelihood sum, the MAP quality and sam_cap_mapq's `q - 4.343*log(t)`.
+
+use crate::bam::Record;
+
+const EI: f64 = 0.25;
+const EM: f64 = 0.33333333333;
+
+pub const BAQ_APPLY: i32 = 1;
+pub const BAQ_EXTEND: i32 = 2;
+pub const BAQ_REDO: i32 = 4;
+
+/// probaln_par_t (d and e are float).
+#[derive(Clone, Copy)]
+pub struct ProbalnPar {
+    pub d: f32,
+    pub e: f32,
+    pub bw: i32,
+}
+
+fn qual2prob() -> &'static [f32; 256] {
+    use std::sync::OnceLock;
+    static T: OnceLock<[f32; 256]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0f32; 256];
+        for (i, v) in t.iter_mut().enumerate() {
+            *v = 10f64.powf(-(i as f64) / 10.) as f32; // g_qual2prob[i] = pow(10, -i/10.) into a float
+        }
+        t
+    })
+}
+
+#[inline(always)]
+fn set_u(b: i32, i: i32, k: i32) -> usize {
+    let x = if i - b > 0 { i - b } else { 0 };
+    ((k - x + 1) * 3) as usize
+}
+
+#[inline(always)]
+fn cond(r: u8, qb: u8) -> usize {
+    ((r > 3 || qb > 3) as usize) * 2 + (r == qb) as usize
+}
+
+/// probaln_glocal: the phred-scaled likelihood; with `out` (state, q) also the backward pass and MAP.
+/// Returns i32::MIN on invalid input.
+pub fn probaln_glocal(rf: &[u8], query: &[u8], iqual: &[u8], c: &ProbalnPar, out: Option<(&mut [i32], &mut [u8])>) -> i32 {
+    let l_ref = rf.len() as i32;
+    let lq = query.len() as i32;
+    if lq >= i32::MAX - 2 {
+        return i32::MIN;
+    }
+    if l_ref == 0 || lq == 0 {
+        return 0;
+    }
+    let mut bw = if l_ref > lq { l_ref } else { lq };
+    if bw > c.bw {
+        bw = c.bw;
+    }
+    if bw < (l_ref - lq).abs() {
+        bw = (l_ref - lq).abs();
+    }
+    let bw2 = bw * 2 + 1;
+    let i_dim = if bw2 < l_ref { (bw2 * 3 + 6) as usize } else { (l_ref * 3 + 6) as usize };
+    let t = qual2prob();
+    let qual: Vec<f64> = iqual.iter().map(|&x| t[x as usize] as f64).collect();
+    let s_m = 1. / (2 * lq + 2) as f64;
+    let s_i = s_m;
+    // m[] from float d, e: `1 - c->d - c->d` and `1 - c->e` are float operations, multiplied in double.
+    let (d, e) = (c.d, c.e);
+    let m = [
+        ((1f32 - d - d) as f64) * (1. - s_m),
+        (d as f64) * (1. - s_m),
+        (d as f64) * (1. - s_m),
+        ((1f32 - e) as f64) * (1. - s_i),
+        (e as f64) * (1. - s_i),
+        0.,
+        (1f32 - e) as f64,
+        0.,
+        e as f64,
+    ];
+    let b_m = ((1f32 - d) / l_ref as f32) as f64;
+    let b_i = (d / l_ref as f32) as f64;
+    let mut f = vec![0f64; (lq as usize + 1) * i_dim];
+    let mut s = vec![0f64; lq as usize + 2];
+    // forward
+    f[set_u(bw, 0, 0)] = 1.;
+    s[0] = 1.;
+    {
+        let end = if l_ref < bw + 1 { l_ref } else { bw + 1 };
+        let mut sum = 0.;
+        for k in 1..=end {
+            let (rr, qb) = (rf[(k - 1) as usize], query[0]);
+            let e = if rr > 3 || qb > 3 { 1. } else if rr == qb { 1. - qual[0] } else { qual[0] * EM };
+            let u = i_dim + set_u(bw, 1, k);
+            f[u] = e * b_m;
+            f[u + 1] = EI * b_i;
+            sum += f[u] + f[u + 1];
+        }
+        s[1] = sum;
+    }
+    for i in 2..=lq {
+        let beg = if i - bw > 1 { i - bw } else { 1 };
+        let end = if i + bw < l_ref { i + bw } else { l_ref };
+        let qli = qual[(i - 1) as usize];
+        let qyi = query[(i - 1) as usize];
+        let ee = [qli * EM, 1. - qli, 1., 1.];
+        let mm = 1. / s[(i - 1) as usize];
+        let xm = [mm * m[0], mm * m[3], mm * m[6], EI * mm * m[1], EI * mm * m[4]];
+        let mut xi = i as usize * i_dim + set_u(bw, i, beg);
+        let mut yi = (i - 1) as usize * i_dim + set_u(bw, i - 1, beg - 1);
+        let mut l_x0 = m[2] * f[xi];
+        let mut l_x2 = m[8] * f[xi + 2];
+        let mut sum = 0.;
+        for k in beg..=end {
+            let cd = cond(rf[(k - 1) as usize], qyi);
+            let z0 = xm[0] * f[yi];
+            let z1 = xm[1] * f[yi + 1];
+            let z2 = xm[2] * f[yi + 2];
+            let z3 = xm[3] * f[yi + 3];
+            let z4 = xm[4] * f[yi + 4];
+            f[xi] = ee[cd] * (z0 + z1 + z2);
+            f[xi + 1] = z3 + z4;
+            f[xi + 2] = l_x0 + l_x2;
+            sum += f[xi] + f[xi + 1] + f[xi + 2];
+            l_x0 = m[2] * f[xi];
+            l_x2 = m[8] * f[xi + 2];
+            xi += 3;
+            yi += 3;
+        }
+        s[i as usize] = sum;
+    }
+    {
+        let mm = 1. / s[lq as usize];
+        let mut sum = 0.;
+        let row = lq as usize * i_dim;
+        for k in 1..=l_ref {
+            let u = set_u(bw, lq, k);
+            if u < 3 || u >= i_dim {
+                continue;
+            }
+            let a = mm * f[row + u];
+            let cc = mm * f[row + u + 1];
+            sum += a.mul_add(s_m, cc * s_i);
+        }
+        s[lq as usize + 1] = sum;
+    }
+    // likelihood
+    let pr = {
+        let mut p = 1f64;
+        let mut pr1 = 0f64;
+        for i in 0..=(lq as usize + 1) {
+            p *= s[i];
+            if p < 1e-100 {
+                pr1 = p.ln().mul_add(-4.343, pr1);
+                p = 1.;
+            }
+        }
+        pr1 = (p * l_ref as f64 * lq as f64).ln().mul_add(-4.343, pr1);
+        (pr1 + 0.499) as i32
+    };
+    let Some((state, q)) = out else {
+        return pr;
+    };
+    // backward
+    let mut b = vec![0f64; (lq as usize + 1) * i_dim];
+    {
+        let row = lq as usize * i_dim;
+        for k in 1..=l_ref {
+            let u = set_u(bw, lq, k);
+            if u < 3 || u >= i_dim {
+                continue;
+            }
+            b[row + u] = s_m / s[lq as usize] / s[lq as usize + 1];
+            b[row + u + 1] = s_i / s[lq as usize] / s[lq as usize + 1];
+        }
+    }
+    let (e1, e4) = (EI * m[1], EI * m[4]);
+    for i in (1..lq).rev() {
+        let beg = if i - bw > 1 { i - bw } else { 1 };
+        let end = if i + bw < l_ref { i + bw } else { l_ref };
+        let y = if i > 1 { 1. } else { 0. };
+        let qli1 = qual[i as usize];
+        let qyi1 = query[i as usize];
+        let ee = [qli1 * EM, 1. - qli1, 1., 1.];
+        let mut xi = (i as usize * i_dim + set_u(bw, i, end)) as isize;
+        let mut yi = ((i + 1) as usize * i_dim + set_u(bw, i + 1, end)) as isize;
+        let mut xi_5 = b[xi as usize + 5];
+        let n = 1. / s[i as usize];
+        let mut k = end;
+        while k >= beg {
+            let (x, yy) = (xi as usize, yi as usize);
+            let e = if k >= l_ref { 0. } else { ee[cond(rf[k as usize], qyi1)] * b[yy + 3] };
+            let v1 = e.mul_add(m[3], e4 * b[yy + 1]);
+            let v0 = m[2].mul_add(xi_5, e.mul_add(m[0], e1 * b[yy + 1]));
+            let v2 = e.mul_add(m[6], m[8] * xi_5) * y;
+            xi_5 = v2;
+            b[x + 1] = n * v1;
+            b[x] = n * v0;
+            b[x + 2] = n * v2;
+            xi -= 3;
+            yi -= 3;
+            k -= 1;
+        }
+    }
+    // MAP
+    for i in 1..=lq {
+        let beg = if i - bw > 1 { i - bw } else { 1 };
+        let end = if i + bw < l_ref { i + bw } else { l_ref };
+        let mm = 1. / s[i as usize];
+        let fi = i as usize * i_dim;
+        let mut u = set_u(bw, i, beg);
+        let (mut sum, mut max, mut max_k) = (0., 0., -1i32);
+        for k in beg..=end {
+            let z1 = mm * f[fi + u] * b[fi + u];
+            let z2 = mm * f[fi + u + 1] * b[fi + u + 1];
+            let which = z2 > z1;
+            let zm = if which { z2 } else { z1 };
+            if zm > max {
+                max = zm;
+                max_k = ((k - 1) << 2) | which as i32;
+            }
+            sum += z1 + z2;
+            u += 3;
+        }
+        max /= sum;
+        state[(i - 1) as usize] = max_k;
+        let k = (1. - max).ln().mul_add(-4.343, 0.499) as i32;
+        q[(i - 1) as usize] = if k > 100 { 99 } else { k as u8 };
+    }
+    pr
+}
+
+#[inline]
+pub fn seqi(b: &Record, i: usize) -> u8 {
+    let d = b.data[b.seq_off() + (i >> 1)];
+    if i & 1 == 0 { d >> 4 } else { d & 0xf }
+}
+
+pub const SEQ_NT16_INT: [u8; 16] = [4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4];
+pub const SEQ_NT16_TABLE: [u8; 256] = {
+    let mut t = [15u8; 256];
+    let rows: [&[u8; 16]; 6] = [
+        b"\x01\x02\x04\x08\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x00\x0f\x0f",
+        b"\x0f\x01\x0e\x02\x0d\x0f\x0f\x04\x0b\x0f\x0f\x0c\x0f\x03\x0f\x0f",
+        b"\x0f\x0f\x05\x06\x08\x08\x07\x09\x0f\x0a\x0f\x0f\x0f\x0f\x0f\x0f",
+        b"\x0f\x01\x0e\x02\x0d\x0f\x0f\x04\x0b\x0f\x0f\x0c\x0f\x03\x0f\x0f",
+        b"\x0f\x0f\x05\x06\x08\x08\x07\x09\x0f\x0a\x0f\x0f\x0f\x0f\x0f\x0f",
+        b"\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f",
+    ];
+    let mut r = 0;
+    while r < 5 {
+        let mut j = 0;
+        while j < 16 {
+            t[48 + r * 16 + j] = rows[r][j];
+            j += 1;
+        }
+        r += 1;
+    }
+    t
+};
+
+/// The reference base at x as htslib reads `ref[x]` (a NUL past the end).
+#[inline]
+fn ref_at(rf: &[u8], x: i64) -> u8 {
+    if x >= 0 && (x as usize) < rf.len() { rf[x as usize] } else { 0 }
+}
+
+/// sam_cap_mapq: the capped mapping quality, or -1 to skip the read.
+pub fn sam_cap_mapq(b: &Record, rf: &[u8], ref_len: i64, mut thres: i32) -> i32 {
+    let qo = b.qual_off();
+    let qual = |z: usize| b.data[qo + z];
+    if thres < 0 {
+        thres = 40;
+    }
+    let (mut mm, mut q, mut len, mut clip_l, mut clip_q) = (0i32, 0i32, 0i32, 0i32, 0i32);
+    let mut y = 0usize;
+    let mut x = b.pos;
+    for i in 0..b.n_cigar as usize {
+        let c = b.cigar(i);
+        let (l, op) = ((c >> 4) as usize, c & 0xf);
+        if op == 0 || op == 7 || op == 8 {
+            let mut j = 0;
+            while j < l {
+                let z = y + j;
+                let xr = x + j as i64;
+                if xr >= ref_len || ref_at(rf, xr) == 0 {
+                    break;
+                }
+                let c1 = seqi(b, z);
+                let c2 = SEQ_NT16_TABLE[ref_at(rf, xr) as usize];
+                if c2 != 15 && c1 != 15 && qual(z) >= 13 {
+                    len += 1;
+                    if c1 != 0 && c1 != c2 && qual(z) >= 13 {
+                        mm += 1;
+                        q += if qual(z) > 33 { 33 } else { qual(z) as i32 };
+                    }
+                }
+                j += 1;
+            }
+            if j < l {
+                break;
+            }
+            x += l as i64;
+            y += l;
+            len += l as i32;
+        } else if op == 2 {
+            let mut j = 0;
+            while j < l {
+                let xr = x + j as i64;
+                if xr >= ref_len || ref_at(rf, xr) == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if j < l {
+                break;
+            }
+            x += l as i64;
+        } else if op == 4 {
+            for j in 0..l {
+                clip_q += qual(y + j) as i32;
+            }
+            clip_l += l as i32;
+            y += l;
+        } else if op == 5 {
+            clip_q += 13 * l as i32;
+            clip_l += l as i32;
+        } else if op == 1 {
+            y += l;
+        } else if op == 3 {
+            x += l as i64;
+        }
+    }
+    let _ = clip_l;
+    let mut t = 1f64;
+    for i in 0..mm {
+        t *= len as f64 / (i + 1) as f64;
+    }
+    // t = q - 4.343 * log(t) + clip_q / 5.;  (q - 4.343*log(t) fused)
+    t = t.ln().mul_add(-4.343, q as f64) + clip_q as f64 / 5.;
+    if t > thres as f64 {
+        return -1;
+    }
+    if t < 0. {
+        t = 0.;
+    }
+    t = ((thres as f64 - t) / thres as f64).sqrt() * thres as f64;
+    (t + 0.499) as i32
+}
+
+/// realn_check_tag: a Z tag whose string is exactly l_qseq long.
+fn check_tag(b: &Record, t: usize) -> bool {
+    if b.data[t] != b'Z' {
+        return false;
+    }
+    let v = &b.data[t + 1..];
+    let n = v.iter().position(|&c| c == 0).unwrap_or(v.len());
+    n == b.l_qseq as usize
+}
+
+/// sam_prob_realn. Returns 0 when BAQ was applied (or converted), negative otherwise, as htslib.
+pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32 {
+    let apply_baq = flag & BAQ_APPLY != 0;
+    let extend_baq = flag & BAQ_EXTEND != 0;
+    let redo_baq = flag & BAQ_REDO != 0;
+    let system = flag & (0xff << 3);
+    let mut conf = ProbalnPar { d: 0.001, e: 0.1, bw: 10 };
+    if b.l_qseq > 1000 || system > (1 << 3) {
+        conf.d = 1e-7;
+        conf.e = 1e-1;
+    }
+    let lq = b.l_qseq as usize;
+    let qo = b.qual_off();
+    if b.flag & crate::bam::BAM_FUNMAP != 0 || lq == 0 || b.data[qo] == 0xff {
+        return -1;
+    }
+    let mut fix_bq = false;
+    let mut bq = b.aux_find(*b"BQ");
+    if let Some(t) = bq {
+        if !redo_baq && !check_tag(b, t) {
+            eprintln!(
+                "[W::realn_check_tag] Read {} BQ tag is wrong length",
+                String::from_utf8_lossy(b.qname())
+            );
+            fix_bq = true;
+        }
+    }
+    let mut zq = b.aux_find(*b"ZQ");
+    if let Some(t) = zq {
+        if !check_tag(b, t) {
+            eprintln!("[E::realn_check_tag] Read {} ZQ tag is wrong length", String::from_utf8_lossy(b.qname()));
+            return -4;
+        }
+    }
+    if let (Some(t), true) = (bq, redo_baq) {
+        b.aux_del(t);
+        bq = None;
+        zq = b.aux_find(*b"ZQ");
+    }
+    if let (Some(_), Some(t)) = (bq, zq) {
+        b.aux_del(t);
+        zq = None;
+        bq = b.aux_find(*b"BQ");
+    }
+    if zq.is_none() && fix_bq {
+        if let Some(t) = bq {
+            b.aux_del(t);
+        }
+        bq = None;
+    }
+    if bq.is_some() || zq.is_some() {
+        if (apply_baq && zq.is_some()) || (!apply_baq && bq.is_some()) {
+            return -3;
+        }
+        if let (Some(t), true) = (bq, apply_baq) {
+            for i in 0..lq {
+                let q = b.data[qo + i];
+                let v = b.data[t + 1 + i];
+                b.data[qo + i] = if (q as i32) + 64 < v as i32 { 0 } else { (q as i32 - (v as i32 - 64)) as u8 };
+            }
+            b.data[t - 2] = b'Z';
+        } else if let (Some(t), false) = (zq, apply_baq) {
+            for i in 0..lq {
+                let v = b.data[t + 1 + i] as i32;
+                b.data[qo + i] = (b.data[qo + i] as i32 + (v - 64)) as u8;
+            }
+            b.data[t - 2] = b'B';
+        }
+        return 0;
+    }
+    // find the start and end of the alignment
+    let (mut x, mut y) = (b.pos, 0i64);
+    let (mut yb, mut ye, mut xb, mut xe) = (-1i64, -1i64, -1i64, -1i64);
+    for k in 0..b.n_cigar as usize {
+        let c = b.cigar(k);
+        let (op, l) = (c & 0xf, (c >> 4) as i64);
+        if op == 0 || op == 7 || op == 8 {
+            if yb < 0 {
+                yb = y;
+            }
+            if xb < 0 {
+                xb = x;
+            }
+            ye = y + l;
+            xe = x + l;
+            x += l;
+            y += l;
+        } else if op == 4 || op == 1 {
+            y += l;
+        } else if op == 2 {
+            x += l;
+        } else if op == 3 {
+            return -1;
+        }
+    }
+    if xb == -1 {
+        return -1;
+    }
+    let mut bw = 7i64;
+    if ((xe - xb) - (ye - yb)).abs() > bw {
+        bw = ((xe - xb) - (ye - yb)).abs() + 3;
+    }
+    conf.bw = bw as i32;
+    let l_qseq = lq as i64;
+    xb -= yb + bw / 2;
+    if xb < 0 {
+        xb = 0;
+    }
+    xe += l_qseq - ye + bw / 2;
+    if xe - xb - l_qseq > bw {
+        xb += (xe - xb - l_qseq - bw) / 2;
+        xe -= (xe - xb - l_qseq - bw) / 2;
+    }
+    let tseq: Vec<u8> = (0..lq).map(|i| SEQ_NT16_INT[seqi(b, i) as usize]).collect();
+    let mut tref = Vec::with_capacity((xe - xb).max(0) as usize);
+    let mut i = xb;
+    while i < xe {
+        if i >= ref_len || ref_at(rf, i) == 0 {
+            xe = i;
+            break;
+        }
+        tref.push(SEQ_NT16_INT[SEQ_NT16_TABLE[ref_at(rf, i) as usize] as usize]);
+        i += 1;
+    }
+    let qual: Vec<u8> = b.data[qo..qo + lq].to_vec();
+    let mut state = vec![0i32; lq];
+    let mut q = vec![0u8; lq];
+    if probaln_glocal(&tref[..(xe - xb).max(0) as usize], &tseq, &qual, &conf, Some((&mut state, &mut q))) == i32::MIN {
+        return -4;
+    }
+    let mut bq: Vec<u8> = qual.clone();
+    if !extend_baq {
+        let (mut x, mut y) = (b.pos, 0i64);
+        for k in 0..b.n_cigar as usize {
+            let c = b.cigar(k);
+            let (op, mut l) = (c & 0xf, (c >> 4) as i64);
+            if l == 0 {
+                continue;
+            }
+            if op == 0 || op == 7 || op == 8 {
+                if l > l_qseq - y {
+                    l = l_qseq - y;
+                }
+                for i in y..y + l {
+                    let iu = i as usize;
+                    if (state[iu] & 3) != 0 || (state[iu] >> 2) as i64 != x - xb + (i - y) {
+                        bq[iu] = 0;
+                    } else {
+                        bq[iu] = if bq[iu] < q[iu] { bq[iu] } else { q[iu] };
+                    }
+                }
+                x += l;
+                y += l;
+            } else if op == 4 || op == 1 {
+                if l > l_qseq - y {
+                    l = l_qseq - y;
+                }
+                y += l;
+            } else if op == 2 {
+                x += l;
+            }
+        }
+        for i in 0..lq {
+            bq[i] = qual[i].wrapping_sub(bq[i]).wrapping_add(64);
+        }
+    } else {
+        let mut left = vec![0u8; lq.max(1)];
+        let mut rght = vec![0u8; lq.max(1)];
+        let (mut x, mut y) = (b.pos, 0i64);
+        let mut len = 0i64;
+        let nc = b.n_cigar as usize;
+        for k in 0..nc {
+            let c = b.cigar(k);
+            let (op, mut l) = (c & 0xf, (c >> 4) as i64);
+            if op == 0 || op == 7 || op == 8 {
+                if k + 1 < nc {
+                    let nop = b.cigar(k + 1) & 0xf;
+                    if nop == 0 || nop == 7 || nop == 8 {
+                        len += l;
+                        continue;
+                    }
+                }
+                l += len;
+                len = 0;
+            }
+            if l == 0 {
+                continue;
+            }
+            if op == 0 || op == 7 || op == 8 {
+                if l > l_qseq - y {
+                    l = l_qseq - y;
+                }
+                for i in y..y + l {
+                    let iu = i as usize;
+                    bq[iu] = if (state[iu] & 3) != 0 || (state[iu] >> 2) as i64 != x - xb + (i - y) { 0 } else { q[iu] };
+                }
+                let (yu, lu) = (y as usize, l as usize);
+                if lu > 0 {
+                    left[yu] = bq[yu];
+                    for i in yu + 1..yu + lu {
+                        left[i] = if bq[i] > left[i - 1] { bq[i] } else { left[i - 1] };
+                    }
+                    rght[yu + lu - 1] = bq[yu + lu - 1];
+                    let mut i = yu as i64 + lu as i64 - 2;
+                    while i >= yu as i64 {
+                        let iu = i as usize;
+                        rght[iu] = if bq[iu] > rght[iu + 1] { bq[iu] } else { rght[iu + 1] };
+                        i -= 1;
+                    }
+                    for i in yu..yu + lu {
+                        bq[i] = if left[i] < rght[i] { left[i] } else { rght[i] };
+                    }
+                }
+                x += l;
+                y += l;
+            } else if op == 4 || op == 1 {
+                if l > l_qseq - y {
+                    l = l_qseq - y;
+                }
+                y += l;
+            } else if op == 2 {
+                x += l;
+            }
+        }
+        for i in 0..lq {
+            bq[i] = 64u8.wrapping_add(if qual[i] <= bq[i] { 0 } else { qual[i] - bq[i] });
+        }
+    }
+    let mut val = bq.clone();
+    val.push(0);
+    if apply_baq {
+        for i in 0..lq {
+            b.data[qo + i] = b.data[qo + i].wrapping_sub(bq[i].wrapping_sub(64));
+        }
+        b.aux_append(*b"ZQ", b'Z', &val);
+    } else {
+        b.aux_append(*b"BQ", b'Z', &val);
+    }
+    0
+}
