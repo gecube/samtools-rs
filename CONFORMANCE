@@ -3,4 +3,4 @@ commit 51daf744069e624d901e1d6c3a93f4e83f36f3aa
 date 2026-12-13
 platform macOS 27.0.1 arm64 (local, Mac16,7); oracle samtools/htslib 1.25 + libdeflate 1.27
 result slices 1-4: 104,729 / 104,744 comparisons locally, the 1M-read BAMs included; the 15 others are known (spec/known.tsv), port at 556bae4
-ci pending: the CI run on this commit replaces this line when it is green
+ci https://github.com/gecube/samtools-rs/actions/runs/49100173319 (port at 33bdb60: stdin read in hFILE-sized chunks): macOS 104,623 / 104,638 with 15 known, Linux 104,611 / 104,638 with 27 known (CI leaves out the two 1M-read BAMs)
