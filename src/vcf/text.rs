@@ -121,7 +121,10 @@ fn get_u32(x: &[u8], i: usize) -> u32 {
 
 impl Header {
     /// vcf_parse: one data line (no newline) into r. The header may gain dummy lines for undefined contigs/tags.
-    pub fn parse_vcf_line(&mut self, line: &[u8], r: &mut Record) -> Result<(), ()> {
+    /// `max_unpack` is bcf1_t's: 0 parses everything, otherwise parsing stops after the last part it asks for
+    /// (BCF_UN_STR 1: up to QUAL, BCF_UN_FLT 2: FILTER, BCF_UN_INFO 4: INFO, BCF_UN_FMT 8: the samples), and the
+    /// record's rlen then comes from what was parsed.
+    pub fn parse_vcf_line(&mut self, line: &[u8], r: &mut Record, max_unpack: u8) -> Result<(), ()> {
         *r = Record::default();
         if line.is_empty() {
             return Err(());
@@ -227,6 +230,17 @@ impl Header {
         } else {
             r.qual = FLOAT_MISSING;
         }
+        let stop = |s: &mut Vec<u8>, r: &mut Record, with_filter: bool, h: &Header| {
+            if !with_filter {
+                enc_size(s, 0, BT_NULL);
+            }
+            r.shared = std::mem::take(s);
+            r.rlen = h.get_rlen(r);
+        };
+        if max_unpack != 0 && max_unpack >> 1 == 0 {
+            stop(&mut s, r, false, self);
+            return Ok(());
+        }
         // FILTER
         need!();
         if !(e - b == 1 && line[b] == b'.') {
@@ -238,6 +252,10 @@ impl Header {
         } else {
             enc_vint(&mut s, &[], -1);
         }
+        if max_unpack != 0 && max_unpack >> 2 == 0 {
+            stop(&mut s, r, true, self);
+            return Ok(());
+        }
         // INFO
         need!();
         if !(e - b == 1 && line[b] == b'.') {
@@ -248,6 +266,10 @@ impl Header {
             }
         }
         r.shared = s;
+        if max_unpack != 0 && max_unpack >> 3 == 0 {
+            r.rlen = self.get_rlen(r);
+            return Ok(());
+        }
         // FORMAT
         if e < line.len() {
             let (nb, ne) = next(e + 1);

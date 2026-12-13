@@ -619,7 +619,34 @@ fn ac_stats(h: &Header, r: &Record) -> Option<(Vec<i64>, i64, Vec<f64>)> {
     Some((ac, an, af))
 }
 
+fn node_unpack(n: &Node, h: &Header) -> u8 {
+    match n {
+        Node::Bin(_, a, b) => node_unpack(a, h) | node_unpack(b, h),
+        Node::Neg(a) => node_unpack(a, h),
+        Node::Const(_) => 0,
+        Node::Field(f) => match f.kind {
+            "FILTER" => 2,
+            "INFO" | "FLAG" => 4,
+            "FMT" | "GT" | "CALC_AN" | "CALC_AC" => 8,
+            "CALC_AF" | "CALC_MAF" | "CALC_MAC" => {
+                // max_ac_an_unpack
+                let ok = |t: &[u8]| {
+                    let id = h.id(t);
+                    id >= 0 && h.id_info(id, HL_INFO) != INFO_UNDEF
+                };
+                if ok(b"AC") && ok(b"AN") { 4 } else { 8 }
+            }
+            _ => 1,
+        },
+    }
+}
+
 impl Filter {
+    /// filter_max_unpack: the parts of a record the expression reads (BCF_UN_STR always).
+    pub fn max_unpack(&self, h: &Header) -> u8 {
+        1 | node_unpack(&self.root, h)
+    }
+
     pub fn new(h: &Header, expr: &[u8]) -> Result<Filter, String> {
         let mut p = Parser { s: expr, h, toks: Vec::new(), pos: 0 };
         p.lex();

@@ -480,9 +480,29 @@ pub fn main_query(args: &[String]) -> i32 {
             }
         }
     }
+    // convert_max_unpack (BCF_UN_STR to start with, more per element) | filter_max_unpack: what vcf_parse reads.
+    let mut mu: u8 = 1;
+    for e in &elems {
+        mu |= match e.kind {
+            "FILTER" => 2,
+            "INFO" | "END" | "END0" => 4,
+            "TAG" | "UNDEF" => {
+                if e.is_fmt {
+                    8
+                } else {
+                    4
+                }
+            }
+            _ => 0,
+        };
+    }
+    if let Some(f) = &filt {
+        mu |= f.max_unpack(h);
+    }
     if header {
         let _ = bw.write_all(&query_header(h, &elems, &imap));
     }
+    src.r.max_unpack = mu;
     let mut rec = Record::default();
     let mut buf = Vec::new();
     while src.next(&mut rec) {

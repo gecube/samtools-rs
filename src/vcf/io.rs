@@ -104,6 +104,8 @@ pub struct Reader {
     pub is_bcf: bool,
     pub header: Header,
     pub no_eof: bool,
+    /// bcf1_t's max_unpack for the VCF lines read (0: everything).
+    pub max_unpack: u8,
     /// A damaged input (BGZF/BCF read error), as opposed to a VCF parse error.
     pub read_err: bool,
     bg: Option<Blocks>,
@@ -155,6 +157,7 @@ impl Reader {
             is_bcf: false,
             header: Header::new(),
             no_eof: false,
+            max_unpack: 0,
             read_err: false,
             bg: None,
             text: None,
@@ -463,7 +466,7 @@ impl Reader {
                 Ok(true) => line = std::mem::take(&mut self.line),
             }
         }
-        let res = self.header.parse_vcf_line(&line, rec);
+        let res = self.header.parse_vcf_line(&line, rec, self.max_unpack);
         self.line = line;
         res.map(|_| true)
     }
