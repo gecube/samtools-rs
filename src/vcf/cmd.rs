@@ -1020,6 +1020,9 @@ fn main_view(args: &[String]) -> i32 {
             out_h = Some(nh);
             imap = m;
             subset = true;
+        } else {
+            eprintln!("Warn: subsetting has removed all samples");
+            drop_gt = true;
         }
     }
     if drop_gt {
