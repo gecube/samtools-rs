@@ -13,14 +13,15 @@ whole-genome gVCF step, what it gains there, and how to check it.
 |---|---|
 | `bin/samtools`, `bin/bcftools` | one program under two names; it chooses by the name it is run as (argv[0]), so keep these two names, in a folder of their own |
 | `LICENSE` | MIT |
-| `THIRD_PARTY_NOTICES.md` | the htslib/samtools/bcftools code the port derives from (MIT/BSD) |
+| `THIRD_PARTY_NOTICES.md` | the htslib/samtools/bcftools code the port derives from (MIT/BSD), file by file |
+| `THIRD_PARTY_LICENSES.txt` | the Rust crates compiled in, and libdeflate, with their licence texts (MIT, Apache-2.0, Zlib, Unlicense) |
 | `CONFORMANCE` | the hts-conformance commit it passed, and the counts |
 | `docs/GENACGT.md` | this note |
 
 The program links only macOS's own libraries (`/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib`; libdeflate 1.27
 is built in), its minimum macOS is 26.0, and it is arm64. The release workflow checks all three before it publishes.
 `samtools --version` and `bcftools --version` name the port and its version on the first line
-(`bcftools 1.25 (samtools-rs 0.1.0)`), so GenACGT's Tools window can tell it from the stock tools.
+(`bcftools 1.25 (samtools-rs VERSION)`), so GenACGT's Tools window can tell it from the stock tools.
 
 ## How it is checked
 

@@ -1,7 +1,8 @@
 #!/bin/zsh
 # Packs a release of samtools-rs for macOS arm64 from target/release:
 #   dist/samtools-rs-VERSION-macos-arm64.tar.gz         bin/samtools, bin/bcftools (one program, two names), LICENSE,
-#                                                        THIRD_PARTY_NOTICES.md, CONFORMANCE, README.md, docs/GENACGT.md
+#                                                        THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES.txt, CONFORMANCE,
+#                                                        README.md, docs/GENACGT.md
 #   dist/samtools-rs-VERSION-macos-arm64.tar.gz.sha256  its SHA-256, as `shasum -a 256` prints it
 # and checks what it packs: the version each name reports is Cargo.toml's, the program links only macOS's own libraries
 # (/usr/lib, /System/Library), and its minimum macOS is at most 26.0 (GenACGT's). Build first with
@@ -29,7 +30,7 @@ rm -rf dist/$name dist/$name.tar.gz dist/$name.tar.gz.sha256
 mkdir -p dist/$name/bin dist/$name/docs
 cp $bin/samtools dist/$name/bin/samtools
 cp $bin/samtools dist/$name/bin/bcftools
-cp LICENSE THIRD_PARTY_NOTICES.md CONFORMANCE README.md dist/$name/
+cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.txt CONFORMANCE README.md dist/$name/
 cp docs/GENACGT.md dist/$name/docs/
 # Stable file metadata in the archive: no owner names, one modification time (the commit's).
 mtime=$(git log -1 --format=%ct)

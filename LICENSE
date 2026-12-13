@@ -22,6 +22,7 @@ SOFTWARE.
 
 ---
 
-Most of the logic is ported from htslib and samtools (Genome Research Ltd. and others; MIT/Expat, and
-3-clause BSD for htslib's header.c). Those parts stay under their original notices, which are reproduced in
-THIRD_PARTY_NOTICES.md.
+Most of the logic is ported from htslib, samtools and bcftools (Genome Research Ltd., the Broad Institute
+and others; MIT/Expat, and 3-clause BSD for htslib's header.c). Those parts stay under their original notices,
+which are reproduced in THIRD_PARTY_NOTICES.md. The Rust crates compiled into the program, and libdeflate, are
+listed with their licences in THIRD_PARTY_LICENSES.txt.
