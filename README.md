@@ -67,6 +67,22 @@ python3 -I harness/diff.py --impl rs
 are filed under [noodles#528](https://github.com/zaeleus/noodles/issues/528). Divergences we did not file are in
 hts-conformance's `KNOWN_DISCREPANCIES.md`.
 
+## Related projects
+
+samtools-rs is the samtools/bcftools 1.25 command line in Rust, without htslib linked in, its output checked against
+the C tools byte for byte by [hts-conformance](https://github.com/gecube/hts-conformance) on the calls
+[GenACGT](https://github.com/Okungurov/GenACGT) makes, and faster than them where it pays (`mpileup-call`). Its Go
+twin is [samtools-go](https://github.com/gecube/samtools-go). Nearby projects do other things:
+
+| Project | What it is | How it differs |
+|---|---|---|
+| [htslib](https://github.com/samtools/htslib), [samtools](https://github.com/samtools/samtools), [bcftools](https://github.com/samtools/bcftools) | the C library and tools | the originals: samtools-rs takes their command-line interface and output as its specification (1.25) |
+| [noodles](https://github.com/zaeleus/noodles) | Rust libraries for bioinformatics formats (BAM, SAM, BGZF, CSI, VCF, BCF, CRAM, …) | libraries, no samtools/bcftools commands; samtools-rs uses its BAM, SAM, BGZF and CSI crates for part of its input and output |
+| [rust-htslib](https://github.com/rust-bio/rust-htslib) | Rust bindings to the C htslib (through [hts-sys](https://github.com/rust-bio/hts-sys), which builds htslib from source) with a Rust API for BAM and BCF | the code that runs is htslib's C, with its speed and its quirks; samtools' and bcftools' own algorithms (sort, markdup, collate, mpileup, call, …) are not in htslib, so not in it |
+| [rust-bio-tools](https://github.com/rust-bio/rust-bio-tools) | command-line tools on rust-bio and rust-htslib: `vcf-match`, `vcf-to-txt`, `fastq-split`, `bam-depth`, `collapse-reads-to-fragments`, HTML reports | other tools with their own interfaces, not samtools/bcftools commands; its last release is 0.42.2 (April 2024) |
+| [xsamtools](https://github.com/DataBiosphere/xsamtools) | htslib and bcftools in C, lightly modified to merge VCF streams without an index, packaged for pip, with Python pipes to Google Storage | the C code itself, built at install time; its last change is from July 2022 |
+| [SeqAn](https://github.com/seqan/seqan3) (SeqAn 3; [SeqAn 2](https://github.com/seqan/seqan)) | a C++ library of sequence-analysis algorithms (alignment, indices, search) and file I/O | building blocks for writing tools, not samtools/bcftools commands |
+
 ## How this was made
 
 Most of the work (the port, the harness and the analysis) was done by Claude Opus 5.5 on my Mac; I directed it and
