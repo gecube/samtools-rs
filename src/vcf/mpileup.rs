@@ -779,6 +779,13 @@ impl Feeder for Inputs<'_> {
                     }
                 }
             }
+            if rf.is_some() && conf.flag & MPLP_REALN != 0 && b.aux_find(*b"ZQ").is_none() {
+                // mpileup's room for the ZQ tag BAQ adds later: a "_Q" tag of l_qseq '@'s, removed just before
+                // sam_prob_realn. Reads with SEQ "*" read their qualities from here, as in C.
+                let mut v = vec![b'@'; b.l_qseq.max(0) as usize];
+                v.push(0);
+                b.aux_append(*b"_Q", b'Z', &v);
+            }
             if let Some(r) = &rf {
                 if conf.capq_thres > 10 {
                     let q = sam_cap_mapq(b, r, r.len() as i64, conf.capq_thres);
@@ -904,6 +911,9 @@ fn mplp_realn(cols: &[Vec<Pileup1>], nodes: &mut [Node], flag: u32, max_read_len
                 if (rl - b.l_qseq as i64).abs() * b.l_qseq as i64 >= 500000 {
                     continue;
                 }
+            }
+            if let Some(t) = b.aux_find(*b"_Q") {
+                b.aux_del(t);
             }
             sam_prob_realn(b, rf, rf.len() as i64, if flag & MPLP_REDO_BAQ != 0 { 7 } else { 3 });
         }
