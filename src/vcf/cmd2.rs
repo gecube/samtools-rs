@@ -686,38 +686,19 @@ fn index_stats(fname: &str, stats: i32) -> i32 {
     0
 }
 
-fn strcasecmp(a: &[u8], b: &[u8]) -> i32 {
-    for i in 0..a.len().min(b.len()) {
-        let (x, y) = (a[i].to_ascii_lowercase(), b[i].to_ascii_lowercase());
-        if x != y {
-            return x as i32 - y as i32;
-        }
-    }
-    a.len() as i32 - b.len() as i32
-}
 
-/// cmp_bcf_pos_ref_alt.
-fn cmp_rec(a: &Record, b: &Record) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
-    if a.rid != b.rid {
-        return a.rid.cmp(&b.rid);
-    }
-    if a.pos != b.pos {
-        return a.pos.cmp(&b.pos);
-    }
-    for i in 0..a.n_allele {
-        if i >= b.n_allele {
-            return Greater;
+/// vcfsort.c's key: the alleles as htslib's d.allele strings (an empty allele is ""), joined by tabs.
+fn sort_key(r: &Record) -> Vec<u8> {
+    let mut k = Vec::new();
+    for i in 0..r.n_allele {
+        if i > 0 {
+            k.push(b'\t');
         }
-        let c = strcasecmp(&a.alleles[i], &b.alleles[i]);
-        if c != 0 {
-            return c.cmp(&0);
+        if r.al_len[i] > 0 {
+            k.extend_from_slice(&r.alleles[i]);
         }
     }
-    if a.n_allele < b.n_allele {
-        return Less;
-    }
-    Equal
+    k
 }
 
 pub fn main_sort(args: &[String]) -> i32 {
@@ -765,11 +746,29 @@ pub fn main_sort(args: &[String]) -> i32 {
             );
             return fail("Error: failed to write\n");
         }
+        if rec.is_64bit {
+            // buf_push's assertion: htslib marks the record (unpacked |= BCF_IS_64BIT), so it no longer equals
+            // BCF_UN_STR, and bcftools sort aborts.
+            eprintln!(
+                "Assertion failed: (rec->unpacked==BCF_UN_STR && !rec->d.flt && !rec->d.info && !rec->d.fmt && !rec->d.var), function buf_push, file vcfsort.c, line 477."
+            );
+            std::process::abort();
+        }
         let mut c = rec.clone_packed();
         c.unpack();
         recs.push(c);
     }
-    recs.sort_by(cmp_rec);
+    // cmp_packed_bcf_pos_ref_alt_stable: rid, pos, then strcmp of the tab-joined alleles, then input order.
+    let keys: Vec<Vec<u8>> = recs.iter().map(sort_key).collect();
+    let mut order: Vec<usize> = (0..recs.len()).collect();
+    order.sort_by(|&i, &j| {
+        let (a, b) = (&recs[i], &recs[j]);
+        a.rid.cmp(&b.rid).then(a.pos.cmp(&b.pos)).then_with(|| keys[i].cmp(&keys[j]))
+    });
+    let mut recs: Vec<Record> = {
+        let mut slots: Vec<Option<Record>> = recs.into_iter().map(Some).collect();
+        order.iter().map(|&i| slots[i].take().unwrap()).collect()
+    };
     let (mode, level) = out_mode(&otype, &out);
     let mut w = match Writer::create(&out, mode, level) {
         Ok(w) => w,
@@ -778,6 +777,7 @@ pub fn main_sort(args: &[String]) -> i32 {
     let _ = w.write_header(&r.header);
     for rec in recs.iter_mut() {
         if w.write(&r.header, rec).is_err() {
+            std::mem::forget(w);
             return 1;
         }
     }
@@ -872,7 +872,7 @@ pub fn main_concat(args: &[String]) -> i32 {
         loop {
             match r.read(&mut rec) {
                 Err(()) => {
-                    let _ = w.take().unwrap().close();
+                    std::mem::forget(w.take());
                     return fail("Error: VCF parse error\n");
                 }
                 Ok(false) => break,
@@ -881,6 +881,7 @@ pub fn main_concat(args: &[String]) -> i32 {
             rec.unpack();
             translate(&r.header, hh, &mut rec);
             if ww.write(hh, &mut rec).is_err() {
+                std::mem::forget(w.take());
                 return 1;
             }
         }
@@ -1073,6 +1074,7 @@ pub fn main_filter(args: &[String]) -> i32 {
                 set_genotypes(h, &mut rec, pass, spass.as_deref(), !excl.is_empty(), &set_gt);
             }
             if w.write(h, &mut rec).is_err() {
+                std::mem::forget(w);
                 return 1;
             }
         }

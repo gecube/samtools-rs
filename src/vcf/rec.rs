@@ -67,6 +67,8 @@ pub struct Record {
     pub shared: Vec<u8>,
     pub indiv: Vec<u8>,
     pub errcode: i32,
+    /// BCF_IS_64BIT: POS past INT32_MAX (htslib refuses to write such a record as BCF).
+    pub is_64bit: bool,
 
     pub unpacked: bool,
     pub id: Vec<u8>,
@@ -310,6 +312,7 @@ impl Record {
             n_fmt: self.n_fmt,
             n_sample: self.n_sample,
             errcode: self.errcode,
+            is_64bit: self.is_64bit,
             shared: self.shared.clone(),
             indiv: self.indiv.clone(),
             ..Default::default()

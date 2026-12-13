@@ -535,6 +535,82 @@ impl Reader {
     }
 }
 
+/// htslib's hFILE for writing: a buffer of the fd's block size (128 KiB for a pipe), hwrite/hwrite2's rules for
+/// when bytes reach the fd, and flush() a no-op (bgzf_flush only hwrite()s). The buffer goes out when the HFile is
+/// dropped; a command that ends with error(), as bcftools' exit() does, forgets its writer and loses what is left,
+/// as the C tool does.
+struct HFile {
+    inner: Box<dyn Write + Send>,
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl HFile {
+    fn new(inner: Box<dyn Write + Send>, path: Option<&str>) -> HFile {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let md = match path {
+            Some(p) => std::fs::metadata(p).ok(),
+            None => {
+                use std::os::fd::FromRawFd;
+                // SAFETY: fd 1 stays open; ManuallyDrop keeps it from being closed here.
+                let f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
+                f.metadata().ok()
+            }
+        };
+        let cap = match md {
+            Some(m) if m.file_type().is_fifo() => 128 * 1024,
+            Some(m) if m.blksize() > 0 => m.blksize() as usize,
+            _ => 128 * 1024,
+        };
+        HFile { inner, buf: Vec::with_capacity(cap), cap }
+    }
+
+    fn flush_buffer(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.inner.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn hwrite2(&mut self, src: &[u8]) -> io::Result<()> {
+        self.flush_buffer()?;
+        let mut rest = src;
+        while rest.len() * 2 >= self.cap && !rest.is_empty() {
+            let n = self.inner.write(rest)?;
+            rest = &rest[n..];
+        }
+        self.buf.extend_from_slice(rest);
+        Ok(())
+    }
+}
+
+impl Write for HFile {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let room = self.cap - self.buf.len();
+        if data.len() >= room && self.buf.is_empty() {
+            self.hwrite2(data)?;
+            return Ok(data.len());
+        }
+        let n = room.min(data.len());
+        self.buf.extend_from_slice(&data[..n]);
+        if n < data.len() {
+            self.hwrite2(&data[n..])?;
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for HFile {
+    fn drop(&mut self) {
+        let _ = self.flush_buffer();
+        let _ = self.inner.flush();
+    }
+}
+
 /// VCF (plain or BGZF) or BCF (BGZF; level 0 for -Ou) output.
 pub struct Writer {
     pub is_bcf: bool,
@@ -546,13 +622,14 @@ pub struct Writer {
 impl Writer {
     /// mode is one of "v", "z", "b", "u" (bcftools -O); level -1 is the default.
     pub fn create(name: &str, mode: char, level: i32) -> io::Result<Writer> {
-        let out = open_out(if name.is_empty() || name == "-" { None } else { Some(name) })?;
+        let path = if name.is_empty() || name == "-" { None } else { Some(name) };
+        let out: Box<dyn Write + Send> = Box::new(HFile::new(open_out(path)?, path));
         let lvl = |l: i32| if l < 0 { None } else { Some(l.min(9) as u8) };
         let (is_bcf, bg, plain) = match mode {
             'z' => (false, Some(BgzfOut::new(out, lvl(level), 0)), None),
             'b' => (true, Some(BgzfOut::new(out, lvl(level), 0)), None),
             'u' => (true, Some(BgzfOut::new(out, Some(0), 0)), None),
-            _ => (false, None, Some(Box::new(io::BufWriter::with_capacity(1 << 16, out)) as Box<dyn Write + Send>)),
+            _ => (false, None, Some(out)),
         };
         Ok(Writer { is_bcf, bg, plain, buf: Vec::new() })
     }
@@ -597,6 +674,14 @@ impl Writer {
                 r.pos + 1,
                 r.n_sample,
                 h.n_samples()
+            ));
+            return Err(());
+        }
+        if self.is_bcf && r.is_64bit {
+            warn(&format!(
+                "[E::bcf_write] Data at {}:{} contains 64-bit values not representable in BCF. Please use VCF instead",
+                ctg,
+                r.pos + 1
             ));
             return Err(());
         }

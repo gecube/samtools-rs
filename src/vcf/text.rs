@@ -181,6 +181,9 @@ impl Header {
             return Err(());
         }
         r.pos = pv as i64 - 1;
+        if r.pos >= i32::MAX as i64 {
+            r.is_64bit = true;
+        }
         let mut s = Vec::new();
         // ID
         need!();
