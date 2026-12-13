@@ -12,6 +12,7 @@ pub mod cmd;
 pub mod cmd2;
 pub mod csi;
 pub mod filter;
+pub mod fuse;
 pub mod gvcf;
 pub mod hdr;
 pub mod io;

@@ -46,6 +46,18 @@ fn strtol(s: &[u8]) -> (i64, usize) {
     (if neg { -v } else { v }, i)
 }
 
+/// gvcf_write's dp_range for a minimum per-sample DP: the index of the first range above it (0: too low for a block).
+pub fn dp_range_of(ranges: &[i32], min_dp: i32) -> i32 {
+    let mut i = 0;
+    while i < ranges.len() {
+        if min_dp < ranges[i] {
+            break;
+        }
+        i += 1;
+    }
+    i as i32
+}
+
 /// The number of values (or the error code) as htslib's getters return it.
 fn n_of<T>(r: &Result<Vec<T>, i32>) -> i32 {
     match r {
@@ -105,16 +117,14 @@ impl Gvcf {
         self.ids = ids;
     }
 
-    /// dp_range for a minimum per-sample DP: the index of the first range above it (0: too low for a block).
+    /// dp_range for a minimum per-sample DP.
     pub fn dp_range_of(&self, min_dp: i32) -> i32 {
-        let mut i = 0;
-        while i < self.dp_range.len() {
-            if min_dp < self.dp_range[i] {
-                break;
-            }
-            i += 1;
-        }
-        i as i32
+        dp_range_of(&self.dp_range, min_dp)
+    }
+
+    /// The DP ranges (for mpileup-call's fast path).
+    pub fn clone_ranges(&self) -> Vec<i32> {
+        self.dp_range.clone()
     }
 
     /// The open block goes out as one record (gvcf_write's flush); `next` is the record that ends it.

@@ -24,6 +24,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "filter" => super::cmd2::main_filter(&args),
         "call" => super::call::main_call(&args),
         "mpileup" => super::mpileup::main_mpileup(&args),
+        "mpileup-call" => super::fuse::main_mpileup_call(&args),
         "--version" => {
             println!("bcftools 1.25\nUsing htslib 1.25\nCopyright (C) 2026 Genome Research Ltd.");
             0

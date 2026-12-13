@@ -6,6 +6,7 @@ use super::b2b::*;
 use super::b2b_indel::gap_prep;
 use super::baq::{Realn, RealnJob, SEQ_NT16_TABLE, realn_finish, realn_prepare, sam_cap_mapq, sam_prob_realn};
 use super::hdr::Header as VHeader;
+use super::fuse::MpOut;
 use super::io::Writer;
 use super::plp::{CD_INDEL, CD_REALN, CD_SOFT_CLIP, Feeder, Mplp, Node, Pileup1, cd_sample};
 use super::rec::{BT_CHAR, BT_NULL, Record as VRec, enc_int1, enc_size, enc_vchar, enc_vfloat, enc_vint};
@@ -1283,6 +1284,17 @@ fn opts() -> Vec<super::cmd::Opt> {
 }
 
 pub fn main_mpileup(args: &[String]) -> i32 {
+    main_mpileup_with(args, None)
+}
+
+/// mpileup's output: the BCF/VCF writer, or (bcftools mpileup-call) the in-memory link to call.
+enum Out {
+    W(Writer),
+    Sink(Box<dyn MpOut>),
+}
+
+/// bcftools mpileup with its records going to `sink` (mpileup-call) instead of -o/-O.
+pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
     hts_srand48(0);
     let mut conf = Conf {
         min_mq: 0,
@@ -1463,7 +1475,11 @@ pub fn main_mpileup(args: &[String]) -> i32 {
         },
         None => rest.clone(),
     };
-    run(conf, files, bsmpl, fasta, fai_fname, record_cmd_line, reg_fname, reg_is_file, (output_type, clevel), output_fname, args)
+    if sink.is_some() && output_fname.is_some() {
+        eprintln!("[mpileup-call] -o/--output is not accepted in the mpileup part (call writes the output)");
+        return 255;
+    }
+    run(conf, files, bsmpl, fasta, fai_fname, record_cmd_line, reg_fname, reg_is_file, (output_type, clevel), output_fname, args, sink)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1479,6 +1495,7 @@ fn run(
     (output_type, clevel): (char, i32),
     output_fname: Option<String>,
     args: &[String],
+    sink: Option<Box<dyn MpOut>>,
 ) -> i32 {
     if files.is_empty() {
         eprintln!("[mpileup] no input file/data given");
@@ -1599,20 +1616,26 @@ fn run(
     };
     let nsmpl = bsmpl.smpl.len();
     eprintln!("[mpileup] {} samples in {} input files", nsmpl, infiles.len());
-    // set_wmode: the output file's extension wins over -O (as in view, call and the rest).
-    let (mode, level) = match super::cmd::set_wmode(output_type, output_fname.as_deref().unwrap_or(""), clevel) {
-        Ok(x) => x,
-        Err(e) => {
-            eprint!("{e}");
-            return 255;
-        }
-    };
-    let opened = Writer::create(output_fname.as_deref().unwrap_or("-"), mode, level);
-    let mut w = match opened {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("[mpileup] failed to write to {}: {e}", output_fname.as_deref().unwrap_or("standard output"));
-            return 1;
+    let mut out = match sink {
+        // mpileup-call: -O is accepted and has no effect
+        Some(s) => Out::Sink(s),
+        None => {
+            // set_wmode: the output file's extension wins over -O (as in view, call and the rest).
+            let (mode, level) = match super::cmd::set_wmode(output_type, output_fname.as_deref().unwrap_or(""), clevel) {
+                Ok(x) => x,
+                Err(e) => {
+                    eprint!("{e}");
+                    return 255;
+                }
+            };
+            let opened = Writer::create(output_fname.as_deref().unwrap_or("-"), mode, level);
+            match opened {
+                Ok(w) => Out::W(w),
+                Err(e) => {
+                    eprintln!("[mpileup] failed to write to {}: {e}", output_fname.as_deref().unwrap_or("standard output"));
+                    return 1;
+                }
+            }
         }
     };
     // the header
@@ -1730,9 +1753,18 @@ fn run(
         eprintln!("[mpileup] failed to update the header");
         return 255;
     };
-    if w.write_header(&vh).is_err() {
-        eprintln!("[mpileup] Error: failed to write the header to standard output");
-        return 255;
+    match &mut out {
+        Out::W(w) => {
+            if w.write_header(&vh).is_err() {
+                eprintln!("[mpileup] Error: failed to write the header to standard output");
+                return 255;
+            }
+        }
+        Out::Sink(s) => {
+            if let Err(c) = s.header(&vh) {
+                return c;
+            }
+        }
     }
     let ids = Ids {
         indel: vh.id(b"INDEL"),
@@ -1792,7 +1824,7 @@ fn run(
         refs: RefCache { slots: [(-1, None), (-1, None)] },
     };
     let baq = if crate::accel::neon() { Some(BaqBatch::new()) } else { None };
-    let mut ctx = Ctx { mplp, bca, bc, bcr, ids, nsmpl, w, vh, baq };
+    let mut ctx = Ctx { mplp, bca, bc, bcr, ids, nsmpl, out, vh, baq };
     let mut ret = 0;
     match regs {
         Some(r) if nregs > 0 => {
@@ -1822,9 +1854,11 @@ fn run(
         eprintln!("[mpileup] failed to read from input file");
         return 1;
     }
-    if ctx.w.close().is_err() {
-        eprintln!("[mpileup] Error: close failed .. standard output");
-        return 255;
+    if let Out::W(w) = ctx.out {
+        if w.close().is_err() {
+            eprintln!("[mpileup] Error: close failed .. standard output");
+            return 255;
+        }
     }
     0
 }
@@ -1849,16 +1883,29 @@ struct Ctx {
     bcr: Vec<CallRet>,
     ids: Ids,
     nsmpl: usize,
-    w: Writer,
+    out: Out,
     vh: VHeader,
     baq: Option<BaqBatch>,
 }
 
 impl Ctx {
     fn write(&mut self, mut rec: VRec) {
-        if self.w.write(&self.vh, &mut rec).is_err() {
-            eprintln!("[flush_bcf_records] Error: failed to write the record to standard output");
-            std::process::exit(255);
+        match &mut self.out {
+            Out::W(w) => {
+                if w.write(&self.vh, &mut rec).is_err() {
+                    eprintln!("[flush_bcf_records] Error: failed to write the record to standard output");
+                    std::process::exit(255);
+                }
+            }
+            Out::Sink(s) => s.record(rec),
+        }
+    }
+
+    /// mpileup-call's gVCF fast path may take a SNP site (no record built).
+    fn snp_taken(&mut self) -> bool {
+        match &mut self.out {
+            Out::Sink(s) => s.snp_site(&self.bc),
+            Out::W(_) => false,
         }
     }
 
@@ -1912,8 +1959,10 @@ impl Ctx {
             self.bc.tid = tid;
             self.bc.pos = pos;
             call_combine(&mut self.bcr, &self.bca, ref16, &mut self.bc);
-            let rec = call2bcf(&mut self.bc, &self.bca, &self.ids, conf.fmt_flag, None);
-            self.write(rec);
+            if !self.snp_taken() {
+                let rec = call2bcf(&mut self.bc, &self.bca, &self.ids, conf.fmt_flag, None);
+                self.write(rec);
+            }
             if conf.flag & MPLP_NO_INDEL == 0 && total_depth < conf.max_indel_depth {
                 callaux_clean(&mut self.bca, &mut self.bc, &mut self.bcr);
                 let Some(r) = &rf else { continue };

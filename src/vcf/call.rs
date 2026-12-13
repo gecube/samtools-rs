@@ -457,9 +457,50 @@ fn parse_output_tags(s: &str) -> Result<u32, ()> {
 }
 
 pub fn main_call(argv: &[String]) -> i32 {
-    match run(argv) {
+    match run(argv, None) {
         Ok(c) => c,
         Err(e) => fail(&e),
+    }
+}
+
+/// call's input: a VCF/BCF file or stream, or (bcftools mpileup-call) mpileup's records handed over in memory.
+pub enum Input {
+    File(Source),
+    Fused(super::fuse::FusedIn),
+}
+
+/// What Input::next found.
+pub enum Next {
+    Rec,
+    /// A SNP site the fused mpileup knows to end in a reference gVCF block (SAMTOOLS_RS_ACCEL=gvcf): FusedIn::site.
+    Ref,
+    Eof,
+}
+
+impl Input {
+    pub fn header(&self) -> &Header {
+        match self {
+            Input::File(s) => &s.r.header,
+            Input::Fused(f) => &f.header,
+        }
+    }
+    pub fn header_mut(&mut self) -> &mut Header {
+        match self {
+            Input::File(s) => &mut s.r.header,
+            Input::Fused(f) => &mut f.header,
+        }
+    }
+    fn next(&mut self, rec: &mut Record) -> Next {
+        match self {
+            Input::File(s) => {
+                if s.next(rec) {
+                    Next::Rec
+                } else {
+                    Next::Eof
+                }
+            }
+            Input::Fused(f) => f.next(rec),
+        }
     }
 }
 
@@ -468,7 +509,8 @@ fn usage() -> Result<i32, String> {
     Ok(255)
 }
 
-fn run(argv: &[String]) -> Result<i32, String> {
+/// bcftools call; `fused`: the in-memory input of mpileup-call (its header comes first, then the records).
+pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result<i32, String> {
     const OPTS: &[Opt] = &[
         o(b'h', "help", false),
         o(b'?', "", false),
@@ -660,7 +702,11 @@ fn run(argv: &[String]) -> Result<i32, String> {
     }
 
     let bcf_fname = match rest.first() {
+        Some(_) if fused.is_some() => {
+            return Err("mpileup-call: the call part takes no input file (its input is mpileup's output)\n".into());
+        }
         Some(f) => f.clone(),
+        None if fused.is_some() => "-".to_string(),
         None => {
             // SAFETY: isatty on the standard input descriptor.
             if unsafe { isatty(0) } == 0 {
@@ -724,16 +770,28 @@ fn run(argv: &[String]) -> Result<i32, String> {
         Some(t) => Some(Targets::load(t, with_als)?),
         None => None,
     };
-    let mut src = match Source::open(&bcf_fname, &a.regions, a.regions_is_file, "", false) {
-        Ok(s) => s,
-        Err(e) => {
-            let e = if bcf_fname == "-" { e.replacen("Failed to read from -:", "Failed to read from standard input:", 1) } else { e };
-            return Err(format!("{}\n", e));
+    let mut fused = fused;
+    let mut src = match fused.as_deref_mut() {
+        Some(link) => {
+            // the BCF stream's header (as bcf_hdr_read parses it); none: mpileup stopped before its output
+            let Some(fin) = link.open() else { return Ok(super::fuse::NO_INPUT) };
+            if !a.regions.is_empty() {
+                // bcf_sr_set_regions on a stream: there is no index to jump with
+                return Err("Failed to read from standard input: could not load index\n".into());
+            }
+            Input::Fused(fin)
         }
+        None => match Source::open(&bcf_fname, &a.regions, a.regions_is_file, "", false) {
+            Ok(s) => Input::File(s),
+            Err(e) => {
+                let e = if bcf_fname == "-" { e.replacen("Failed to read from -:", "Failed to read from standard input:", 1) } else { e };
+                return Err(format!("{}\n", e));
+            }
+        },
     };
     let mut samples: Vec<Vec<u8>> = Vec::new();
     if let Some(sf) = a.samples_fname.clone() {
-        let h = src.r.header.clone();
+        let h = src.header().clone();
         let is_file = a.samples_is_file;
         samples = set_samples(&mut a, &mut ploidy, &h, &sf, is_file)?;
         if aux_flag & CALL_CONSTR_TRIO != 0 {
@@ -745,7 +803,7 @@ fn run(argv: &[String]) -> Result<i32, String> {
     a.sex2ploidy = vec![0; a.nsex];
     a.sex2ploidy_prev = vec![0; a.nsex];
     if a.nsamples == 0 {
-        a.nsamples = src.r.header.n_samples();
+        a.nsamples = src.header().n_samples();
         a.sample2sex = vec![a.nsex as i32 - 1; a.nsamples];
     }
     if a.nsamples > 0 {
@@ -761,18 +819,18 @@ fn run(argv: &[String]) -> Result<i32, String> {
         }
     }
     if gvcf.is_some() {
-        let h = &src.r.header;
+        let h = src.header();
         let id = h.id(b"DP");
         if id < 0 || !idinfo_exists(h, HL_FMT, id) {
             return Err("--gvcf output mode requires FORMAT/DP tag, which is not present in the input header\n".into());
         }
-        Gvcf::update_header(&mut src.r.header);
+        Gvcf::update_header(src.header_mut());
     }
     let mut hdr: Header;
     if let Some(map) = a.samples_map.as_mut() {
         // bcf_hdr_subset: the header text up to the first sample column, the listed samples found in it (imap
         // recomputed by name), parsed again
-        let base = &src.r.header;
+        let base = src.header();
         let txt = base.format(true);
         let n = a.nsamples;
         let mut s: Vec<u8>;
@@ -860,7 +918,7 @@ fn run(argv: &[String]) -> Result<i32, String> {
         map.truncate(n);
         hdr = nh;
     } else {
-        hdr = src.r.header.dup();
+        hdr = src.header().dup();
         if a.samples_fname.is_some() {
             for i in 0..a.nsamples {
                 let Some(nm) = samples.get(i) else { segfault() };
@@ -900,21 +958,56 @@ fn run(argv: &[String]) -> Result<i32, String> {
     let mut targets = targets;
     let mut rec = Record::default();
     let mut pending: Vec<Record> = Vec::new();
+    // the in-memory input may take the gVCF fast path: it needs to know whether call's settings allow it
+    if let Some(link) = fused.as_deref_mut() {
+        let ok = gvcf.is_some()
+            && aux_flag & (CALL_KEEP_UNSEEN | CALL_CONSTR_ALLELES | CALL_CONSTR_TRIO) == 0
+            && targets.is_none()
+            && a.samples_map.is_none()
+            && a.nsamples == hdr.n_samples()
+            && call.theta < 0.0;
+        let cfg = super::fuse::FastCfg {
+            drop_snps: a.flag & CF_INDEL_ONLY != 0,
+            acgt_only: a.flag & CF_ACGT_ONLY != 0,
+            gvcf: gvcf.as_ref().map(|g| g.clone_ranges()),
+        };
+        link.ready(if ok { Some(cfg) } else { None });
+    }
+    let mut gts: Vec<i32> = Vec::new();
     loop {
         // next_line
         let got = if with_als {
             match next_line_alleles(&mut src, targets.as_mut().unwrap(), &mut pending, &mut call, a.samples_map.as_deref()) {
                 Some(r) => {
                     rec = r;
-                    true
+                    Next::Rec
                 }
-                None => false,
+                None => Next::Eof,
             }
         } else {
             next_line(&mut src, targets.as_ref(), &mut rec, a.samples_map.as_deref())
         };
-        if !got {
-            break;
+        match got {
+            Next::Eof => break,
+            Next::Rec => {}
+            Next::Ref => {
+                let Input::Fused(fin) = &src else { unreachable!() };
+                let site = fin.site();
+                // what the full path does with this REF-only SNP record (see fuse.rs): set_ploidy, then mcall's
+                // REF-only genotypes (mcall_set_ref_genotypes) and the record taken into a gVCF block
+                if a.nsex > 0 {
+                    set_ploidy_at(&mut a, &ploidy, &hdr, site.rid, site.pos, &mut call.ploidy);
+                }
+                gts.clear();
+                for s in 0..a.nsamples {
+                    let ploidy = call.ploidy[s];
+                    let missing = site.pl0[s] || ploidy == 0;
+                    gts.push(if missing { 0 } else { 2 });
+                    gts.push(if ploidy == 2 { if missing { 0 } else { 2 } } else { INT32_VEC_END });
+                }
+                gvcf.as_mut().unwrap().ref_site(&mut w, &hdr, site.rid, site.pos, site.refa, &site.dp, &gts)?;
+                continue;
+            }
         }
         if with_als && call_tgt_none(&call) {
             continue;
@@ -992,7 +1085,11 @@ fn call_tgt_none(call: &Call) -> bool {
 
 /// set_ploidy: the samples' ploidy at this position (updated only when the sexes' ploidy changed).
 fn set_ploidy(a: &mut Args, ploidy: &Ploidy, h: &Header, rec: &Record, out: &mut [u8]) {
-    ploidy.query(h.ctg_name(rec.rid), rec.pos as i32 as u32, &mut a.sex2ploidy);
+    set_ploidy_at(a, ploidy, h, rec.rid, rec.pos, out)
+}
+
+fn set_ploidy_at(a: &mut Args, ploidy: &Ploidy, h: &Header, rid: i32, pos: i64, out: &mut [u8]) {
+    ploidy.query(h.ctg_name(rid), pos as i32 as u32, &mut a.sex2ploidy);
     let mut i = 0;
     while i < a.nsex {
         if a.sex2ploidy[i] != a.sex2ploidy_prev[i] {
@@ -1010,13 +1107,15 @@ fn set_ploidy(a: &mut Args, ploidy: &Ploidy, h: &Header, rec: &Record, out: &mut
 }
 
 /// next_line without -C alleles: the next record (at an exact -T position when -T is given), samples subset.
-fn next_line(src: &mut Source, tg: Option<&Targets>, rec: &mut Record, map: Option<&[usize]>) -> bool {
+fn next_line(src: &mut Input, tg: Option<&Targets>, rec: &mut Record, map: Option<&[usize]>) -> Next {
     loop {
-        if !src.next(rec) {
-            return false;
+        match src.next(rec) {
+            Next::Eof => return Next::Eof,
+            Next::Ref => return Next::Ref,
+            Next::Rec => {}
         }
         if let Some(t) = tg {
-            let (_, hits) = t.at(src.r.header.ctg_name(rec.rid), rec.pos);
+            let (_, hits) = t.at(src.header().ctg_name(rec.rid), rec.pos);
             if hits.is_empty() {
                 continue;
             }
@@ -1025,7 +1124,7 @@ fn next_line(src: &mut Source, tg: Option<&Targets>, rec: &mut Record, map: Opti
             super::cmd::subset_fmt(rec, m);
         }
         rec.unpack();
-        return true;
+        return Next::Rec;
     }
 }
 
@@ -1047,7 +1146,7 @@ fn is_indel_als(als: &[Vec<u8>]) -> bool {
 
 /// next_line with -C alleles: records at one position are buffered (vcfbuf) and the one best matching an unused
 /// -T allele set is returned, with that set in call.tgt_als (None: no unused set left at this position).
-fn next_line_alleles(src: &mut Source, tg: &mut Targets, buf: &mut Vec<Record>, call: &mut Call, map: Option<&[usize]>) -> Option<Record> {
+fn next_line_alleles(src: &mut Input, tg: &mut Targets, buf: &mut Vec<Record>, call: &mut Call, map: Option<&[usize]>) -> Option<Record> {
     let nbuf = buf.len();
     let full = if nbuf <= 1 {
         false
@@ -1058,10 +1157,12 @@ fn next_line_alleles(src: &mut Source, tg: &mut Targets, buf: &mut Vec<Record>, 
     if !full {
         loop {
             let mut rec = Record::default();
-            if !src.next(&mut rec) {
-                break;
+            match src.next(&mut rec) {
+                Next::Rec => {}
+                // no gVCF fast path with -C alleles
+                Next::Ref | Next::Eof => break,
             }
-            let (_, hits) = tg.at(src.r.header.ctg_name(rec.rid), rec.pos);
+            let (_, hits) = tg.at(src.header().ctg_name(rec.rid), rec.pos);
             if hits.is_empty() {
                 continue;
             }
@@ -1088,7 +1189,7 @@ fn next_line_alleles(src: &mut Source, tg: &mut Targets, buf: &mut Vec<Record>, 
         }
         n -= 1;
     }
-    let chr = src.r.header.ctg_name(rid0).to_vec();
+    let chr = src.header().ctg_name(rid0).to_vec();
     let (iseq, hits) = tg.idx.overlaps(&chr, pos0 as u32, pos0 as u32);
     let mut best: Option<(i32, usize, usize)> = None; // nmatch, ireg, ibuf
     for i in 0..n {
