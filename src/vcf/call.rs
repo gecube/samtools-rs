@@ -724,6 +724,9 @@ fn run(argv: &[String]) -> Result<i32, String> {
     if a.flag & CF_CCALL != 0 {
         return Err("The consensus caller (-c) is not supported by this port\n".into());
     }
+    if output_tags & CALL_FMT_PV4 != 0 {
+        return Err("INFO/PV4 (-a PV4) is not supported by this port\n".into());
+    }
     if sample_groups.is_some() || prior_an || a.flag & CF_INS_MISSED != 0 {
         return Err("This option (-G, -F or -i) is not supported by this port\n".into());
     }
