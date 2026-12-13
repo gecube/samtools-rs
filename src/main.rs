@@ -1,5 +1,6 @@
 //! samtools 1.25 (slice 1: view, index, idxstats, flagstat, quickcheck) over noodles.
 
+mod accel;
 mod alnout;
 mod bam;
 mod catrh;
@@ -55,6 +56,8 @@ fn main() {
     unsafe {
         signal(13, 0);
     }
+    // SAMTOOLS_RS_ACCEL, read once at startup
+    accel::init();
     let args: Vec<Vec<u8>> = std::env::args_os().map(|a| a.as_bytes().to_vec()).collect();
     let _ = ARGV.set(args.clone());
     // One binary, two tools: built as `samtools` and as `bcftools` (Cargo.toml), dispatched on argv[0] as the

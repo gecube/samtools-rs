@@ -4,6 +4,8 @@
 pub mod b2b;
 pub mod b2b_indel;
 pub mod baq;
+#[cfg(target_arch = "aarch64")]
+pub mod baq_neon;
 pub mod bcfupd;
 pub mod call;
 pub mod cmd;

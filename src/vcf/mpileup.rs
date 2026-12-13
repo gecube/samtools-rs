@@ -4,7 +4,7 @@
 
 use super::b2b::*;
 use super::b2b_indel::gap_prep;
-use super::baq::{SEQ_NT16_TABLE, sam_cap_mapq, sam_prob_realn};
+use super::baq::{Realn, RealnJob, SEQ_NT16_TABLE, realn_finish, realn_prepare, sam_cap_mapq, sam_prob_realn};
 use super::hdr::Header as VHeader;
 use super::io::Writer;
 use super::plp::{CD_INDEL, CD_REALN, CD_SOFT_CLIP, Feeder, Mplp, Node, Pileup1, cd_sample};
@@ -829,7 +829,33 @@ impl Feeder for Inputs<'_> {
 }
 
 /// mplp_realn: partial BAQ around indels and soft clips.
-fn mplp_realn(cols: &[Vec<Pileup1>], nodes: &mut [Node], flag: u32, max_read_len: i32, rf: &[u8]) {
+/// The BAQ HMMs of one column's reads computed together (SAMTOOLS_RS_ACCEL=neon): NEON on aarch64.
+#[cfg(target_arch = "aarch64")]
+type BaqBatch = super::baq_neon::Batch;
+
+#[cfg(not(target_arch = "aarch64"))]
+struct BaqBatch;
+
+#[cfg(not(target_arch = "aarch64"))]
+impl BaqBatch {
+    fn new() -> BaqBatch {
+        BaqBatch
+    }
+    fn run(&mut self, _jobs: &[&RealnJob]) -> Vec<Option<(Vec<i32>, Vec<u8>)>> {
+        unreachable!("the NEON kernels are only selected on aarch64")
+    }
+}
+
+/// mplp_realn. With `batch`, the column's reads are prepared in order, their HMMs computed together, and finished in
+/// order: each read's BAQ depends on that read alone, so the results are the scalar ones.
+fn mplp_realn(
+    cols: &[Vec<Pileup1>],
+    nodes: &mut [Node],
+    flag: u32,
+    max_read_len: i32,
+    rf: &[u8],
+    mut batch: Option<&mut BaqBatch>,
+) {
     let mut nt = 0i32;
     let (mut has_indel, mut has_clip) = (0i32, 0i32);
     let (mut min_indel, mut max_indel) = (i32::MAX, i32::MIN);
@@ -856,6 +882,7 @@ fn mplp_realn(cols: &[Vec<Pileup1>], nodes: &mut [Node], flag: u32, max_read_len
         return;
     }
     let realn_dist = 40 + 10 * (nt < 40) as i32 + 10 * (nt < 20) as i32;
+    let mut jobs: Vec<(usize, RealnJob)> = Vec::new();
     for col in cols {
         for p in col {
             let node = &mut nodes[p.node];
@@ -915,7 +942,26 @@ fn mplp_realn(cols: &[Vec<Pileup1>], nodes: &mut [Node], flag: u32, max_read_len
             if let Some(t) = b.aux_find(*b"_Q") {
                 b.aux_del(t);
             }
-            sam_prob_realn(b, rf, rf.len() as i64, if flag & MPLP_REDO_BAQ != 0 { 7 } else { 3 });
+            let bflag = if flag & MPLP_REDO_BAQ != 0 { 7 } else { 3 };
+            if batch.is_some() {
+                if let Realn::Job(j) = realn_prepare(b, rf, rf.len() as i64, bflag) {
+                    jobs.push((p.node, j));
+                }
+            } else {
+                sam_prob_realn(b, rf, rf.len() as i64, bflag);
+            }
+        }
+    }
+    if let Some(batch) = batch.as_deref_mut() {
+        if jobs.is_empty() {
+            return;
+        }
+        let refs: Vec<&RealnJob> = jobs.iter().map(|(_, j)| j).collect();
+        let res = batch.run(&refs);
+        for ((node, job), r) in jobs.iter().zip(res) {
+            if let Some((state, q)) = r {
+                realn_finish(&mut nodes[*node].b, job, &state, &q);
+            }
         }
     }
 }
@@ -1745,7 +1791,8 @@ fn run(
         fasta,
         refs: RefCache { slots: [(-1, None), (-1, None)] },
     };
-    let mut ctx = Ctx { mplp, bca, bc, bcr, ids, nsmpl, w, vh };
+    let baq = if crate::accel::neon() { Some(BaqBatch::new()) } else { None };
+    let mut ctx = Ctx { mplp, bca, bc, bcr, ids, nsmpl, w, vh, baq };
     let mut ret = 0;
     match regs {
         Some(r) if nregs > 0 => {
@@ -1804,6 +1851,7 @@ struct Ctx {
     nsmpl: usize,
     w: Writer,
     vh: VHeader,
+    baq: Option<BaqBatch>,
 }
 
 impl Ctx {
@@ -1838,7 +1886,7 @@ impl Ctx {
             }
             if let Some(r) = &rf {
                 if conf.flag & MPLP_REALN != 0 {
-                    mplp_realn(&cols, &mut self.mplp.slab.nodes, conf.flag, conf.max_read_len, r);
+                    mplp_realn(&cols, &mut self.mplp.slab.nodes, conf.flag, conf.max_read_len, r, self.baq.as_mut());
                 }
             }
             let total_depth: i32 = n_plp.iter().sum();

@@ -7,8 +7,8 @@
 
 use crate::bam::Record;
 
-const EI: f64 = 0.25;
-const EM: f64 = 0.33333333333;
+pub(crate) const EI: f64 = 0.25;
+pub(crate) const EM: f64 = 0.33333333333;
 
 /// `a*b + c` as the oracle's C compiler evaluates a contractible expression: one fused multiply-add where Apple
 /// clang on arm64 (-ffp-contract=on) emits fmadd (the sites are read off the oracle objects' disassembly), and a
@@ -54,7 +54,7 @@ pub struct ProbalnPar {
     pub bw: i32,
 }
 
-fn qual2prob() -> &'static [f32; 256] {
+pub(crate) fn qual2prob() -> &'static [f32; 256] {
     use std::sync::OnceLock;
     static T: OnceLock<[f32; 256]> = OnceLock::new();
     T.get_or_init(|| {
@@ -67,14 +67,56 @@ fn qual2prob() -> &'static [f32; 256] {
 }
 
 #[inline(always)]
-fn set_u(b: i32, i: i32, k: i32) -> usize {
+pub(crate) fn set_u(b: i32, i: i32, k: i32) -> usize {
     let x = if i - b > 0 { i - b } else { 0 };
     ((k - x + 1) * 3) as usize
 }
 
 #[inline(always)]
-fn cond(r: u8, qb: u8) -> usize {
+pub(crate) fn cond(r: u8, qb: u8) -> usize {
     ((r > 3 || qb > 3) as usize) * 2 + (r == qb) as usize
+}
+
+/// What probaln_glocal derives from its arguments: the band, the row size and the transition probabilities
+/// (d and e are float in probaln_par_t, so `1 - c->d - c->d` and `c->d / l_ref` are float operations in C).
+#[derive(Clone, Copy)]
+pub(crate) struct Shape {
+    pub bw: i32,
+    pub i_dim: usize,
+    pub m: [f64; 9],
+    pub s_m: f64,
+    pub s_i: f64,
+    pub b_m: f64,
+    pub b_i: f64,
+}
+
+pub(crate) fn shape(l_ref: i32, lq: i32, c: &ProbalnPar) -> Shape {
+    let mut bw = if l_ref > lq { l_ref } else { lq };
+    if bw > c.bw {
+        bw = c.bw;
+    }
+    if bw < (l_ref - lq).abs() {
+        bw = (l_ref - lq).abs();
+    }
+    let bw2 = bw * 2 + 1;
+    let i_dim = if bw2 < l_ref { (bw2 * 3 + 6) as usize } else { (l_ref * 3 + 6) as usize };
+    let s_m = 1. / (2 * lq + 2) as f64;
+    let s_i = s_m;
+    let (d, e) = (c.d, c.e);
+    let m = [
+        ((1f32 - d - d) as f64) * (1. - s_m),
+        (d as f64) * (1. - s_m),
+        (d as f64) * (1. - s_m),
+        ((1f32 - e) as f64) * (1. - s_i),
+        (e as f64) * (1. - s_i),
+        0.,
+        (1f32 - e) as f64,
+        0.,
+        e as f64,
+    ];
+    let b_m = ((1f32 - d) / l_ref as f32) as f64;
+    let b_i = (d / l_ref as f32) as f64;
+    Shape { bw, i_dim, m, s_m, s_i, b_m, b_i }
 }
 
 /// probaln_glocal: the phred-scaled likelihood; with `out` (state, q) also the backward pass and MAP.
@@ -94,34 +136,9 @@ pub fn probaln_glocal(
     if l_ref == 0 || lq == 0 {
         return 0;
     }
-    let mut bw = if l_ref > lq { l_ref } else { lq };
-    if bw > c.bw {
-        bw = c.bw;
-    }
-    if bw < (l_ref - lq).abs() {
-        bw = (l_ref - lq).abs();
-    }
-    let bw2 = bw * 2 + 1;
-    let i_dim = if bw2 < l_ref { (bw2 * 3 + 6) as usize } else { (l_ref * 3 + 6) as usize };
+    let Shape { bw, i_dim, m, s_m, s_i, b_m, b_i, .. } = shape(l_ref, lq, c);
     let t = qual2prob();
     let qual: Vec<f64> = iqual.iter().map(|&x| t[x as usize] as f64).collect();
-    let s_m = 1. / (2 * lq + 2) as f64;
-    let s_i = s_m;
-    // m[] from float d, e: `1 - c->d - c->d` and `1 - c->e` are float operations, multiplied in double.
-    let (d, e) = (c.d, c.e);
-    let m = [
-        ((1f32 - d - d) as f64) * (1. - s_m),
-        (d as f64) * (1. - s_m),
-        (d as f64) * (1. - s_m),
-        ((1f32 - e) as f64) * (1. - s_i),
-        (e as f64) * (1. - s_i),
-        0.,
-        (1f32 - e) as f64,
-        0.,
-        e as f64,
-    ];
-    let b_m = ((1f32 - d) / l_ref as f32) as f64;
-    let b_i = (d / l_ref as f32) as f64;
     let mut f = vec![0f64; (lq as usize + 1) * i_dim];
     let mut s = vec![0f64; lq as usize + 2];
     // forward
@@ -415,8 +432,54 @@ fn check_tag(b: &Record, t: usize) -> bool {
     n == b.l_qseq as usize
 }
 
+/// The HMM's inputs for one read and what sam_prob_realn needs to finish once it has run.
+pub struct RealnJob {
+    pub tref: Vec<u8>,
+    pub tseq: Vec<u8>,
+    pub qual: Vec<u8>,
+    pub conf: ProbalnPar,
+    xb: i64,
+    apply_baq: bool,
+    extend_baq: bool,
+}
+
+impl RealnJob {
+    /// A job with the HMM inputs only (tests).
+    #[cfg(test)]
+    pub fn for_hmm(tref: Vec<u8>, tseq: Vec<u8>, qual: Vec<u8>, conf: ProbalnPar) -> RealnJob {
+        RealnJob { tref, tseq, qual, conf, xb: 0, apply_baq: true, extend_baq: true }
+    }
+
+    /// Reads of one key run through the same HMM shape (the SIMD kernels take several of them at once).
+    pub fn shape_key(&self) -> (usize, usize, i32, u32, u32) {
+        (self.tref.len(), self.tseq.len(), self.conf.bw, self.conf.d.to_bits(), self.conf.e.to_bits())
+    }
+}
+
+pub enum Realn {
+    /// sam_prob_realn's return value, nothing left to compute
+    Done(i32),
+    Job(RealnJob),
+}
+
 /// sam_prob_realn. Returns 0 when BAQ was applied (or converted), negative otherwise, as htslib.
 pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32 {
+    match realn_prepare(b, rf, ref_len, flag) {
+        Realn::Done(r) => r,
+        Realn::Job(job) => {
+            let lq = job.tseq.len();
+            let mut state = vec![0i32; lq];
+            let mut q = vec![0u8; lq];
+            if probaln_glocal(&job.tref, &job.tseq, &job.qual, &job.conf, Some((&mut state, &mut q))) == i32::MIN {
+                return -4;
+            }
+            realn_finish(b, &job, &state, &q)
+        }
+    }
+}
+
+/// sam_prob_realn up to the HMM: the tag checks and conversions (in place), or the HMM's inputs.
+pub fn realn_prepare(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> Realn {
     let apply_baq = flag & BAQ_APPLY != 0;
     let extend_baq = flag & BAQ_EXTEND != 0;
     let redo_baq = flag & BAQ_REDO != 0;
@@ -429,7 +492,7 @@ pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32
     let lq = b.l_qseq as usize;
     let qo = b.qual_off();
     if b.flag & crate::bam::BAM_FUNMAP != 0 || lq == 0 || b.data[qo] == 0xff {
-        return -1;
+        return Realn::Done(-1);
     }
     let mut fix_bq = false;
     let mut bq = b.aux_find(*b"BQ");
@@ -443,7 +506,7 @@ pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32
     if let Some(t) = zq {
         if !check_tag(b, t) {
             eprintln!("[E::realn_check_tag] Read {} ZQ tag is wrong length", String::from_utf8_lossy(b.qname()));
-            return -4;
+            return Realn::Done(-4);
         }
     }
     if let (Some(t), true) = (bq, redo_baq) {
@@ -464,7 +527,7 @@ pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32
     }
     if bq.is_some() || zq.is_some() {
         if (apply_baq && zq.is_some()) || (!apply_baq && bq.is_some()) {
-            return -3;
+            return Realn::Done(-3);
         }
         if let (Some(t), true) = (bq, apply_baq) {
             for i in 0..lq {
@@ -480,7 +543,7 @@ pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32
             }
             b.data[t - 2] = b'B';
         }
-        return 0;
+        return Realn::Done(0);
     }
     // find the start and end of the alignment
     let (mut x, mut y) = (b.pos, 0i64);
@@ -504,11 +567,11 @@ pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32
         } else if op == 2 {
             x += l;
         } else if op == 3 {
-            return -1;
+            return Realn::Done(-1);
         }
     }
     if xb == -1 {
-        return -1;
+        return Realn::Done(-1);
     }
     let mut bw = 7i64;
     if ((xe - xb) - (ye - yb)).abs() > bw {
@@ -530,18 +593,21 @@ pub fn sam_prob_realn(b: &mut Record, rf: &[u8], ref_len: i64, flag: i32) -> i32
     let mut i = xb;
     while i < xe {
         if i >= ref_len || ref_at(rf, i) == 0 {
-            xe = i;
-            break;
+            break; // C: xe = i (the window ends at the reference's end)
         }
         tref.push(SEQ_NT16_INT[SEQ_NT16_TABLE[ref_at(rf, i) as usize] as usize]);
         i += 1;
     }
     let qual: Vec<u8> = b.data[qo..qo + lq].to_vec();
-    let mut state = vec![0i32; lq];
-    let mut q = vec![0u8; lq];
-    if probaln_glocal(&tref[..(xe - xb).max(0) as usize], &tseq, &qual, &conf, Some((&mut state, &mut q))) == i32::MIN {
-        return -4;
-    }
+    Realn::Job(RealnJob { tref, tseq, qual, conf, xb, apply_baq, extend_baq })
+}
+
+/// sam_prob_realn after the HMM: BAQ from its state and q, applied to the qualities with a ZQ tag (BQ unapplied).
+pub fn realn_finish(b: &mut Record, job: &RealnJob, state: &[i32], q: &[u8]) -> i32 {
+    let (qual, xb, extend_baq, apply_baq) = (&job.qual, job.xb, job.extend_baq, job.apply_baq);
+    let lq = qual.len();
+    let l_qseq = lq as i64;
+    let qo = b.qual_off();
     let mut bq: Vec<u8> = qual.clone();
     if !extend_baq {
         let (mut x, mut y) = (b.pos, 0i64);
