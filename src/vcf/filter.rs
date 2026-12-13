@@ -507,26 +507,116 @@ pub fn variant_types(r: &mut Record) -> i32 {
     t
 }
 
-/// Allele counts from GT (bcf_calc_ac with BCF_UN_FMT).
-fn calc_ac(h: &Header, r: &Record) -> Vec<i64> {
+fn raw_int(t: u8, d: &[u8], i: usize) -> i64 {
+    match t {
+        BT_INT8 => d[i] as i8 as i64,
+        BT_INT16 => i16::from_le_bytes([d[2 * i], d[2 * i + 1]]) as i64,
+        BT_INT32 => i32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap()) as i64,
+        _ => 0,
+    }
+}
+
+/// htslib's bcf_calc_ac with BCF_UN_INFO: AC from INFO/AN and INFO/AC; None when they are not there (or AC has the
+/// wrong length); exit(1) on AN < sum(AC), as htslib does.
+fn calc_ac_info(h: &Header, r: &Record) -> Option<Vec<i64>> {
+    let an_id = h.id(b"AN");
+    let ac_id = h.id(b"AC");
+    if an_id < 0 || ac_id < 0 {
+        return None;
+    }
+    let mut an: i64 = -1;
+    let mut acf: Option<&InfoField> = None;
+    for z in &r.info {
+        if z.key == an_id {
+            an = if z.len == 1 { raw_int(z.typ, &z.data, 0) } else { 0 };
+        } else if z.key == ac_id {
+            acf = Some(z);
+        }
+    }
+    let acf = acf?;
+    if an < 0 {
+        return None;
+    }
+    if acf.len != r.n_allele - 1 {
+        super::text::warn_once(
+            "acfields",
+            &format!(
+                "[E::bcf_calc_ac] Incorrect number of AC fields at {}:{}. (This message is printed only once.)\n",
+                String::from_utf8_lossy(h.ctg_name(r.rid)),
+                r.pos + 1
+            ),
+        );
+        return None;
+    }
     let mut ac = vec![0i64; r.n_allele];
-    let Some(gt) = r.find_fmt(h.id(b"GT")) else { return ac };
-    for s in 0..r.n_sample {
-        for k in 0..gt.n {
-            let v = get_int(gt.typ, &gt.data, s * gt.n + k);
-            if v == INT32_VEC_END as i64 {
-                break;
-            }
-            if v == INT32_MISSING as i64 || v >> 1 == 0 {
-                continue;
-            }
-            let a = (v >> 1) - 1;
-            if a >= 0 && (a as usize) < ac.len() {
-                ac[a as usize] += 1;
+    let mut nac = 0i64;
+    for i in 0..r.n_allele - 1 {
+        if !matches!(acf.typ, BT_INT8 | BT_INT16 | BT_INT32) {
+            eprintln!(
+                "[E::bcf_calc_ac] Unexpected type {} at {}:{}",
+                acf.typ,
+                String::from_utf8_lossy(h.ctg_name(r.rid)),
+                r.pos + 1
+            );
+            std::process::exit(1);
+        }
+        let v = raw_int(acf.typ, &acf.data, i);
+        ac[i + 1] = v;
+        nac += v;
+    }
+    if an < nac {
+        eprintln!("[E::bcf_calc_ac] Incorrect AN/AC counts at {}:{}", String::from_utf8_lossy(h.ctg_name(r.rid)), r.pos + 1);
+        std::process::exit(1);
+    }
+    ac[0] = an - nac;
+    Some(ac)
+}
+
+/// filters_cache_AC_stats: (AC per allele, AN, AF per allele), or None when a GT allele is out of range.
+fn ac_stats(h: &Header, r: &Record) -> Option<(Vec<i64>, i64, Vec<f64>)> {
+    if let Some(ac) = calc_ac_info(h, r) {
+        let an: i64 = ac.iter().sum();
+        let af = ac.iter().map(|&a| if an != 0 { a as f64 / an as f64 } else { 0.0 }).collect();
+        return Some((ac, an, af));
+    }
+    let mut ac = vec![0i64; r.n_allele];
+    let mut an = 0i64;
+    if let Some(gt) = r.find_fmt(h.id(b"GT")) {
+        for s in 0..r.n_sample {
+            for j in 0..gt.n {
+                let v = get_int(gt.typ, &gt.data, s * gt.n + j);
+                let raw = if v == INT32_MISSING as i64 { raw_int(gt.typ, &gt.data, s * gt.n + j) } else { v };
+                if raw >> 1 == 0 {
+                    continue;
+                }
+                if v == INT32_VEC_END as i64 {
+                    break;
+                }
+                let ial = (raw >> 1) - 1;
+                if ial >= r.n_allele as i64 {
+                    super::text::warn_once(
+                        "alidx",
+                        &format!(
+                            "The allele index too large ({}), skipping GT parsing at this site {}:{}. (This warning is printed only once.)",
+                            ial,
+                            String::from_utf8_lossy(h.ctg_name(r.rid)),
+                            r.pos + 1
+                        ),
+                    );
+                    return None;
+                }
+                if ial < 0 {
+                    // An int32-missing allele passes bcf_gt_is_missing in C and indexes AC out of bounds (undefined
+                    // behaviour there); here it is skipped.
+                    continue;
+                }
+                ac[ial as usize] += 1;
+                an += 1;
             }
         }
     }
-    ac
+    let af = ac.iter().map(|&a| if an != 0 { a as f64 / an as f64 } else { 0.0 }).collect();
+    Some((ac, an, af))
 }
 
 impl Filter {
@@ -798,27 +888,49 @@ fn field_value(f: &Field, h: &Header, r: &Record) -> Value {
             v
         }
         "CALC_AF" | "CALC_AC" | "CALC_AN" | "CALC_MAF" | "CALC_MAC" => {
-            let ac = calc_ac(h, r);
-            let an: f64 = ac.iter().map(|&v| v as f64).sum();
-            let mut out = Vec::new();
+            // filters_set_ac / _an / _af / _mac / _maf
+            let st = ac_stats(h, r);
+            let vals = |v: Vec<f64>| Value { nums: v, ..Default::default() };
+            if f.kind == "CALC_AN" {
+                return num(st.map(|s| s.1 as f64).unwrap_or(0.0));
+            }
+            let Some((ac, an, af)) = st else { return vals(Vec::new()) };
+            if an == 0 {
+                return vals(Vec::new());
+            }
             match f.kind {
-                "CALC_AN" => return num(an),
-                "CALC_AC" => out.extend(ac[1..].iter().map(|&v| v as f64)),
-                "CALC_AF" => out.extend(ac[1..].iter().map(|&v| if an == 0.0 { f64::NAN } else { v as f64 / an })),
+                "CALC_AC" | "CALC_AF" => {
+                    let src: Vec<f64> = if f.kind == "CALC_AC" { ac.iter().map(|&a| a as f64).collect() } else { af };
+                    if f.idx >= 0 {
+                        let i = f.idx as usize + 1;
+                        vals(vec![if i < r.n_allele { src[i] } else { 0.0 }])
+                    } else if r.n_allele == 1 {
+                        vals(vec![0.0])
+                    } else {
+                        vals(src[1..].to_vec())
+                    }
+                }
+                "CALC_MAC" => {
+                    let min = ac.iter().copied().filter(|&a| a != 0).min().unwrap_or(0);
+                    if min == 0 {
+                        vals(Vec::new())
+                    } else if min == an {
+                        vals(vec![0.0])
+                    } else {
+                        vals(vec![min as f64])
+                    }
+                }
                 _ => {
-                    for &v in &ac[1..] {
-                        let mut x = v as f64;
-                        if an - x < x {
-                            x = an - x;
-                        }
-                        if f.kind == "CALC_MAF" {
-                            x = if an == 0.0 { f64::NAN } else { x / an };
-                        }
-                        out.push(x);
+                    let min = af.iter().copied().filter(|&a| a != 0.0).fold(f64::INFINITY, f64::min);
+                    if min == 0.0 {
+                        vals(Vec::new())
+                    } else if min == 1.0 {
+                        vals(vec![0.0])
+                    } else {
+                        vals(vec![min])
                     }
                 }
             }
-            Value { nums: out, ..Default::default() }
         }
         "FLAG" => num(if r.find_info(f.id).is_some() { 1.0 } else { 0.0 }),
         "INFO" => {
