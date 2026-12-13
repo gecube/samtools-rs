@@ -357,11 +357,19 @@ fn gzi_bytes(offs: &[(u64, u64)]) -> Vec<u8> {
     o
 }
 
-/// fai_build3: writes the .fai (and .gzi for BGZF input).
+/// fai_build3: writes the .fai (and .gzi for BGZF input), with htslib's messages.
 fn build3(path: &str, fnfai: Option<&str>, fngzi: Option<&str>) -> Result<(), ()> {
+    if let Err(e) = std::fs::File::open(path) {
+        eprintln!("[E::fai_build3_core] Failed to open the file {path} : {}", strerror_of(&e));
+        return Err(());
+    }
     let (data, offs) = match load_bytes(path) {
         Ok(x) => x,
         Err(e) => {
+            if e.starts_with("Cannot index files compressed with gzip") {
+                // fai_build_core cannot read a gzip stream through the BGZF block index it builds
+                eprintln!("[E::fai_build_core] File truncated at line 1");
+            }
             eprintln!("[E::fai_build3_core] {e}");
             return Err(());
         }
@@ -370,22 +378,24 @@ fn build3(path: &str, fnfai: Option<&str>, fngzi: Option<&str>) -> Result<(), ()
     let fai_path = fnfai.map(|s| s.to_string()).unwrap_or_else(|| format!("{path}.fai"));
     let gzi_path = fngzi.map(|s| s.to_string()).unwrap_or_else(|| format!("{path}.gzi"));
     if let Some(offs) = &offs
-        && std::fs::write(&gzi_path, gzi_bytes(offs)).is_err()
+        && let Err(e) = std::fs::write(&gzi_path, gzi_bytes(offs))
     {
+        eprintln!("[E::bgzf_index_dump] Error opening {gzi_path} : {}", strerror_of(&e));
         eprintln!("[E::fai_build3_core] Failed to make bgzf index {gzi_path}");
         return Err(());
     }
-    if std::fs::write(&fai_path, fai.save()).is_err() {
-        eprintln!("[E::fai_build3_core] Failed to write FASTA index {fai_path}");
+    if let Err(e) = std::fs::write(&fai_path, fai.save()) {
+        eprintln!("[E::fai_build3_core] Failed to open FASTA index {fai_path} : {}", strerror_of(&e));
         return Err(());
     }
     Ok(())
 }
 
 /// fai_read
-fn fai_read(data: &[u8]) -> Result<Fai, ()> {
+fn fai_read(data: &[u8], fname: &str) -> Result<Fai, ()> {
     let mut fai = Fai::new();
     fai.format = Fmt::Fasta;
+    let mut lnum = 1usize;
     for line in data.split_inclusive(|&c| c == b'\n') {
         let p = line.iter().position(|&c| c == 0 || isspace(c)).unwrap_or(line.len());
         let name = &line[..p];
@@ -411,11 +421,14 @@ fn fai_read(data: &[u8]) -> Result<Fai, ()> {
             n += 1;
         }
         if n != 4 {
-            eprintln!("[E::fai_read] Could not understand FASTA index line");
+            eprintln!("[E::fai_read] Could not understand FASTA index {fname} line {lnum}");
             return Err(());
         }
         let [len, seq_offset, line_blen, line_len] = vals;
         fai.insert(name, len, line_len, line_blen, seq_offset, 0)?;
+        if line.last() == Some(&b'\n') {
+            lnum += 1;
+        }
     }
     Ok(fai)
 }
@@ -563,7 +576,7 @@ pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
         return load_fail();
     }
     let Ok(fai_data) = std::fs::read(&fai_path) else { return load_fail() };
-    let Ok(fai) = fai_read(&fai_data) else { return load_fail() };
+    let Ok(fai) = fai_read(&fai_data, &fai_path) else { return load_fail() };
     // An uncompressed FASTA is read region by region (pread), as htslib does, so memory stays small; a BGZF one
     // is decompressed whole.
     let data = match detect_path(&fasta) {
@@ -674,6 +687,62 @@ fn strerror_of(e: &std::io::Error) -> String {
 enum Source {
     Mem(Vec<u8>),
     File(std::fs::File),
+    /// BGZF with its .gzi: decompressed from the block holding the position on, as bgzf_useek/bgzf_read do
+    Bgzf(std::cell::RefCell<BgzfAt>),
+    /// plain gzip (fai_load accepts one when a .gzi is present, but htslib cannot seek in it)
+    Gzip,
+}
+
+/// A BGZF file read at uncompressed positions through its .gzi.
+struct BgzfAt {
+    rd: noodles_bgzf::io::Reader<std::fs::File>,
+    /// (compressed, uncompressed) start of the indexed blocks, (0, 0) first (bgzf_index_load)
+    idx: Vec<(u64, u64)>,
+    /// the reader's uncompressed position, when known
+    upos: Option<u64>,
+}
+
+impl BgzfAt {
+    /// bgzf_useek: the last indexed block starting at or before u, then on to u within it.
+    fn seek(&mut self, u: u64) -> bool {
+        use std::io::Read;
+        let i = self.idx.partition_point(|&(_, ua)| ua <= u).saturating_sub(1);
+        let (ca, ua) = self.idx[i];
+        self.upos = None;
+        if self.rd.seek(noodles_bgzf::VirtualPosition::from(ca << 16)).is_err() {
+            return false;
+        }
+        let mut skip = u - ua;
+        let mut buf = [0u8; 8192];
+        while skip > 0 {
+            let k = (skip as usize).min(buf.len());
+            match self.rd.read(&mut buf[..k]) {
+                Ok(0) | Err(_) => return false,
+                Ok(got) => skip -= got as u64,
+            }
+        }
+        self.upos = Some(u);
+        true
+    }
+
+    fn read_at(&mut self, pos: usize, n: usize, out: &mut Vec<u8>) -> usize {
+        use std::io::Read;
+        if self.upos != Some(pos as u64) && !self.seek(pos as u64) {
+            return 0;
+        }
+        let start = out.len();
+        out.resize(start + n, 0);
+        let mut got = 0;
+        while got < n {
+            match self.rd.read(&mut out[start + got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(k) => got += k,
+            }
+        }
+        out.truncate(start + got);
+        self.upos = Some((pos + got) as u64);
+        got
+    }
 }
 
 impl Source {
@@ -699,7 +768,145 @@ impl Source {
                 out.truncate(start + got);
                 got
             }
+            Source::Bgzf(b) => b.borrow_mut().read_at(pos, n, out),
+            Source::Gzip => 0,
         }
+    }
+}
+
+/// bgzf_index_load: the .gzi's (compressed, uncompressed) block starts after the implicit (0, 0).
+fn gzi_load(name: &str) -> Result<Vec<(u64, u64)>, ()> {
+    let d = match std::fs::read(name) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[E::bgzf_index_load] Error opening {name} : {}", strerror_of(&e));
+            return Err(());
+        }
+    };
+    let u64_at = |i: usize| d.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    let bad = || {
+        eprintln!("[E::bgzf_index_load] Error reading {name} : {}", strerror_of(&std::io::Error::from_raw_os_error(0)));
+    };
+    let Some(n) = u64_at(0) else {
+        bad();
+        return Err(());
+    };
+    let mut idx = vec![(0u64, 0u64)];
+    for k in 0..n as usize {
+        match (u64_at(8 + 16 * k), u64_at(16 + 16 * k)) {
+            (Some(c), Some(u)) => idx.push((c, u)),
+            _ => {
+                bad();
+                return Err(());
+            }
+        }
+    }
+    Ok(idx)
+}
+
+/// A FASTA reference as bcftools opens it with fai_load(): the index, and the sequence read at its offsets
+/// (an uncompressed file directly, a BGZF one through its .gzi, block by block).
+pub struct Reference {
+    fai: Fai,
+    data: Source,
+}
+
+/// fai_load(fn), i.e. fai_load3(fn, NULL, NULL, FAI_CREATE) for FASTA: the .fai is built (with the .gzi of a BGZF
+/// FASTA) when missing, and both are rebuilt when a BGZF FASTA has a .fai but no .gzi; htslib's messages.
+pub fn fai_load(path: &str) -> Option<Reference> {
+    use std::io::ErrorKind::NotFound;
+    let fnfai = format!("{path}.fai");
+    let fngzi = format!("{path}.gzi");
+    let mut need_build = false;
+    match std::fs::File::open(&fnfai) {
+        Ok(_) => {
+            let comp = match detect_path(path) {
+                Ok((_, c)) => c,
+                Err(_) => {
+                    eprintln!("[E::fai_load3_core] Failed to open FASTA file {path}");
+                    return None;
+                }
+            };
+            if comp == Compression::Bgzf {
+                if let Err(e) = std::fs::File::open(&fngzi) {
+                    if e.kind() != NotFound {
+                        eprintln!("[E::fai_load3_core] Failed to open FASTA index {fngzi}: {}", strerror_of(&e));
+                        return None;
+                    }
+                    need_build = true;
+                }
+            }
+        }
+        Err(e) => {
+            if e.kind() != NotFound {
+                eprintln!("[E::fai_load3_core] Failed to open FASTA index {fnfai}: {}", strerror_of(&e));
+                return None;
+            }
+            need_build = true;
+        }
+    }
+    if need_build && build3(path, Some(&fnfai), Some(&fngzi)).is_err() {
+        return None;
+    }
+    let fai_data = match std::fs::read(&fnfai) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[E::fai_load3_core] Failed to open FASTA index {fnfai}: {}", strerror_of(&e));
+            return None;
+        }
+    };
+    let Ok(fai) = fai_read(&fai_data, &fnfai) else {
+        eprintln!("[E::fai_load3_core] Failed to read FASTA index {fnfai}");
+        return None;
+    };
+    let fail_open = || {
+        eprintln!("[E::fai_load3_core] Failed to open FASTA file {path}");
+        None
+    };
+    let Ok((_, comp)) = detect_path(path) else { return fail_open() };
+    let Ok(file) = std::fs::File::open(path) else { return fail_open() };
+    let data = match comp {
+        Compression::None => Source::File(file),
+        Compression::Bgzf | Compression::Gzip => {
+            let Ok(idx) = gzi_load(&fngzi) else {
+                eprintln!("[E::fai_load3_core] Failed to load .gzi index: {fngzi}");
+                return None;
+            };
+            if comp == Compression::Gzip {
+                Source::Gzip
+            } else {
+                Source::Bgzf(std::cell::RefCell::new(BgzfAt { rd: noodles_bgzf::io::Reader::new(file), idx, upos: None }))
+            }
+        }
+    };
+    Some(Reference { fai, data })
+}
+
+impl Reference {
+    /// faidx_fetch_seq(fai, name, 0, INT_MAX, &len): the whole sequence, or None (with htslib's message).
+    pub fn fetch_seq(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let Some(v) = self.fai.hash.get(name) else {
+            eprintln!("[E::faidx_adjust_position] The sequence \"{}\" was not found", String::from_utf8_lossy(name));
+            return None;
+        };
+        // faidx_adjust_position(0, INT_MAX): from 0 to the end (INT_MAX past it)
+        let len = v.len as i64;
+        let end = if len <= i32::MAX as i64 { len - 1 } else { i32::MAX as i64 };
+        let beg = 0;
+        if v.line_blen == 0 {
+            eprintln!("[E::fai_retrieve] Invalid line length in index: {}", v.line_blen);
+            return None;
+        }
+        let seek_ok = match &self.data {
+            Source::Gzip => false,
+            Source::Bgzf(b) => b.borrow_mut().seek(v.seq_offset),
+            _ => true,
+        };
+        if !seek_ok {
+            eprintln!("[E::fai_retrieve] Failed to retrieve block. (Seeking in a compressed, .gzi unindexed, file?)");
+            return None;
+        }
+        retrieve(&self.data, v, v.seq_offset, beg, end + 1).ok()
     }
 }
 
