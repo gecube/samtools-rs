@@ -6,11 +6,18 @@ use std::ffi::{CString, c_char};
 #[repr(C, align(8))]
 struct RegexT([u8; 256]);
 
+// regoff_t is the platform's: off_t (64-bit) in macOS libc, int (32-bit) in glibc. With 64-bit fields on Linux,
+// regexec's offsets landed in the wrong halves and markdup's barcodes and import's UMIs were cut wrong.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type RegOff = i32;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+type RegOff = i64;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RegMatch {
-    rm_so: i64,
-    rm_eo: i64,
+    rm_so: RegOff,
+    rm_eo: RegOff,
 }
 
 #[allow(clashing_extern_declarations)]
@@ -50,7 +57,7 @@ impl Re {
         if r != 0 {
             return None;
         }
-        Some(m.iter().take(n).map(|x| (x.rm_so, x.rm_eo)).collect())
+        Some(m.iter().take(n).map(|x| (x.rm_so as i64, x.rm_eo as i64)).collect())
     }
 }
 
