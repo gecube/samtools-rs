@@ -434,20 +434,7 @@ fn init_ploidy(alias: &str) -> Result<Ploidy, i32> {
 
 /// set_wmode: the file name's extension wins over -O.
 fn wmode(output_type: char, fname: &str, clevel: i32) -> Result<(char, i32), String> {
-    let l = fname.to_ascii_lowercase();
-    let m = if l.ends_with(".bcf") {
-        if output_type == 'u' || output_type == 'b' { output_type } else { 'b' }
-    } else if l.ends_with(".vcf") {
-        'v'
-    } else if l.ends_with(".vcf.gz") || l.ends_with(".vcf.bgz") {
-        'z'
-    } else {
-        output_type
-    };
-    if (0..=9).contains(&clevel) && (m == 'v' || m == 'u') {
-        return Err(format!("Error: compression level ({}) cannot be set on uncompressed streams ({})\n", clevel, fname));
-    }
-    Ok((m, clevel))
+    super::cmd::set_wmode(output_type, fname, clevel)
 }
 
 fn parse_output_tags(s: &str) -> Result<u32, ()> {

@@ -789,7 +789,10 @@ pub fn main_sort(args: &[String]) -> i32 {
         let mut slots: Vec<Option<Record>> = recs.into_iter().map(Some).collect();
         order.iter().map(|&i| slots[i].take().unwrap()).collect()
     };
-    let (mode, level) = out_mode(&otype, &out);
+    let (mode, level) = match out_mode(&otype, &out) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
     let mut w = match Writer::create(&out, mode, level) {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),
@@ -877,7 +880,10 @@ pub fn main_concat(args: &[String]) -> i32 {
             if !no_version {
                 append_version(&mut nh, args, "concat");
             }
-            let (mode, level) = out_mode(&otype, &out);
+            let (mode, level) = match out_mode(&otype, &out) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
             let mut nw = match Writer::create(&out, mode, level) {
                 Ok(w) => w,
                 Err(e) => return fail(&format!("{}: {}\n", out, e)),
@@ -1053,7 +1059,10 @@ pub fn main_filter(args: &[String]) -> i32 {
     if !no_version {
         append_version(&mut src.r.header, args, "filter");
     }
-    let (md, level) = out_mode(&otype, &out);
+    let (md, level) = match out_mode(&otype, &out) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
     let mut w = match Writer::create(&out, md, level) {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),

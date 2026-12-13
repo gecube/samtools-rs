@@ -745,17 +745,15 @@ impl Header {
             ));
             false
         };
-        if !rest.starts_with(b"\tFORMAT") {
+        // htslib wants "\tFORMAT\t": FORMAT that ends the line, with no sample after it, is refused.
+        if !rest.starts_with(b"\tFORMAT\t") {
             return bad();
         }
-        let rest = &rest[7..];
+        let rest = &rest[8..];
         if rest.is_empty() {
             return true;
         }
-        if rest[0] != b'\t' {
-            return bad();
-        }
-        for name in rest[1..].split(|&c| c == b'\t') {
+        for name in rest.split(|&c| c == b'\t') {
             if !self.add_sample(name) {
                 return false;
             }

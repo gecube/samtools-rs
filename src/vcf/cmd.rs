@@ -143,25 +143,55 @@ pub fn append_version(h: &mut Header, args: &[String], cmd: &str) {
 }
 
 /// set_wmode: the -O type (and level) or the type the file name implies.
-pub fn out_mode(otype: &str, fname: &str) -> (char, i32) {
-    let mut level = -1;
-    if !otype.is_empty() {
-        let m = otype.chars().next().unwrap();
-        if otype.len() > 1 {
-            if let Ok(v) = otype[1..].parse() {
-                level = v;
+/// bcftools' -O argument: a type letter (b u z v) with an optional level digit, or a bare level.
+/// Returns what it sets: the type, the level.
+pub fn parse_otype(a: &str) -> Result<(Option<char>, Option<i32>), String> {
+    let level = |s: &str| s.parse::<i32>().ok().filter(|l| (0..=9).contains(l));
+    match a.chars().next() {
+        None => Ok((None, None)),
+        Some(c @ ('b' | 'u' | 'z' | 'v')) => {
+            let rest = &a[1..];
+            if rest.is_empty() {
+                return Ok((Some(c), None));
+            }
+            match level(rest) {
+                Some(l) => Ok((Some(c), Some(l))),
+                None => Err(format!("Could not parse argument: --compression-level {}\n", rest)),
             }
         }
-        return (m, level);
+        Some(_) => match level(a) {
+            Some(l) => Ok((None, Some(l))),
+            None => Err(format!("The output type \"{}\" not recognised\n", a)),
+        },
     }
-    let l = fname.to_ascii_lowercase();
-    if l.ends_with(".bcf") {
-        return ('b', level);
+}
+
+/// set_wmode (bcftools version.c): the output file's extension wins over -O: .bcf is BCF (uncompressed only with
+/// -Ou), .vcf plain VCF, .vcf.gz and .vcf.bgz compressed VCF; other names keep -O's type. The name ends at "##idx##".
+/// A level 0-9 is an error only for uncompressed BCF: set_wmode looks for 'v' or 'u' in hts_bcf_wmode's mode string,
+/// which is "w" for plain VCF (no 'v'), so plain VCF with a level is written as plain VCF.
+pub fn set_wmode(m: char, fname: &str, clevel: i32) -> Result<(char, i32), String> {
+    let base = fname.split("##idx##").next().unwrap_or(fname);
+    let l = base.to_ascii_lowercase();
+    let m = if l.ends_with(".bcf") {
+        if m == 'u' || m == 'b' { m } else { 'b' }
+    } else if l.ends_with(".vcf") {
+        'v'
+    } else if l.ends_with(".vcf.gz") || l.ends_with(".vcf.bgz") {
+        'z'
+    } else {
+        m
+    };
+    if (0..=9).contains(&clevel) && m == 'u' {
+        return Err(format!("Error: compression level ({}) cannot be set on uncompressed streams ({})\n", clevel, fname));
     }
-    if l.ends_with(".vcf.gz") || l.ends_with(".vcf.bgz") || l.ends_with(".gz") {
-        return ('z', level);
-    }
-    ('v', level)
+    Ok((m, clevel))
+}
+
+/// The output mode of a command whose only output options are -O and -o (default type v).
+pub fn out_mode(otype: &str, fname: &str) -> Result<(char, i32), String> {
+    let (m, l) = parse_otype(otype)?;
+    set_wmode(m.unwrap_or('v'), fname, l.unwrap_or(-1))
 }
 
 pub fn read_list(s: &str, is_file: bool) -> Option<Vec<Vec<u8>>> {
@@ -1337,14 +1367,33 @@ fn main_view(args: &[String]) -> i32 {
         Ok(x) => x,
         Err(e) => return fail1(&format!("view: {}\n", e)),
     };
-    let (mut otype, mut out, mut regions, mut targets, mut samples) = (String::new(), String::new(), String::new(), String::new(), String::new());
+    let (mut out, mut regions, mut targets, mut samples) = (String::new(), String::new(), String::new(), String::new());
+    // -O and -l in the order given, as vcfview.c takes them: -l sets the level and makes the type compressed.
+    let (mut otc, mut clevel) = ('v', -1i32);
     let (mut types, mut xtypes, mut apply_f, mut incl, mut excl) = (String::new(), String::new(), String::new(), String::new(), String::new());
     let (mut reg_file, mut tgt_file, mut smpl_file, mut header_only, mut no_header, mut no_version, mut drop_gt, mut trim, mut force) =
         (false, false, false, false, false, false, false, false, false);
     let (mut min_al, mut max_al) = (0usize, 0usize);
     for (n, a) in ps {
         match n.as_str() {
-            "O" => otype = a,
+            "O" => match parse_otype(&a) {
+                Ok((m, l)) => {
+                    otc = m.unwrap_or(otc);
+                    clevel = l.unwrap_or(clevel);
+                }
+                Err(e) => return fail(&e),
+            },
+            "l" => match a.parse::<i32>() {
+                Ok(l) => {
+                    clevel = l;
+                    otc = match otc {
+                        'v' => 'z',
+                        'u' => 'b',
+                        c => c,
+                    };
+                }
+                Err(_) => return fail(&format!("Could not parse argument: --compression-level {}\n", a)),
+            },
             "o" => out = a,
             "h" => header_only = true,
             "H" => no_header = true,
@@ -1450,7 +1499,10 @@ fn main_view(args: &[String]) -> i32 {
     }
     let inc = if types.is_empty() { Vtype::default() } else { parse_vtypes(&types) };
     let exc = if xtypes.is_empty() { Vtype::default() } else { parse_vtypes(&xtypes) };
-    let (mode, level) = out_mode(&otype, &out);
+    let (mode, level) = match set_wmode(otc, &out, clevel) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
     let mut w = match Writer::create(&out, mode, level) {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),
