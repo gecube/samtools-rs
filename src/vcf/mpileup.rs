@@ -515,59 +515,8 @@ fn parse_reg_line(line: &[u8], tab: bool) -> Result<Option<(Vec<u8>, u32, u32)>,
 
 // ---------------------------------------------------------------- reference (faidx_fetch_seq)
 
-struct Fasta {
-    file: std::fs::File,
-    idx: HashMap<Vec<u8>, (u64, u64, u64, u64)>,
-}
-
-impl Fasta {
-    fn load(path: &str) -> Result<Fasta, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-        let fai = std::fs::read(format!("{path}.fai")).map_err(|e| format!("{path}.fai: {e}"))?;
-        let mut idx = HashMap::new();
-        for line in fai.split(|&c| c == b'\n') {
-            let f: Vec<&[u8]> = line.split(|&c| c == b'\t').collect();
-            if f.len() < 5 {
-                continue;
-            }
-            let num = |x: &[u8]| std::str::from_utf8(x).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
-            idx.entry(f[0].to_vec()).or_insert((num(f[1]), num(f[2]), num(f[3]), num(f[4])));
-        }
-        Ok(Fasta { file, idx })
-    }
-
-    /// faidx_fetch_seq(fai, name, 0, INT_MAX): the whole sequence.
-    fn fetch(&self, name: &[u8]) -> Option<Vec<u8>> {
-        use std::os::unix::fs::FileExt;
-        let &(len, off, blen, llen) = self.idx.get(name)?;
-        if blen == 0 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(len as usize);
-        let mut pos = off;
-        let mut remaining = len;
-        let mut buf = vec![0u8; llen as usize];
-        while remaining > 0 {
-            let want = if remaining <= blen { remaining } else { llen };
-            let w = want as usize;
-            let mut got = 0;
-            while got < w {
-                match self.file.read_at(&mut buf[got..w], pos + got as u64) {
-                    Ok(0) | Err(_) => break,
-                    Ok(k) => got += k,
-                }
-            }
-            if got < w {
-                return None;
-            }
-            let keep = if remaining <= blen { remaining } else { blen };
-            out.extend_from_slice(&buf[..keep as usize]);
-            remaining -= keep;
-            pos += want;
-        }
-        Some(out)
-    }
-}
+/// The -f reference: htslib's fai (plain, or BGZF through its .gzi), as faidx_fetch_seq reads it.
+type Fasta = crate::faidx::Reference;
 
 /// mplp_ref_t: the last two sequences fetched.
 struct RefCache {
@@ -586,7 +535,7 @@ impl RefCache {
         }
         self.slots[1] = std::mem::replace(&mut self.slots[0], (-1, None));
         let name = h.names.get(tid as usize)?;
-        match fa.fetch(name) {
+        match fa.fetch_seq(name) {
             Some(s) => {
                 let rc = Rc::new(s);
                 self.slots[0] = (tid, Some(rc.clone()));
@@ -1370,12 +1319,10 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
             "open-prob" => conf.openq = atoi(v),
             "ignore-RG" | "ignore-rg" => bsmpl.ignore_rg = true,
             "f" => {
-                match Fasta::load(v) {
-                    Ok(f) => fasta = Some(f),
-                    Err(e) => {
-                        eprintln!("[E::fai_load] {e}");
-                        return 1;
-                    }
+                // mplp.fai = fai_load(optarg); if (!mplp.fai) goto err; (status 1, htslib's messages only)
+                match crate::faidx::fai_load(v) {
+                    Some(f) => fasta = Some(f),
+                    None => return 1,
                 }
                 fai_fname = Some(v.clone());
             }
