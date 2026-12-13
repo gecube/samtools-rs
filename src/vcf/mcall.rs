@@ -1,0 +1,971 @@
+//! bcftools 1.25 mcall.c: the multiallelic caller (call -m). The arithmetic follows the C types (float vs double)
+//! and expression order; the fused multiply-adds are where clang -O2 put them in the oracle's mcall.o
+//! (mcall_find_best_alleles only: the two- and three-allele mixture likelihoods).
+
+use super::bcfupd::*;
+use super::hdr::*;
+use super::rec::*;
+
+pub const CALL_KEEPALT: u32 = 1;
+pub const CALL_VARONLY: u32 = 1 << 1;
+pub const CALL_CONSTR_TRIO: u32 = 1 << 2;
+pub const CALL_CONSTR_ALLELES: u32 = 1 << 3;
+pub const CALL_KEEP_UNSEEN: u32 = 1 << 4;
+pub const CALL_FMT_PV4: u32 = 1 << 5;
+pub const CALL_FMT_GQ: u32 = 1 << 6;
+pub const CALL_FMT_GP: u32 = 1 << 7;
+
+const GT_MISSING: i32 = 0;
+
+fn gt_unphased(a: i32) -> i32 {
+    (a + 1) << 1
+}
+fn gt_allele(x: i32) -> i32 {
+    (x >> 1) - 1
+}
+fn alleles2gt(a: i32, b: i32) -> i32 {
+    if a > b { a * (a + 1) / 2 + b } else { b * (b + 1) / 2 + a }
+}
+fn gt2alleles(igt: i32) -> (i32, i32) {
+    let (mut k, mut dk) = (0, 1);
+    while k < igt {
+        dk += 1;
+        k += dk;
+    }
+    let b = dk - 1;
+    (igt - k + b, b)
+}
+
+/** log(exp(a)+exp(b)) */
+fn logsumexp2(a: f64, b: f64) -> f64 {
+    if a > b { (1.0 + (b - a).exp()).ln() + a } else { (1.0 + (a - b).exp()).ln() + b }
+}
+
+/// smpl_grp_t
+#[derive(Default)]
+pub struct SmplGrp {
+    pub ref_lk: f64,
+    pub max_lk: f64,
+    pub lk_sum: f64,
+    pub qsum: Vec<f32>,
+    pub smpl: Vec<usize>,
+    pub nals: u32,
+    pub als: u32,
+}
+
+/// call_t (the -m parts).
+pub struct Call {
+    pub flag: u32,
+    pub output_tags: u32,
+    pub theta: f64,
+    pub unseen: u8,
+    pub ploidy: Vec<u8>,
+    pub pl2p: [f64; 256],
+    pub grps: Vec<SmplGrp>,
+    pub als_map: Vec<i32>,
+    pub pl_map: Vec<i32>,
+    pub nals_new: i32,
+    pub als_new: i32,
+    pub gts: Vec<i32>,
+    pub ac: Vec<i32>,
+    pub pdg: Vec<f64>,
+    pub gps: Vec<f32>,
+    pub gqs: Vec<i32>,
+    /// The ids of QS and I16 in the input header (removed from the output header but not from its dictionary).
+    pub qs_id: i32,
+    pub i16_id: i32,
+    /// -C alleles: the -T alleles matched to this record.
+    pub tgt_als: Option<Vec<Vec<u8>>>,
+}
+
+/// set_pdg: PLs to normalized P(D|G); PLs may be rewritten (missing values filled), as in C.
+pub fn set_pdg(pl2p: &[f64; 256], pls: &mut [i32], pdg: &mut [f64], n_smpl: usize, n_gt: usize, unseen: i32) {
+    let (_, b) = gt2alleles(n_gt as i32 - 1);
+    let nals = (b + 1) as usize;
+    let p = |v: i32| -> f64 { if v < 256 { pl2p[v as usize] } else { 10f64.powf(-v as f64 / 10.0) } };
+    for i in 0..n_smpl {
+        let pl = &mut pls[i * n_gt..(i + 1) * n_gt];
+        let pd = &mut pdg[i * n_gt..(i + 1) * n_gt];
+        let mut sum: f64 = 0.0;
+        let mut j = 0;
+        while j < n_gt {
+            if pl[j] == INT32_VEC_END {
+                j = 0;
+                break;
+            }
+            if pl[j] == INT32_MISSING {
+                break;
+            }
+            pd[j] = p(pl[j]);
+            sum += pd[j];
+            j += 1;
+        }
+        if j == 0 {
+            j = n_gt;
+            sum = n_gt as f64;
+        } else if j < n_gt && unseen < 0 {
+            sum = 0.0;
+            for j in 0..n_gt {
+                if pl[j] == INT32_MISSING {
+                    pl[j] = 255;
+                }
+                pd[j] = p(pl[j]);
+                sum += pd[j];
+            }
+            j = n_gt;
+        }
+        if j < n_gt {
+            let mut jj = 0usize;
+            sum = 0.0;
+            for ia in 0..nals as i32 {
+                for ib in 0..=ia {
+                    if pl[jj] == INT32_MISSING {
+                        let mut k = alleles2gt(ia, unseen) as usize;
+                        if pl[k] == INT32_MISSING {
+                            k = alleles2gt(ib, unseen) as usize;
+                        }
+                        if pl[k] == INT32_MISSING {
+                            k = alleles2gt(unseen, unseen) as usize;
+                        }
+                        if pl[k] == INT32_MISSING {
+                            pl[jj] = 255;
+                        } else {
+                            pl[jj] = pl[k];
+                        }
+                    }
+                    pd[jj] = pl2p[pl[jj] as usize];
+                    sum += pd[jj];
+                    jj += 1;
+                }
+            }
+        }
+        if sum == n_gt as f64 {
+            for x in pd.iter_mut() {
+                *x = 0.0;
+            }
+        } else {
+            for x in pd.iter_mut() {
+                *x /= sum;
+            }
+        }
+    }
+}
+
+impl Call {
+    pub fn new(flag: u32, output_tags: u32, theta: f64) -> Call {
+        let mut pl2p = [0f64; 256];
+        for (i, x) in pl2p.iter_mut().enumerate() {
+            *x = 10f64.powf(-(i as i32) as f64 / 10.0);
+        }
+        Call {
+            flag,
+            output_tags,
+            theta,
+            unseen: 0,
+            ploidy: Vec::new(),
+            pl2p,
+            grps: Vec::new(),
+            als_map: Vec::new(),
+            pl_map: Vec::new(),
+            nals_new: 0,
+            als_new: 0,
+            gts: Vec::new(),
+            ac: Vec::new(),
+            pdg: Vec::new(),
+            gps: Vec::new(),
+            gqs: Vec::new(),
+            qs_id: -1,
+            i16_id: -1,
+            tgt_als: None,
+        }
+    }
+
+    /// mcall_init: header lines and the prior (header lines are added by the caller, as they go in order).
+    pub fn init(&mut self, h: &mut Header) {
+        let nsmpl = h.n_samples();
+        // init_sample_groups: standard pooled calling, all samples in the same group
+        self.grps = vec![SmplGrp { smpl: (0..nsmpl).collect(), ..Default::default() }];
+        self.gts = vec![0; nsmpl * 2];
+        h.append(b"##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">");
+        if self.output_tags & CALL_FMT_GQ != 0 {
+            h.append(b"##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Phred-scaled Genotype Quality\">");
+        }
+        if self.output_tags & CALL_FMT_GP != 0 {
+            h.append(b"##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype posterior probabilities in the range 0 to 1\">");
+        }
+        if self.output_tags & (CALL_FMT_GQ | CALL_FMT_GP) != 0 {
+            self.gqs = vec![0; nsmpl];
+        }
+        h.append(b"##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes for each ALT allele, in the same order as listed\">");
+        h.append(b"##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total number of alleles in called genotypes\">");
+        h.append(b"##INFO=<ID=DP4,Number=4,Type=Integer,Description=\"Number of high-quality ref-forward , ref-reverse, alt-forward and alt-reverse bases\">");
+        h.append(b"##INFO=<ID=MQ,Number=1,Type=Float,Description=\"Average mapping quality\">");
+        if self.output_tags & CALL_FMT_PV4 != 0 {
+            h.append(b"##INFO=<ID=PV4,Number=4,Type=Float,Description=\"P-values for strand bias, baseQ bias, mapQ bias and tail distance bias\">\n");
+        }
+        if self.theta > 0.0 {
+            let mut n: i32 = 0;
+            for i in 0..nsmpl {
+                n += self.ploidy[i] as i32;
+            }
+            let mut a_m: f64 = 1.0;
+            let mut i = 2;
+            while i < n {
+                a_m += 1.0 / i as f64;
+                i += 1;
+            }
+            self.theta *= a_m;
+            if self.theta >= 1.0 {
+                eprintln!("The prior is too big (theta*aM={}), going with 0.99", fmt_2f(self.theta));
+                self.theta = 0.99;
+            }
+            self.theta = self.theta.ln();
+        }
+    }
+
+    fn init_allele_trimming_maps(&mut self, nals_ori: usize, als_out: i32) {
+        let mut nout = 0;
+        for i in 0..nals_ori {
+            if als_out & (1 << i) != 0 {
+                self.als_map[i] = nout;
+                nout += 1;
+            } else {
+                self.als_map[i] = -1;
+            }
+        }
+        let (mut k, mut l) = (0usize, 0i32);
+        for i in 0..nals_ori {
+            for j in 0..=i {
+                if als_out & (1 << i) != 0 && als_out & (1 << j) != 0 {
+                    self.pl_map[k] = l;
+                    k += 1;
+                }
+                l += 1;
+            }
+        }
+    }
+
+    /// mcall_find_best_alleles for group `g`.
+    fn find_best_alleles(&mut self, nals: usize, g: usize) -> u32 {
+        let theta = self.theta;
+        let grp = &self.grps[g];
+        let mut max_als: u32 = 0;
+        let mut ref_lk = f64::NEG_INFINITY;
+        let mut max_lk = f64::NEG_INFINITY;
+        let mut lk_sum = f64::NEG_INFINITY;
+        let ngts = nals * (nals + 1) / 2;
+        let q = &grp.qsum;
+        let pdg = &self.pdg;
+        let ploidy = &self.ploidy;
+        macro_rules! update {
+            ($lk_tot:expr, $set:expr, $als:expr, $sum:expr) => {
+                if max_lk < $lk_tot && $set {
+                    max_lk = $lk_tot;
+                    max_als = $als;
+                }
+                if $sum {
+                    lk_sum = logsumexp2($lk_tot, lk_sum);
+                }
+            };
+        }
+        // Single allele
+        for ia in 0..nals {
+            let mut lk_tot: f64 = 0.0;
+            let mut set = false;
+            let iaa = (ia + 1) * (ia + 2) / 2 - 1;
+            for &ismpl in &grp.smpl {
+                let p = pdg[ismpl * ngts + iaa];
+                if p != 0.0 {
+                    lk_tot += p.ln();
+                    set = true;
+                }
+            }
+            if ia == 0 {
+                ref_lk = lk_tot;
+            } else {
+                lk_tot += theta;
+            }
+            update!(lk_tot, set, 1u32 << ia, ia > 0 && set);
+        }
+        // Two alleles
+        if nals > 1 {
+            for ia in 0..nals {
+                if q[ia] == 0.0 {
+                    continue;
+                }
+                let iaa = (ia + 1) * (ia + 2) / 2 - 1;
+                for ib in 0..ia {
+                    if q[ib] == 0.0 {
+                        continue;
+                    }
+                    let mut lk_tot: f64 = 0.0;
+                    let mut set = false;
+                    let fa = (q[ia] / (q[ia] + q[ib])) as f64;
+                    let fb = (q[ib] / (q[ia] + q[ib])) as f64;
+                    let fa2 = fa * fa;
+                    let fb2 = fb * fb;
+                    let fab = 2.0 * fa * fb;
+                    let ibb = (ib + 1) * (ib + 2) / 2 - 1;
+                    let iab = iaa - ia + ib;
+                    for &ismpl in &grp.smpl {
+                        let p = &pdg[ismpl * ngts..];
+                        let mut val: f64 = 0.0;
+                        if ploidy[ismpl] == 2 {
+                            val = fab.mul_add(p[iab], fa2.mul_add(p[iaa], fb2 * p[ibb]));
+                        } else if ploidy[ismpl] == 1 {
+                            val = fa.mul_add(p[iaa], fb * p[ibb]);
+                        }
+                        if val != 0.0 {
+                            lk_tot += val.ln();
+                            set = true;
+                        }
+                    }
+                    if ia != 0 {
+                        lk_tot += theta;
+                    }
+                    if ib != 0 {
+                        lk_tot += theta;
+                    }
+                    update!(lk_tot, set, (1u32 << ia) | (1u32 << ib), set);
+                }
+            }
+        }
+        // Three alleles
+        if nals > 2 {
+            for ia in 0..nals {
+                if q[ia] == 0.0 {
+                    continue;
+                }
+                let iaa = (ia + 1) * (ia + 2) / 2 - 1;
+                for ib in 0..ia {
+                    if q[ib] == 0.0 {
+                        continue;
+                    }
+                    let ibb = (ib + 1) * (ib + 2) / 2 - 1;
+                    let iab = iaa - ia + ib;
+                    for ic in 0..ib {
+                        if q[ic] == 0.0 {
+                            continue;
+                        }
+                        let mut lk_tot: f64 = 0.0;
+                        let mut set = false;
+                        let fa = (q[ia] / (q[ia] + q[ib] + q[ic])) as f64;
+                        let fb = (q[ib] / (q[ia] + q[ib] + q[ic])) as f64;
+                        let fc = (q[ic] / (q[ia] + q[ib] + q[ic])) as f64;
+                        let fa2 = fa * fa;
+                        let fb2 = fb * fb;
+                        let fc2 = fc * fc;
+                        let fab = 2.0 * fa * fb;
+                        let fac = 2.0 * fa * fc;
+                        let fbc = 2.0 * fb * fc;
+                        let icc = (ic + 1) * (ic + 2) / 2 - 1;
+                        let iac = iaa - ia + ic;
+                        let ibc = ibb - ib + ic;
+                        for &ismpl in &grp.smpl {
+                            let p = &pdg[ismpl * ngts..];
+                            let mut val: f64 = 0.0;
+                            if ploidy[ismpl] == 2 {
+                                let v = fa2.mul_add(p[iaa], fb2 * p[ibb]);
+                                let v = fc2.mul_add(p[icc], v);
+                                let v = fab.mul_add(p[iab], v);
+                                let v = fac.mul_add(p[iac], v);
+                                val = fbc.mul_add(p[ibc], v);
+                            } else if ploidy[ismpl] == 1 {
+                                let v = fa.mul_add(p[iaa], fb * p[ibb]);
+                                val = fc.mul_add(p[icc], v);
+                            }
+                            if val != 0.0 {
+                                lk_tot += val.ln();
+                                set = true;
+                            }
+                        }
+                        if ia != 0 {
+                            lk_tot += theta;
+                        }
+                        if ib != 0 {
+                            lk_tot += theta;
+                        }
+                        if ic != 0 {
+                            lk_tot += theta;
+                        }
+                        update!(lk_tot, set, (1u32 << ia) | (1u32 << ib) | (1u32 << ic), set);
+                    }
+                }
+            }
+        }
+        let mut n = 0;
+        for i in 0..nals {
+            if max_als & (1 << i) != 0 {
+                n += 1;
+            }
+        }
+        let grp = &mut self.grps[g];
+        grp.max_lk = max_lk;
+        grp.ref_lk = ref_lk;
+        grp.lk_sum = lk_sum;
+        grp.als = max_als;
+        grp.nals = n;
+        n
+    }
+
+    /// mcall_set_ref_genotypes
+    fn set_ref_genotypes(&mut self, nals_ori: usize, nsmpl: usize) {
+        let ngts = nals_ori * (nals_ori + 1) / 2;
+        for i in 0..nals_ori {
+            self.ac[i] = 0;
+        }
+        for isample in 0..nsmpl {
+            let ploidy = self.ploidy[isample] as i32;
+            let pdg = &self.pdg[isample * ngts..(isample + 1) * ngts];
+            let all0 = pdg.iter().all(|&x| x == 0.0);
+            let gts = &mut self.gts[isample * 2..isample * 2 + 2];
+            if all0 || ploidy == 0 {
+                gts[0] = GT_MISSING;
+                gts[1] = if ploidy == 2 { GT_MISSING } else { INT32_VEC_END };
+            } else {
+                gts[0] = gt_unphased(0);
+                gts[1] = if ploidy == 2 { gt_unphased(0) } else { INT32_VEC_END };
+                self.ac[0] += ploidy;
+            }
+        }
+    }
+
+    /// mcall_call_genotypes for group g.
+    fn call_genotypes(&mut self, nals_ori: usize, g: usize) {
+        let ngts_ori = nals_ori * (nals_ori + 1) / 2;
+        let ngts_new = (self.nals_new * (self.nals_new + 1) / 2) as usize;
+        let grp = &self.grps[g];
+        let q = &grp.qsum;
+        for &ismpl in &grp.smpl {
+            let pdg = &self.pdg[ismpl * ngts_ori..(ismpl + 1) * ngts_ori];
+            let gb = ismpl * ngts_new;
+            let ploidy = self.ploidy[ismpl] as i32;
+            let gts = &mut self.gts[ismpl * 2..ismpl * 2 + 2];
+            if ploidy == 0 {
+                gts[0] = GT_MISSING;
+                gts[1] = INT32_VEC_END;
+                self.gps[gb] = -1.0;
+                continue;
+            }
+            if pdg.iter().all(|&x| x == 0.0) {
+                gts[0] = GT_MISSING;
+                gts[1] = if ploidy == 2 { GT_MISSING } else { INT32_VEC_END };
+                self.gps[gb] = -1.0;
+                continue;
+            }
+            gts[0] = gt_unphased(0);
+            gts[1] = if ploidy == 2 { gt_unphased(0) } else { INT32_VEC_END };
+            let mut best_lk: f64 = 0.0;
+            for ia in 0..nals_ori {
+                if grp.als & (1 << ia) == 0 {
+                    continue;
+                }
+                let iaa = (ia + 1) * (ia + 2) / 2 - 1;
+                let lk: f64 = if ploidy == 2 { pdg[iaa] * q[ia] as f64 * q[ia] as f64 } else { pdg[iaa] * q[ia] as f64 };
+                let m = self.als_map[ia];
+                let igt = if ploidy == 2 { alleles2gt(m, m) } else { m };
+                self.gps[(gb as i64 + igt as i64) as usize] = lk as f32;
+                if best_lk < lk {
+                    best_lk = lk;
+                    gts[0] = gt_unphased(m);
+                }
+            }
+            if ploidy == 2 {
+                gts[1] = gts[0];
+                for ia in 0..nals_ori {
+                    if grp.als & (1 << ia) == 0 {
+                        continue;
+                    }
+                    let iaa = (ia + 1) * (ia + 2) / 2 - 1;
+                    for ib in 0..ia {
+                        if grp.als & (1 << ib) == 0 {
+                            continue;
+                        }
+                        let iab = iaa - ia + ib;
+                        let lk: f64 = 2.0 * pdg[iab] * q[ia] as f64 * q[ib] as f64;
+                        let igt = alleles2gt(self.als_map[ia], self.als_map[ib]);
+                        self.gps[(gb as i64 + igt as i64) as usize] = lk as f32;
+                        if best_lk < lk {
+                            best_lk = lk;
+                            gts[0] = gt_unphased(self.als_map[ib]);
+                            gts[1] = gt_unphased(self.als_map[ia]);
+                        }
+                    }
+                }
+            } else {
+                gts[1] = INT32_VEC_END;
+            }
+            let (g0, g1) = (gts[0], gts[1]);
+            self.ac[gt_allele(g0) as usize] += 1;
+            if g1 != INT32_VEC_END {
+                self.ac[gt_allele(g1) as usize] += 1;
+            }
+        }
+        if self.output_tags & (CALL_FMT_GQ | CALL_FMT_GP) == 0 {
+            return;
+        }
+        let grp = &self.grps[g];
+        for &ismpl in &grp.smpl {
+            let gb = ismpl * ngts_new;
+            let nmax = match self.ploidy[ismpl] {
+                2 => ngts_new,
+                1 => grp.nals as usize,
+                _ => 0,
+            };
+            let mut max: f64 = self.gps[gb] as f64;
+            if max < 0.0 || nmax == 0 {
+                if self.output_tags & CALL_FMT_GP != 0 {
+                    let mut nmax = nmax;
+                    for i in 0..nmax {
+                        self.gps[gb + i] = 0.0;
+                    }
+                    if nmax == 0 {
+                        self.gps[gb] = f32::from_bits(FLOAT_MISSING);
+                        nmax += 1;
+                    }
+                    if nmax < ngts_new {
+                        self.gps[gb + nmax] = f32::from_bits(FLOAT_VEC_END);
+                    }
+                }
+                self.gqs[ismpl] = 0;
+                continue;
+            }
+            let mut sum: f64 = self.gps[gb] as f64;
+            for i in 1..nmax {
+                if max < self.gps[gb + i] as f64 {
+                    max = self.gps[gb + i] as f64;
+                }
+                sum += self.gps[gb + i] as f64;
+            }
+            max = -4.34294 * (1.0 - max / sum).ln();
+            self.gqs[ismpl] = if max <= i8::MAX as f64 { max as i32 } else { i8::MAX as i32 };
+            if self.output_tags & CALL_FMT_GP != 0 {
+                let mut i = 0;
+                while i < nmax {
+                    self.gps[gb + i] = (self.gps[gb + i] as f64 / sum) as f32;
+                    i += 1;
+                }
+                while i < ngts_new {
+                    self.gps[gb + i] = f32::from_bits(FLOAT_VEC_END);
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// mcall_trim_and_update_PLs (in place, as C does it).
+    fn trim_and_update_pls(&self, h: &Header, rec: &mut Record, pls: &mut Vec<i32>, nals_ori: usize, nals_new: usize, nsmpl: usize) {
+        let npls_src = nals_ori * (nals_ori + 1) / 2;
+        let npls_dst = nals_new * (nals_new + 1) / 2;
+        let (mut src, mut dst) = (0usize, 0usize);
+        for isample in 0..nsmpl {
+            let ploidy = self.ploidy[isample];
+            if ploidy == 2 {
+                for ia in 0..npls_dst {
+                    pls[dst + ia] = pls[src + self.pl_map[ia] as usize];
+                }
+            } else if ploidy == 1 {
+                let mut ia = 0;
+                while ia < nals_new {
+                    let isrc = (ia + 1) * (ia + 2) / 2 - 1;
+                    pls[dst + ia] = pls[src + self.pl_map[isrc] as usize];
+                    ia += 1;
+                }
+                if ia < npls_dst {
+                    pls[dst + ia] = INT32_VEC_END;
+                }
+            } else {
+                pls[dst] = INT32_MISSING;
+                pls[dst + 1] = INT32_VEC_END;
+            }
+            src += npls_src;
+            dst += npls_dst;
+        }
+        let v = pls[..npls_dst * nsmpl].to_vec();
+        update_format_i32(h, rec, b"PL", &v);
+    }
+
+    /// mcall_trim_and_update_numberR
+    fn trim_and_update_number_r(&self, h: &Header, rec: &mut Record, nals_ori: usize, nals_new: usize) {
+        if nals_ori == nals_new {
+            return;
+        }
+        // INFO fields (QS is gone already; a float Number=R tag is written back as int32 bits, as C does)
+        let keys: Vec<i32> = rec.info.iter().map(|f| f.key).collect();
+        for key in keys {
+            if length_of(h.id_info(key, HL_INFO)) != VL_R {
+                continue;
+            }
+            let typ = type_of(h.id_info(key, HL_INFO));
+            let name = h.ids[key as usize].clone();
+            let vals: Vec<i32> = match typ {
+                HT_INT => match get_info_i32(h, rec, &name) {
+                    Ok(v) if !v.is_empty() => v,
+                    _ => continue,
+                },
+                HT_REAL => match get_info_f32(h, rec, &name) {
+                    Ok(v) if !v.is_empty() => v.iter().map(|x| x.to_bits() as i32).collect(),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if nals_new == 1 {
+                update_info(h, rec, &name, Some(InfoVals::Int(&vals[..1])));
+            } else {
+                let mut out = vec![0i32; nals_new];
+                for j in 0..nals_ori {
+                    let k = self.als_map[j];
+                    if k == -1 {
+                        continue;
+                    }
+                    out[k as usize] = if j < vals.len() { vals[j] } else { 0 };
+                }
+                update_info(h, rec, &name, Some(InfoVals::Int(&out)));
+            }
+        }
+        // FORMAT fields
+        let ids: Vec<i32> = rec.fmt.iter().map(|f| f.id).collect();
+        let nsmpl = h.n_samples();
+        for id in ids {
+            if length_of(h.id_info(id, HL_FMT)) != VL_R {
+                continue;
+            }
+            let typ = type_of(h.id_info(id, HL_FMT));
+            let name = h.ids[id as usize].clone();
+            match typ {
+                HT_INT => {
+                    let Ok(v) = get_format_i32(h, rec, &name) else { continue };
+                    if v.is_empty() {
+                        continue;
+                    }
+                    let mut out = vec![0i32; nals_new * nsmpl];
+                    for j in 0..nsmpl {
+                        for k in 0..nals_ori {
+                            let l = self.als_map[k];
+                            if l == -1 {
+                                continue;
+                            }
+                            out[j * nals_new + l as usize] = v[j * nals_ori + k];
+                        }
+                    }
+                    update_format_i32(h, rec, &name, &out);
+                }
+                HT_REAL => {
+                    let Some(v) = get_format_f32_bits(h, rec, id) else { continue };
+                    let mut out = vec![0i32; nals_new * nsmpl];
+                    for j in 0..nsmpl {
+                        for k in 0..nals_ori {
+                            let l = self.als_map[k];
+                            if l == -1 {
+                                continue;
+                            }
+                            out[j * nals_new + l as usize] = v[j * nals_ori + k];
+                        }
+                    }
+                    // written with bcf_update_format_int32, as C does
+                    update_format_i32(h, rec, &name, &out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// mcall: -2 skip the site, 0 not a variant, 1 a reference site, else the number of alleles.
+    pub fn mcall(&mut self, h: &Header, rec: &mut Record) -> Result<i32, String> {
+        let unseen = self.unseen as i32;
+        let nsmpl = h.n_samples();
+        let nals_ori = rec.n_allele;
+        if self.ac.len() < nals_ori {
+            self.ac.resize(nals_ori, 0);
+        }
+        if self.als_map.len() < nals_ori {
+            self.als_map.resize(nals_ori, 0);
+        }
+        let npl = nals_ori * (nals_ori + 1) / 2;
+        if self.pl_map.len() < npl {
+            self.pl_map.resize(npl, 0);
+        }
+
+        let plv = get_format_i32(h, rec, b"PL");
+        let n_pls: i64 = match &plv {
+            Ok(v) => v.len() as i64,
+            Err(e) => *e as i64,
+        };
+        if n_pls != (nsmpl * npl) as i64 && n_pls != (nsmpl * nals_ori) as i64 {
+            return Err(format!("Wrong number of PL fields? nals={} npl={}\n", nals_ori, n_pls));
+        }
+        let mut pls = plv.unwrap();
+        let ngts_ori = npl;
+        if pls.len() < nsmpl * ngts_ori {
+            pls.resize(nsmpl * ngts_ori, INT32_VEC_END);
+        }
+        self.pdg.clear();
+        self.pdg.resize(nsmpl * ngts_ori, 0.0);
+        set_pdg(&self.pl2p, &mut pls, &mut self.pdg, nsmpl, ngts_ori, unseen);
+
+        // QS: f_x = QS/N
+        let qs = get_info_f32(h, rec, b"QS");
+        let nqs = match &qs {
+            Ok(v) => v.len() as i32,
+            Err(e) => *e,
+        };
+        if nqs <= 0 {
+            return Err(format!(
+                "The QS annotation not present at {}:{}\n",
+                String::from_utf8_lossy(h.ctg_name(rec.rid)),
+                rec.pos + 1
+            ));
+        }
+        {
+            let q = &mut self.grps[0].qsum;
+            let v = qs.unwrap();
+            if q.len() < v.len() {
+                q.resize(v.len(), 0.0);
+            }
+            q[..v.len()].copy_from_slice(&v);
+            if (nqs as usize) < nals_ori {
+                if q.len() < nals_ori {
+                    q.resize(nals_ori, 0.0);
+                }
+                for i in nqs as usize..nals_ori {
+                    q[i] = 0.0;
+                }
+            }
+        }
+        for g in &mut self.grps {
+            let mut sum: f32 = 0.0;
+            for i in 0..nals_ori {
+                sum += g.qsum[i];
+            }
+            if sum != 0.0 {
+                for i in 0..nals_ori {
+                    g.qsum[i] /= sum;
+                }
+            }
+        }
+        if self.qs_id >= 0 {
+            remove_info_id(rec, self.qs_id);
+        }
+
+        if nals_ori > 32 {
+            eprintln!("Too many alleles at {}:{}, skipping.", String::from_utf8_lossy(h.ctg_name(rec.rid)), rec.pos + 1);
+            return Ok(0);
+        }
+
+        self.als_new = 0;
+        let (mut ref_lk, mut lk_sum, mut max_qual) = (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for j in 0..self.grps.len() {
+            self.find_best_alleles(nals_ori, j);
+            let grp = &self.grps[j];
+            self.als_new |= grp.als as i32;
+            if grp.max_lk == f64::NEG_INFINITY {
+                continue;
+            }
+            let qual = -4.343 * (grp.ref_lk - logsumexp2(grp.lk_sum, grp.ref_lk));
+            if max_qual < qual {
+                max_qual = qual;
+                lk_sum = grp.lk_sum;
+                ref_lk = grp.ref_lk;
+            }
+        }
+        if self.als_new & 1 == 0 {
+            self.als_new |= 1;
+        }
+        let is_variant = self.als_new != 1;
+        if self.flag & CALL_VARONLY != 0 && !is_variant {
+            return Ok(0);
+        }
+
+        self.nals_new = 0;
+        for i in 0..nals_ori {
+            if self.flag & CALL_KEEP_UNSEEN != 0 && i as i32 == unseen && self.nals_new == 1 {
+                self.nals_new += 1;
+                self.als_new |= 1 << i;
+            }
+            if i > 0 && i as i32 == unseen {
+                continue;
+            }
+            if self.flag & CALL_KEEPALT != 0 {
+                self.als_new |= 1 << i;
+            }
+            if self.als_new & (1 << i) != 0 {
+                self.nals_new += 1;
+            }
+        }
+        self.init_allele_trimming_maps(nals_ori, self.als_new);
+        let nals_new = self.nals_new as usize;
+
+        let mut n_ac: i32 = 0;
+        if self.als_new == 1 {
+            self.set_ref_genotypes(nals_ori, nsmpl);
+            update_format_i32(h, rec, b"PL", &[]);
+        } else if !is_variant {
+            self.set_ref_genotypes(nals_ori, nsmpl);
+            self.trim_and_update_pls(h, rec, &mut pls, nals_ori, nals_new, nsmpl);
+        } else {
+            let ngts_new = nals_new * (nals_new + 1) / 2;
+            // room for the indexes C may write past the per-sample block (an allele mapped beyond nals_new)
+            let need = ngts_new * nsmpl + ngts_ori + 1;
+            if self.gps.len() < need {
+                self.gps.resize(need, 0.0);
+            }
+            for i in 0..nals_new {
+                self.ac[i] = 0;
+            }
+            if self.flag & CALL_CONSTR_TRIO != 0 && nals_new > 4 {
+                eprintln!("Too many alleles at {}:{}, skipping.", String::from_utf8_lossy(h.ctg_name(rec.rid)), rec.pos + 1);
+                return Ok(0);
+            }
+            if self.output_tags & (CALL_FMT_GQ | CALL_FMT_GP) != 0 {
+                for x in self.gps[..nsmpl * ngts_new].iter_mut() {
+                    *x = 0.0;
+                }
+                for x in self.gqs.iter_mut() {
+                    *x = 0;
+                }
+            }
+            for i in 0..self.grps.len() {
+                if self.flag & CALL_CONSTR_TRIO != 0 {
+                    return Err("todo: constrained trio calling temporarily disabled\n".into());
+                }
+                self.call_genotypes(nals_ori, i);
+            }
+            for i in 1..nals_new {
+                n_ac += self.ac[i];
+            }
+            if n_ac == 0 && self.flag & CALL_VARONLY != 0 {
+                return Ok(0);
+            }
+            if self.output_tags & CALL_FMT_GP != 0 {
+                let v = self.gps[..nsmpl * ngts_new].to_vec();
+                update_format_f32(h, rec, b"GP", &v);
+            }
+            if self.output_tags & CALL_FMT_GQ != 0 {
+                let v = self.gqs.clone();
+                update_format_i32(h, rec, b"GQ", &v);
+            }
+            self.trim_and_update_pls(h, rec, &mut pls, nals_ori, nals_new, nsmpl);
+        }
+        if nals_ori != nals_new {
+            self.trim_and_update_number_r(h, rec, nals_ori, nals_new);
+        }
+
+        // QUAL
+        if n_ac != 0 {
+            rec.qual = (max_qual as f32).to_bits();
+        } else if lk_sum != f64::NEG_INFINITY {
+            rec.qual = ((-4.343 * (lk_sum - logsumexp2(lk_sum, ref_lk))) as f32).to_bits();
+        } else if self.ac[0] != 0 {
+            let q = if self.theta != 0.0 { -4.343 * self.theta } else { 0.0 };
+            rec.qual = (q as f32).to_bits();
+        } else {
+            rec.qual = FLOAT_MISSING;
+        }
+
+        // AC, AN
+        if nals_new > 1 {
+            let v = self.ac[1..nals_new].to_vec();
+            update_info(h, rec, b"AC", Some(InfoVals::Int(&v)));
+        }
+        n_ac += self.ac[0];
+        update_info(h, rec, b"AN", Some(InfoVals::Int(&[n_ac])));
+
+        // Remove unused alleles
+        let mut als: Vec<Vec<u8>> = vec![Vec::new(); nals_ori.max(nals_new)];
+        for i in 0..nals_ori {
+            let m = self.als_map[i];
+            if m >= 0 {
+                if m as usize >= als.len() {
+                    als.resize(m as usize + 1, Vec::new());
+                }
+                als[m as usize] = rec.alleles[i].clone();
+            }
+        }
+        als.truncate(nals_new);
+        update_alleles(rec, als);
+        let g = self.gts[..nsmpl * 2].to_vec();
+        update_format_i32(h, rec, b"GT", &g);
+
+        // DP4 and PV4 tags
+        if self.i16_id >= 0 {
+            if let Some(a) = info_f32_by_id(rec, self.i16_id) {
+                if a.len() == 16 {
+                    let dp = [a[0] as i32, a[1] as i32, a[2] as i32, a[3] as i32];
+                    update_info(h, rec, b"DP4", Some(InfoVals::Int(&dp)));
+                    let dp4_sum: f32 = a[0] + a[1] + a[2] + a[3];
+                    let mq: f32 = if dp4_sum > 0.0 { (a[8] + a[10]) / dp4_sum } else { 0.0 };
+                    update_info(h, rec, b"MQ", Some(InfoVals::Float(&[mq])));
+                }
+            }
+            remove_info_id(rec, self.i16_id);
+        }
+        Ok(if is_variant { self.nals_new } else { 1 })
+    }
+}
+
+/// %.2f of a double (the prior warning).
+fn fmt_2f(v: f64) -> String {
+    format!("{:.2}", v)
+}
+
+/// A FORMAT float tag's values (bits as int32), as bcf_get_format_values(BCF_HT_REAL) fills them.
+fn get_format_f32_bits(h: &Header, r: &Record, id: i32) -> Option<Vec<i32>> {
+    let f = r.fmt.iter().find(|f| f.id == id)?;
+    if f.typ != BT_FLOAT {
+        return None;
+    }
+    let nsmpl = h.n_samples();
+    let mut out = Vec::with_capacity(nsmpl * f.n);
+    for i in 0..nsmpl {
+        let mut j = 0;
+        while j < f.n {
+            let b = get_float_bits(&f.data, i * f.n + j);
+            if b == FLOAT_VEC_END {
+                out.push(b as i32);
+                j += 1;
+                break;
+            }
+            out.push(b as i32);
+            j += 1;
+        }
+        while j < f.n {
+            out.push(FLOAT_VEC_END as i32);
+            j += 1;
+        }
+    }
+    Some(out)
+}
+
+/// bcf_get_info_float on a tag by id (the tag's header line may be gone: call removes QS/I16 from the header
+/// but keeps them in the dictionary, as bcf_hdr_remove does).
+pub fn info_f32_by_id(r: &Record, id: i32) -> Option<Vec<f32>> {
+    let f = r.info.iter().find(|f| f.key == id)?;
+    let mut out = Vec::with_capacity(f.len);
+    for j in 0..f.len {
+        match f.typ {
+            BT_FLOAT => {
+                let b = get_float_bits(&f.data, j);
+                if b == FLOAT_VEC_END {
+                    break;
+                }
+                out.push(f32::from_bits(b));
+            }
+            BT_INT8 | BT_INT16 | BT_INT32 => {
+                let v = get_int(f.typ, &f.data, j);
+                if v == INT32_VEC_END as i64 {
+                    break;
+                }
+                out.push(f32::from_bits(v as i32 as u32));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+pub fn remove_info_id(r: &mut Record, id: i32) {
+    if let Some(i) = r.info.iter().position(|f| f.key == id) {
+        r.info.remove(i);
+        r.n_info = r.info.len();
+    }
+}
