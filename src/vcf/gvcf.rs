@@ -202,7 +202,12 @@ impl Gvcf {
                 let plv = get_format_i32(h, r, b"PL");
                 self.npl = n_of(&plv);
                 if let Ok(v) = plv {
-                    self.pl = v;
+                    // htslib's getter reuses the buffer: a shorter fetch leaves the old values after it
+                    if v.len() >= self.pl.len() {
+                        self.pl = v;
+                    } else {
+                        self.pl[..v.len()].copy_from_slice(&v);
+                    }
                 }
                 let qs = get_info_f32(h, r, b"QS");
                 self.nqsum = n_of(&qs);
@@ -234,6 +239,10 @@ impl Gvcf {
                         return Err("Unexpected number of PL fields\n".into());
                     }
                     let t = plv.unwrap();
+                    if self.pl.len() < 3 * nsmpl {
+                        // the block began at a record without PL and gvcf->pl was never allocated
+                        super::call::segfault();
+                    }
                     for i in 0..nsmpl {
                         if self.pl[3 * i + 1] > t[3 * i + 1] {
                             self.pl[3 * i + 1] = t[3 * i + 1];

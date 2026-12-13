@@ -6,7 +6,6 @@ use std::collections::HashMap;
 pub const REGIDX_MAX: u32 = (1u32 << 31) - 2;
 
 pub struct RegList<T> {
-    pub seq: Vec<u8>,
     pub regs: Vec<(u32, u32)>,
     pub dat: Vec<T>,
     unsorted: bool,
@@ -55,7 +54,7 @@ impl<T: Clone> RegIdx<T> {
         let rid = match self.map.get(chr) {
             Some(&r) => r,
             None => {
-                self.seqs.push(RegList { seq: chr.to_vec(), regs: Vec::new(), dat: Vec::new(), unsorted: false, maxend: Vec::new() });
+                self.seqs.push(RegList { regs: Vec::new(), dat: Vec::new(), unsorted: false, maxend: Vec::new() });
                 self.map.insert(chr.to_vec(), self.seqs.len() - 1);
                 self.seqs.len() - 1
             }
@@ -93,10 +92,6 @@ impl<T: Clone> RegIdx<T> {
                 })
                 .collect();
         }
-    }
-
-    pub fn seq_index(&self, chr: &[u8]) -> Option<usize> {
-        self.map.get(chr).copied()
     }
 
     /// The indexes (into seqs[iseq].regs) of the intervals overlapping [beg,end], in list order.

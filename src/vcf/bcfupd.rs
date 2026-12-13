@@ -184,12 +184,8 @@ pub fn update_format_i32(h: &Header, r: &mut Record, tag: &[u8], vals: &[i32]) -
     let nsmpl = h.n_samples();
     r.n_sample = nsmpl;
     let nps = vals.len() / nsmpl;
-    let (d, t) = if vals.len() == 1 {
-        // bcf_enc_vint with n==1 is bcf_enc_int1: the same type choice
-        super::cmd::enc_ints(vals)
-    } else {
-        super::cmd::enc_ints(vals)
-    };
+    // bcf_enc_vint (n==1 goes through bcf_enc_int1: the same type choice)
+    let (d, t) = super::cmd::enc_ints(vals);
     let f = FmtField { id, typ: t, n: nps, data: d };
     match pos {
         Some(i) => r.fmt[i] = f,

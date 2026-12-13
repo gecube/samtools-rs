@@ -13,7 +13,6 @@ use super::regidx::RegIdx;
 use std::collections::HashMap;
 use std::io::Read;
 
-const CF_NO_GENO: u32 = 1;
 const CF_INS_MISSED: u32 = 1 << 1;
 const CF_CCALL: u32 = 1 << 2;
 const CF_ACGT_ONLY: u32 = 1 << 6;
@@ -43,6 +42,19 @@ const USAGE: &str = "\nAbout:   SNP/indel variant calling from VCF/BCF. To be us
 
 unsafe extern "C" {
     fn isatty(fd: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn raise(sig: i32) -> i32;
+}
+
+/// Where bcftools dereferences a pointer it never allocated: the C program dies of SIGSEGV (status 139 in a
+/// shell), without flushing what htslib had buffered.
+pub fn segfault() -> ! {
+    // SAFETY: restores the default action for SIGSEGV and raises it; the process ends here.
+    unsafe {
+        signal(11, 0);
+        raise(11);
+    }
+    std::process::abort()
 }
 
 /// A text file, gunzipped when it is gzip (hts_open + hts_getline read either).
@@ -803,7 +815,8 @@ fn run(argv: &[String]) -> Result<i32, String> {
                 map.resize(n, 0);
             }
             for i in 0..n {
-                let nm = samples[i].clone();
+                // C reads args->samples[i] past the entries set_samples filled (all excluded): garbage
+                let Some(nm) = samples.get(i).cloned() else { segfault() };
                 if seen.contains_key(&nm) {
                     eprintln!("[E::bcf_hdr_subset] Duplicate sample name \"{}\"", String::from_utf8_lossy(&nm));
                     return Err("Error occurred while subsetting samples\n".into());
@@ -860,7 +873,8 @@ fn run(argv: &[String]) -> Result<i32, String> {
         hdr = src.r.header.dup();
         if a.samples_fname.is_some() {
             for i in 0..a.nsamples {
-                if hdr.sample_index(&samples[i]) < 0 {
+                let Some(nm) = samples.get(i) else { segfault() };
+                if hdr.sample_index(nm) < 0 {
                     return Err(format!("No such sample: {}\n", String::from_utf8_lossy(&samples[i])));
                 }
             }
@@ -868,10 +882,12 @@ fn run(argv: &[String]) -> Result<i32, String> {
     }
 
     let (mode, level) = wmode(a.output_type, &a.output_fname, a.clevel)?;
-    let mut w = match Writer::create(&a.output_fname, mode, level) {
+    // error() exits without hts_close: what htslib still had buffered never reaches the output, so the writer
+    // is only closed on success (an early return leaves it unflushed).
+    let mut w = std::mem::ManuallyDrop::new(match Writer::create(&a.output_fname, mode, level) {
         Ok(w) => w,
         Err(e) => return Err(format!("Error: cannot write to \"{}\": {}\n", a.output_fname, e)),
-    };
+    });
 
     call.init(&mut hdr);
     call.qs_id = hdr.id(b"QS");
@@ -960,17 +976,15 @@ fn run(argv: &[String]) -> Result<i32, String> {
             keep = g.write(&mut w, &hdr, Some(&mut rec), ret == 1)?;
         }
         if keep && w.write(&hdr, &mut rec).is_err() {
-            std::mem::forget(w);
             return Err(format!("[main_vcfcall] Error: failed to write to {}\n", a.output_fname));
         }
     }
     if let Some(g) = gvcf.as_mut() {
         g.write(&mut w, &hdr, None, false)?;
     }
-    if w.close().is_err() {
+    if std::mem::ManuallyDrop::into_inner(w).close().is_err() {
         return Err(format!("[destroy_data] Error: close failed .. {}\n", a.output_fname));
     }
-    let _ = CF_NO_GENO;
     Ok(0)
 }
 

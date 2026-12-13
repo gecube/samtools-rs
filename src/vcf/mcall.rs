@@ -121,6 +121,40 @@ impl Vcmp {
     }
 }
 
+/// a*b + c as the oracle computes it: clang -O2 on arm64 contracts these sums into fmadd (mcall.o); an x86-64
+/// build (no FMA in the baseline ISA, gcc or clang) rounds the product first.
+#[inline(always)]
+fn fmadd(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        a * b + c
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn __exp10(x: f64) -> f64;
+}
+
+/// pow(10., x): Apple clang turns it into __exp10 (mcall.o calls ___exp10), which differs from pow in the last
+/// place for some x (e.g. -0.4); elsewhere the C build keeps pow, so the base is hidden from LLVM's same rewrite.
+#[inline(always)]
+fn pow10(x: f64) -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: a pure libm function.
+        unsafe { __exp10(x) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::hint::black_box(10f64).powf(x)
+    }
+}
+
 /** log(exp(a)+exp(b)) */
 fn logsumexp2(a: f64, b: f64) -> f64 {
     if a > b { (1.0 + (b - a).exp()).ln() + a } else { (1.0 + (a - b).exp()).ln() + b }
@@ -167,7 +201,7 @@ pub struct Call {
 pub fn set_pdg(pl2p: &[f64; 256], pls: &mut [i32], pdg: &mut [f64], n_smpl: usize, n_gt: usize, unseen: i32) {
     let (_, b) = gt2alleles(n_gt as i32 - 1);
     let nals = (b + 1) as usize;
-    let p = |v: i32| -> f64 { if v < 256 { pl2p[v as usize] } else { 10f64.powf(-v as f64 / 10.0) } };
+    let p = |v: i32| -> f64 { if v < 256 { pl2p[v as usize] } else { pow10(-v as f64 / 10.0) } };
     for i in 0..n_smpl {
         let pl = &mut pls[i * n_gt..(i + 1) * n_gt];
         let pd = &mut pdg[i * n_gt..(i + 1) * n_gt];
@@ -218,7 +252,7 @@ pub fn set_pdg(pl2p: &[f64; 256], pls: &mut [i32], pdg: &mut [f64], n_smpl: usiz
                             pl[jj] = pl[k];
                         }
                     }
-                    pd[jj] = pl2p[pl[jj] as usize];
+                    pd[jj] = pl2p.get(pl[jj] as usize).copied().unwrap_or(0.0);
                     sum += pd[jj];
                     jj += 1;
                 }
@@ -240,7 +274,7 @@ impl Call {
     pub fn new(flag: u32, output_tags: u32, theta: f64) -> Call {
         let mut pl2p = [0f64; 256];
         for (i, x) in pl2p.iter_mut().enumerate() {
-            *x = 10f64.powf(-(i as i32) as f64 / 10.0);
+            *x = pow10(-(i as i32) as f64 / 10.0);
         }
         Call {
             flag,
@@ -396,9 +430,9 @@ impl Call {
                         let p = &pdg[ismpl * ngts..];
                         let mut val: f64 = 0.0;
                         if ploidy[ismpl] == 2 {
-                            val = fab.mul_add(p[iab], fa2.mul_add(p[iaa], fb2 * p[ibb]));
+                            val = fmadd(fab, p[iab], fmadd(fa2, p[iaa], fb2 * p[ibb]));
                         } else if ploidy[ismpl] == 1 {
-                            val = fa.mul_add(p[iaa], fb * p[ibb]);
+                            val = fmadd(fa, p[iaa], fb * p[ibb]);
                         }
                         if val != 0.0 {
                             lk_tot += val.ln();
@@ -450,14 +484,14 @@ impl Call {
                             let p = &pdg[ismpl * ngts..];
                             let mut val: f64 = 0.0;
                             if ploidy[ismpl] == 2 {
-                                let v = fa2.mul_add(p[iaa], fb2 * p[ibb]);
-                                let v = fc2.mul_add(p[icc], v);
-                                let v = fab.mul_add(p[iab], v);
-                                let v = fac.mul_add(p[iac], v);
-                                val = fbc.mul_add(p[ibc], v);
+                                let v = fmadd(fa2, p[iaa], fb2 * p[ibb]);
+                                let v = fmadd(fc2, p[icc], v);
+                                let v = fmadd(fab, p[iab], v);
+                                let v = fmadd(fac, p[iac], v);
+                                val = fmadd(fbc, p[ibc], v);
                             } else if ploidy[ismpl] == 1 {
-                                let v = fa.mul_add(p[iaa], fb * p[ibb]);
-                                val = fc.mul_add(p[icc], v);
+                                let v = fmadd(fa, p[iaa], fb * p[ibb]);
+                                val = fmadd(fc, p[icc], v);
                             }
                             if val != 0.0 {
                                 lk_tot += val.ln();
