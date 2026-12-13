@@ -293,7 +293,8 @@ impl BamSmpl {
             None => (list, true),
         };
         self.rg_logic = logic;
-        let data = std::fs::read(list).map_err(|e| format!("{list}: {e}"))?;
+        // hts_readlist: an unreadable file reads as an empty list, which mpileup ignores
+        let Ok(data) = std::fs::read(list) else { return Ok(()) };
         let mut rows = Vec::new();
         for l in data.split(|&c| c == b'\n') {
             let mut l = l;
@@ -667,6 +668,92 @@ fn itr_querys(idx: &Index, h: &mut Header, reg: &[u8]) -> Option<ItState> {
                 Some(ItState::Finished)
             } else {
                 Some(ItState::Chunks { tid, beg, end, off, i: -1, curr_off: 0 })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- output
+
+const BGZF_BLOCK_SIZE: usize = 0xff00;
+
+/// htslib's BGZF writer at level 0 ("wbu"): 0xff00-byte stored blocks, records split across blocks.
+struct Bgzf0 {
+    w: Box<dyn std::io::Write + Send>,
+    buf: Vec<u8>,
+}
+
+impl Bgzf0 {
+    fn emit(&mut self) -> std::io::Result<()> {
+        let n = self.buf.len();
+        let mut blk = Vec::with_capacity(n + 31);
+        blk.extend_from_slice(b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0");
+        blk.extend_from_slice(&((n + 31 - 1) as u16).to_le_bytes());
+        blk.push(1);
+        blk.extend_from_slice(&(n as u16).to_le_bytes());
+        blk.extend_from_slice(&(!(n as u16)).to_le_bytes());
+        blk.extend_from_slice(&self.buf);
+        blk.extend_from_slice(&libdeflater::crc32(&self.buf).to_le_bytes());
+        blk.extend_from_slice(&(n as u32).to_le_bytes());
+        self.buf.clear();
+        self.w.write_all(&blk)
+    }
+    fn write(&mut self, mut d: &[u8]) -> std::io::Result<()> {
+        while !d.is_empty() {
+            let k = (BGZF_BLOCK_SIZE - self.buf.len()).min(d.len());
+            self.buf.extend_from_slice(&d[..k]);
+            d = &d[k..];
+            if self.buf.len() == BGZF_BLOCK_SIZE {
+                self.emit()?;
+            }
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            self.emit()?;
+        }
+        Ok(())
+    }
+}
+
+enum Out {
+    Bcf0(Bgzf0),
+    Other(Writer),
+}
+
+impl Out {
+    fn write_header(&mut self, h: &VHeader) -> std::io::Result<()> {
+        match self {
+            Out::Other(w) => w.write_header(h),
+            Out::Bcf0(z) => {
+                let txt = h.format(true);
+                let mut b = b"BCF\x02\x02".to_vec();
+                b.extend_from_slice(&((txt.len() + 1) as u32).to_le_bytes());
+                b.extend_from_slice(&txt);
+                b.push(0);
+                z.write(&b)?;
+                z.flush()
+            }
+        }
+    }
+    fn write(&mut self, h: &VHeader, r: &mut VRec) -> Result<(), ()> {
+        match self {
+            Out::Other(w) => w.write(h, r),
+            Out::Bcf0(z) => {
+                let mut b = Vec::with_capacity(r.shared.len() + r.indiv.len() + 32);
+                r.append_bcf(&mut b);
+                z.write(&b).map_err(|_| ())
+            }
+        }
+    }
+    fn close(self) -> std::io::Result<()> {
+        match self {
+            Out::Other(w) => w.close(),
+            Out::Bcf0(mut z) => {
+                z.flush()?;
+                z.w.write_all(b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0\x1b\0\x03\0\0\0\0\0\0\0\0\0")?;
+                z.w.flush()
             }
         }
     }
@@ -1418,6 +1505,9 @@ fn run(
                         if l.last() == Some(&b'\r') {
                             l = &l[..l.len() - 1];
                         }
+                        if l.is_empty() {
+                            break; // regidx_init reads while hts_getline() > 0: an empty line ends the file
+                        }
                         match parse_reg_line(l, tab) {
                             Ok(Some((c, b, e))) => idx.push(&c, b, e),
                             Ok(None) => {}
@@ -1512,7 +1602,12 @@ fn run(
         'z' => 'z',
         _ => 'v',
     };
-    let mut w = match Writer::create(output_fname.as_deref().unwrap_or("-"), mode, -1) {
+    let opened = if mode == 'u' {
+        crate::out::open_out(output_fname.as_deref()).map(|o| Out::Bcf0(Bgzf0 { w: o, buf: Vec::with_capacity(BGZF_BLOCK_SIZE) }))
+    } else {
+        Writer::create(output_fname.as_deref().unwrap_or("-"), mode, -1).map(Out::Other)
+    };
+    let mut w = match opened {
         Ok(w) => w,
         Err(e) => {
             eprintln!(
@@ -1741,7 +1836,7 @@ struct Ctx {
     bcr: Vec<CallRet>,
     ids: Ids,
     nsmpl: usize,
-    w: Writer,
+    w: Out,
     vh: VHeader,
 }
 

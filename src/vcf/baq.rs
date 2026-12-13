@@ -236,8 +236,16 @@ pub fn probaln_glocal(rf: &[u8], query: &[u8], iqual: &[u8], c: &ProbalnPar, out
 
 #[inline]
 pub fn seqi(b: &Record, i: usize) -> u8 {
-    let d = b.data[b.seq_off() + (i >> 1)];
+    // past SEQ (a read with SEQ "*" or a CIGAR longer than SEQ) C reads on into the record: the bytes there,
+    // or 0 beyond its end
+    let d = b.data.get(b.seq_off() + (i >> 1)).copied().unwrap_or(0);
     if i & 1 == 0 { d >> 4 } else { d & 0xf }
+}
+
+/// `bam_get_qual(b)[i]`, read as C does past QUAL (0 beyond the record).
+#[inline]
+pub fn qat(b: &Record, i: usize) -> u8 {
+    b.data.get(b.qual_off() + i).copied().unwrap_or(0)
 }
 
 pub const SEQ_NT16_INT: [u8; 16] = [4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4];
@@ -272,7 +280,8 @@ fn ref_at(rf: &[u8], x: i64) -> u8 {
 /// sam_cap_mapq: the capped mapping quality, or -1 to skip the read.
 pub fn sam_cap_mapq(b: &Record, rf: &[u8], ref_len: i64, mut thres: i32) -> i32 {
     let qo = b.qual_off();
-    let qual = |z: usize| b.data[qo + z];
+    let _ = qo;
+    let qual = |z: usize| qat(b, z);
     if thres < 0 {
         thres = 40;
     }

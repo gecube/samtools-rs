@@ -3,7 +3,7 @@
 //! `(score&0xff)*.8 + iscore*2` and the indelQ reduction `(1. - tmp/111.) * indelQ + .499`.
 
 use super::b2b::{B2B_INDEL_NULL, CallAux};
-use super::baq::{ProbalnPar, SEQ_NT16_INT, SEQ_NT16_TABLE, probaln_glocal, seqi};
+use super::baq::{ProbalnPar, SEQ_NT16_INT, SEQ_NT16_TABLE, probaln_glocal, qat, seqi};
 use super::plp::{Node, Pileup1};
 use crate::bam::{BAM_FUNMAP, Record};
 
@@ -503,13 +503,12 @@ fn align_score(
     }
     let typ = typ.abs();
     apf.bw = typ + 3;
-    let qo = b.qual_off();
     let zq = b.aux_find(*b"ZQ");
     let mut qq = Vec::with_capacity((qend - qbeg).max(0) as usize);
     for l in qbeg..qend {
-        let q = b.data[qo + l as usize] as i32;
+        let q = qat(b, l as usize) as i32;
         let mut qval = match zq {
-            Some(t) => q + (b.data[t + 1 + l as usize] as i32 - 64),
+            Some(t) => q + (b.data.get(t + 1 + l as usize).copied().unwrap_or(0) as i32 - 64),
             None => q,
         };
         if qval > 30 {
@@ -742,6 +741,10 @@ pub fn gap_prep(plps: &mut [Vec<Pileup1>], nodes: &[Node], pos: i32, bca: &mut C
                 imq = (imq as f64 * nqual_over_60) as i32;
                 if t == 0 {
                     let (sc_len, _slen, epos) = get_pos(bca, p, b);
+                    if !(epos >= 0 && (epos as usize) < bca.npos) || !(0..100).contains(&sc_len) {
+                        eprintln!("Assertion failed: (epos >= 0 && epos < bca->npos), function bcf_call_gap_prep, file bam2bcf_indel.c, line 838.");
+                        std::process::abort();
+                    }
                     if p.indel != 0 {
                         bca.ialt_mq[imq as usize] += 1;
                         bca.ialt_scl[sc_len as usize] += 1;

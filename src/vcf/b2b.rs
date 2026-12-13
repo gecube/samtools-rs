@@ -4,7 +4,7 @@
 //! Floating point follows the C build exactly: f32 where C has float, the same evaluation order, and fused
 //! multiply-adds where Apple clang -O2 contracted them (read off the disassembly of bam2bcf.o, errmod.o, kfunc.o).
 
-use super::baq::{SEQ_NT16_INT, seqi};
+use super::baq::{SEQ_NT16_INT, qat, seqi};
 use super::plp::{CD_SOFT_CLIP, Node, Pileup1};
 use crate::bam::{BAM_FREVERSE, BAM_FUNMAP, Record};
 
@@ -454,7 +454,6 @@ pub fn glfgen(pl: &[Pileup1], nodes: &[Node], ref_base: i32, bca: &mut CallAux, 
             continue;
         }
         ori_depth += 1;
-        let qo = b.qual_off();
         let rev = b.flag & BAM_FREVERSE != 0;
         let (base, mut q, seq_q, base_q, is_diff);
         if is_indel {
@@ -463,7 +462,7 @@ pub fn glfgen(pl: &[Pileup1], nodes: &[Node], ref_base: i32, bca: &mut CallAux, 
             let mut sq = qq;
             if p.indel == 0 && (qq < n_in as i32 / 2 || n_in > 20) {
                 bb = 0;
-                qq = b.data[qo + p.qpos as usize] as i32;
+                qq = qat(b, p.qpos as usize) as i32;
                 sq = (3 * sq + 2 * qq) / 8;
             }
             if n_in > 20 && sq > 40 {
@@ -480,12 +479,12 @@ pub fn glfgen(pl: &[Pileup1], nodes: &[Node], ref_base: i32, bca: &mut CallAux, 
         } else {
             let s = seqi(b, p.qpos as usize) as i32;
             let bb = SEQ_NT16_INT[if s != 0 { s } else { ref_base } as usize] as i32;
-            let mut qq = b.data[qo + p.qpos as usize] as i32;
-            if p.qpos > 0 && qq > b.data[qo + p.qpos as usize - 1] as i32 + bca.delta_baseq {
-                qq = b.data[qo + p.qpos as usize - 1] as i32 + bca.delta_baseq;
+            let mut qq = qat(b, p.qpos as usize) as i32;
+            if p.qpos > 0 && qq > qat(b, p.qpos as usize - 1) as i32 + bca.delta_baseq {
+                qq = qat(b, p.qpos as usize - 1) as i32 + bca.delta_baseq;
             }
-            if p.qpos + 1 < b.l_qseq && qq > b.data[qo + p.qpos as usize + 1] as i32 + bca.delta_baseq {
-                qq = b.data[qo + p.qpos as usize + 1] as i32 + bca.delta_baseq;
+            if p.qpos + 1 < b.l_qseq && qq > qat(b, p.qpos as usize + 1) as i32 + bca.delta_baseq {
+                qq = qat(b, p.qpos as usize + 1) as i32 + bca.delta_baseq;
             }
             if qq < bca.min_baseq {
                 continue;
@@ -554,6 +553,14 @@ pub fn glfgen(pl: &[Pileup1], nodes: &[Node], ref_base: i32, bca: &mut CallAux, 
                 if sc_len > 99 {
                     sc_len = 99;
                 }
+            }
+            if !(epos >= 0 && (epos as usize) < bca.npos) {
+                eprintln!("Assertion failed: (epos>=0 && epos<bca->npos), function bcf_call_glfgen, file bam2bcf.c, line 503.");
+                std::process::abort();
+            }
+            if !(sc_len >= 0 && (sc_len as usize) < bca.npos) {
+                eprintln!("Assertion failed: (sc_len>=0 && sc_len<bca->npos), function bcf_call_glfgen, file bam2bcf.c, line 504.");
+                std::process::abort();
             }
         }
         let imq = (map_q as f64 * nqual_over_60) as usize;

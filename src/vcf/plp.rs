@@ -350,7 +350,7 @@ fn iref2iseq_next(b: &Record, it: &mut CigIt) -> i32 {
 
 #[inline]
 fn seqi(b: &Record, i: i64) -> u8 {
-    let d = b.data[b.seq_off() + (i as usize >> 1)];
+    let d = b.data.get(b.seq_off() + (i as usize >> 1)).copied().unwrap_or(0);
     if i & 1 == 0 { d >> 4 } else { d & 0xf }
 }
 
@@ -395,8 +395,9 @@ fn tweak_overlap_quality(a: &mut Record, b: &mut Record) -> i32 {
         if ai.iref + a.pos != bi.iref + b.pos {
             if ai.iref + a.pos < bi.iref + b.pos && bi.k > 0 && b.cigar(bi.k - 1) & 0xf == 2 {
                 loop {
-                    let x = &mut a.data[aq + ai.iseq as usize];
-                    *x = if amul != 0 { (*x as f64 * 0.8) as u8 } else { 0 };
+                    if let Some(x) = a.data.get_mut(aq + ai.iseq as usize) {
+                        *x = if amul != 0 { (*x as f64 * 0.8) as u8 } else { 0 };
+                    }
                     a_ret = iref2iseq_next(a, &mut ai);
                     if a_ret < 0 {
                         return -((a_ret < -1) as i32);
@@ -407,8 +408,9 @@ fn tweak_overlap_quality(a: &mut Record, b: &mut Record) -> i32 {
                 }
             } else if ai.k > 0 && a.cigar(ai.k - 1) & 0xf == 2 {
                 loop {
-                    let x = &mut b.data[bq + bi.iseq as usize];
-                    *x = if bmul != 0 { (*x as f64 * 0.8) as u8 } else { 0 };
+                    if let Some(x) = b.data.get_mut(bq + bi.iseq as usize) {
+                        *x = if bmul != 0 { (*x as f64 * 0.8) as u8 } else { 0 };
+                    }
                     b_ret = iref2iseq_next(b, &mut bi);
                     if b_ret < 0 {
                         return -((b_ret < -1) as i32);
@@ -425,6 +427,10 @@ fn tweak_overlap_quality(a: &mut Record, b: &mut Record) -> i32 {
             return -1;
         }
         let (ia, ib) = (aq + ai.iseq as usize, bq + bi.iseq as usize);
+        if ia >= a.data.len() || ib >= b.data.len() {
+            // C would touch memory past the record here (QUAL shorter than the CIGAR)
+            continue;
+        }
         if seqi(a, ai.iseq) == seqi(b, bi.iseq) {
             let qual = a.data[ia] as i32 + b.data[ib] as i32;
             let qq = if qual > 200 { 200 } else { qual };
