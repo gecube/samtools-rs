@@ -6,7 +6,7 @@ use super::b2b::*;
 use super::b2b_indel::gap_prep;
 use super::baq::{Realn, RealnJob, SEQ_NT16_TABLE, realn_finish, realn_prepare, sam_cap_mapq, sam_prob_realn};
 use super::hdr::Header as VHeader;
-use super::fuse::MpOut;
+use super::fuse::{MpOut, SnpSite};
 use super::io::Writer;
 use super::plp::{CD_INDEL, CD_REALN, CD_SOFT_CLIP, Feeder, Mplp, Node, Pileup1, cd_sample};
 use super::rec::{BT_CHAR, BT_NULL, Record as VRec, enc_int1, enc_size, enc_vchar, enc_vfloat, enc_vint};
@@ -1901,13 +1901,6 @@ impl Ctx {
         }
     }
 
-    /// mpileup-call's gVCF fast path may take a SNP site (no record built).
-    fn snp_taken(&mut self) -> bool {
-        match &mut self.out {
-            Out::Sink(s) => s.snp_site(&self.bc),
-            Out::W(_) => false,
-        }
-    }
 
     /// mpileup_reg
     fn mpileup_reg(&mut self, inputs: &mut Inputs, beg: u32, end: u32) -> i32 {
@@ -1951,15 +1944,30 @@ impl Ctx {
                 _ => b'N',
             };
             let ref16 = SEQ_NT16_TABLE[ref0 as usize] as i32;
-            callaux_clean(&mut self.bca, &mut self.bc, &mut self.bcr);
-            let nodes = &self.mplp.slab.nodes;
-            for (s, g) in gplp.iter().enumerate() {
-                glfgen(g, nodes, ref16, &mut self.bca, &mut self.bcr[s]);
-            }
-            self.bc.tid = tid;
-            self.bc.pos = pos;
-            call_combine(&mut self.bcr, &self.bca, ref16, &mut self.bc);
-            if !self.snp_taken() {
+            // mpileup-call's gVCF fast path may take the SNP site (the indel part below reads bc.tid/pos)
+            let taken = match &mut self.out {
+                Out::Sink(s) => s.snp_site(SnpSite {
+                    plp: &gplp,
+                    nodes: &self.mplp.slab.nodes,
+                    ref16,
+                    bca: &self.bca,
+                    tid,
+                    pos,
+                }),
+                Out::W(_) => false,
+            };
+            if taken {
+                self.bc.tid = tid;
+                self.bc.pos = pos;
+            } else {
+                callaux_clean(&mut self.bca, &mut self.bc, &mut self.bcr);
+                let nodes = &self.mplp.slab.nodes;
+                for (s, g) in gplp.iter().enumerate() {
+                    glfgen(g, nodes, ref16, &mut self.bca, &mut self.bcr[s]);
+                }
+                self.bc.tid = tid;
+                self.bc.pos = pos;
+                call_combine(&mut self.bcr, &self.bca, ref16, &mut self.bc);
                 let rec = call2bcf(&mut self.bc, &self.bca, &self.ids, conf.fmt_flag, None);
                 self.write(rec);
             }

@@ -365,7 +365,7 @@ pub fn callaux_clean(bca: &mut CallAux, call: &mut Call, rets: &mut [CallRet]) {
 }
 
 /// get_position: (edist, len, sc_len, sc_dist) with sc_len/sc_dist left as given when C leaves them unset.
-fn get_position(p: &Pileup1, b: &Record, sc_len: &mut i32, sc_dist: &mut i32) -> (i32, i32) {
+pub(crate) fn get_position(p: &Pileup1, b: &Record, sc_len: &mut i32, sc_dist: &mut i32) -> (i32, i32) {
     let mut edist = p.qpos + 1;
     let (mut sc_left, mut sc_right) = (0i32, 0i32);
     let (mut sc_left_dist, mut sc_right_dist) = (-1i32, -1i32);
