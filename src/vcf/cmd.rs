@@ -7,7 +7,6 @@ use super::hdr::*;
 use super::io::*;
 use super::rec::*;
 use super::regions::*;
-use super::text::fmt_array;
 use std::collections::{HashMap, HashSet};
 
 
@@ -211,20 +210,6 @@ impl Source {
             }
         };
         let mut s = Source { r, regions: None, targets: None, t_exclude: false, err: false, ri: -1, in_region: false, idx: None };
-        if s.r.comp == Comp::Bgzf && !s.r.is_bcf {
-            if let Some(ip) = find_index(fname, false) {
-                if let Some(l) = Loaded::load(&ip) {
-                    for n in l.tbx_names().unwrap_or_default() {
-                        if s.r.header.rid(&n) < 0 {
-                            let mut line = b"##contig=<ID=".to_vec();
-                            line.extend_from_slice(&n);
-                            line.push(b'>');
-                            s.r.header.append(&line);
-                        }
-                    }
-                }
-            }
-        }
         if !regions.is_empty() {
             if s.r.comp != Comp::Bgzf {
                 return Err(format!("Failed to read from {}: not compressed with bgzip", fname));
@@ -450,13 +435,6 @@ pub fn enc_ints(a: &[i32]) -> (Vec<u8>, u8) {
     (out, BT_INT32)
 }
 
-fn is_vec_end(t: u8, d: &[u8]) -> bool {
-    match t {
-        BT_FLOAT => get_float_bits(d, 0) == FLOAT_VEC_END,
-        BT_CHAR => d[0] == 0,
-        _ => get_int(t, d, 0) == INT32_VEC_END as i64,
-    }
-}
 
 fn is_missing_val(t: u8, d: &[u8]) -> bool {
     if t == BT_FLOAT {
@@ -525,249 +503,692 @@ fn trim_alleles(h: &Header, r: &mut Record) -> Result<(), ()> {
     remove_alleles(h, r, &rm)
 }
 
-/// bcf_remove_allele_set for INFO/FORMAT Number=A/R/G and GT.
+fn is_special_info_type(name: &[u8]) -> usize {
+    match name {
+        b"CICN" | b"CIEND" | b"CILEN" | b"CIPOS" => 2,
+        b"MEINFO" | b"METRANS" => 4,
+        _ => 1,
+    }
+}
+
+/// Raw first value of a typed array is its type's missing value.
+fn raw_is_missing(t: u8, d: &[u8]) -> bool {
+    match t {
+        BT_INT8 => d[0] as i8 == INT8_MISSING,
+        BT_INT16 => i16::from_le_bytes([d[0], d[1]]) == INT16_MISSING,
+        BT_INT32 => i32::from_le_bytes(d[..4].try_into().unwrap()) == INT32_MISSING,
+        BT_FLOAT => get_float_bits(d, 0) == FLOAT_MISSING,
+        _ => false,
+    }
+}
+
+/// A value as bcf_get_*_values returns it: int32 (missing and vector end mapped) or float bits.
+fn get_val(t: u8, d: &[u8], i: usize) -> u32 {
+    if t == BT_FLOAT { get_float_bits(d, i) } else { get_int(t, d, i) as i32 as u32 }
+}
+
+fn val_is_vec_end(ht: u32, v: u32) -> bool {
+    if ht == HT_REAL { v == FLOAT_VEC_END } else { v as i32 == INT32_VEC_END }
+}
+
+/// bcf_update_info with typed values (n == 0 removes the tag; ints re-typed as bcf_enc_vint does).
+fn set_info_vals(f: &mut InfoField, ht: u32, vals: &[u32]) -> bool {
+    if vals.is_empty() {
+        return false;
+    }
+    if ht == HT_REAL {
+        f.typ = BT_FLOAT;
+        f.len = vals.len();
+        f.data = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    } else {
+        let a: Vec<i32> = vals.iter().map(|&v| v as i32).collect();
+        let mut s = Vec::new();
+        enc_vint(&mut s, &a, -1);
+        let (n, t, m) = dec_size(&s);
+        f.typ = t;
+        f.len = n;
+        f.data = s[m..].to_vec();
+    }
+    true
+}
+
+/// bcf_update_format with typed values: ints re-typed with the per-sample count.
+fn set_fmt_vals(f: &mut FmtField, ht: u32, vals: &[u32], n_sample: usize) -> bool {
+    if vals.is_empty() {
+        return false;
+    }
+    let nps = vals.len() / n_sample;
+    if ht == HT_REAL {
+        f.typ = BT_FLOAT;
+        f.n = nps;
+        f.data = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    } else {
+        let a: Vec<i32> = vals.iter().map(|&v| v as i32).collect();
+        let mut s = Vec::new();
+        enc_vint(&mut s, &a, nps as i64);
+        let (n, t, m) = dec_size(&s);
+        f.typ = t;
+        f.n = n;
+        f.data = s[m..].to_vec();
+    }
+    true
+}
+
+/// bcf_remove_allele_set (htslib vcfutils.c) for Number=A/R/G INFO and FORMAT and GT; the local-allele (LAA) and
+/// <CNV:TR> parts are not ported.
 fn remove_alleles(h: &Header, r: &mut Record, rm: &[bool]) -> Result<(), ()> {
-    let n_r = r.n_allele;
-    let mut mp = vec![-1i64; n_r];
-    let mut al = Vec::new();
-    let mut j = 0;
-    for i in 0..n_r {
+    r.unpack();
+    let n_r_ori = r.n_allele;
+    let mut map = vec![0i64; n_r_ori];
+    let mut al = vec![r.alleles[0].clone()];
+    let mut nrm = 0;
+    let mut j = 1;
+    for i in 1..n_r_ori {
         if rm[i] {
+            map[i] = -1;
+            nrm += 1;
             continue;
         }
-        mp[i] = j;
-        j += 1;
         al.push(r.alleles[i].clone());
+        map[i] = j;
+        j += 1;
     }
-    let n_g = n_r * (n_r + 1) / 2;
-    let keep_idx = |vl: u32| -> Vec<usize> {
-        let mut k = Vec::new();
-        match vl {
-            VL_A => {
-                for i in 1..n_r {
-                    if !rm[i] {
-                        k.push(i - 1);
-                    }
-                }
-            }
-            VL_R => {
-                for i in 0..n_r {
-                    if !rm[i] {
-                        k.push(i);
-                    }
-                }
-            }
-            VL_G => {
-                let mut n = 0;
-                for a in 0..n_r {
-                    for b in 0..=a {
-                        if !rm[a] && !rm[b] {
-                            k.push(n);
-                        }
-                        n += 1;
-                    }
-                }
-            }
-            _ => {}
-        }
-        k
-    };
+    if nrm == 0 {
+        return Ok(());
+    }
+    let n_r_new = n_r_ori - nrm;
+    let n_a_ori = n_r_ori - 1;
+    let n_a_new = n_r_new - 1;
+    let n_g_ori = n_r_ori * (n_r_ori + 1) / 2;
+    let n_g_new = n_r_new * (n_r_new + 1) / 2;
+    let rmx = |k: usize| k < rm.len() && rm[k];
     r.alleles = al;
-    let mut drop_info = HashSet::new();
-    for i in 0..r.info.len() {
-        let info = h.id_info(r.info[i].key, HL_INFO);
-        let vl = length_of(info);
-        if vl != VL_A && vl != VL_R && vl != VL_G {
+    r.n_allele = n_r_new;
+    // INFO
+    let mut drop_info = vec![false; r.info.len()];
+    for ii in 0..r.info.len() {
+        let key = r.info[ii].key;
+        let info = h.id_info(key, HL_INFO);
+        let mut vlen = length_of(info);
+        let multiple = if vlen == VL_VAR { is_special_info_type(&h.ids[key as usize]) } else { 1 };
+        if multiple > 1 {
+            vlen = VL_A;
+        }
+        if vlen != VL_A && vlen != VL_G && vlen != VL_R {
             continue;
         }
-        if type_of(info) == HT_FLAG {
+        let ht = type_of(info);
+        if ht == HT_FLAG {
             continue;
         }
-        let f = &mut r.info[i];
-        if f.typ == BT_CHAR {
-            let mut s = Vec::new();
-            fmt_array(&mut s, f.len, f.typ, &f.data);
-            let parts: Vec<&[u8]> = s.split(|&c| c == b',').collect();
-            if parts.len() == 1 && s == b"." {
-                continue;
-            }
-            let mut keep: Vec<&[u8]> = Vec::new();
-            for k in keep_idx(vl) {
-                if k < parts.len() {
-                    keep.push(parts[k]);
+        let f = &mut r.info[ii];
+        let nret = f.len;
+        if nret == 0 {
+            continue;
+        }
+        if ht == HT_STR {
+            let mut d = f.data[..f.len.min(f.data.len())].to_vec();
+            d.push(0);
+            let s0 = d[0];
+            let mut out: Vec<u8> = Vec::new();
+            let (mut ss, mut se) = (0usize, 0usize);
+            if vlen == VL_A || vlen == VL_R {
+                let (nexp, inc) = if vlen == VL_A { (n_a_ori * multiple, 1) } else { (n_r_ori, 0) };
+                let mut jj = 0;
+                while jj < nexp {
+                    if d[se] == 0 {
+                        break;
+                    }
+                    while d[se] != 0 && d[se] != b',' {
+                        se += 1;
+                    }
+                    if rmx(jj / multiple + inc) {
+                        if d[se] != 0 {
+                            se += 1;
+                        }
+                        ss = se;
+                        jj += 1;
+                        continue;
+                    }
+                    if !out.is_empty() {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(&d[ss..se]);
+                    if d[se] != 0 {
+                        se += 1;
+                    }
+                    ss = se;
+                    jj += 1;
                 }
-            }
-            let ns = keep.join(&b","[..]);
-            f.typ = BT_CHAR;
-            f.len = ns.len();
-            f.data = ns;
-            if f.len == 0 {
-                drop_info.insert(i);
-            }
-            continue;
-        }
-        if f.len == 1 {
-            let v = get_int(f.typ, &f.data, 0);
-            if (f.typ == BT_FLOAT && v as u32 == FLOAT_MISSING) || (f.typ != BT_FLOAT && v == INT32_MISSING as i64) {
-                continue;
-            }
-        }
-        let exp = match vl {
-            VL_A => n_r - 1,
-            VL_R => n_r,
-            _ => n_g,
-        };
-        if f.len != exp {
-            return Err(());
-        }
-        let sh = size_of(f.typ);
-        let n = f.data.len() / sh;
-        let mut out = Vec::new();
-        for k in keep_idx(vl) {
-            if k < n {
-                out.extend_from_slice(&f.data[k * sh..(k + 1) * sh]);
-            }
-        }
-        f.len = out.len() / sh;
-        f.data = out;
-        if f.len == 0 {
-            drop_info.insert(i);
-        }
-    }
-    let mut i = 0;
-    r.info.retain(|_| {
-        let keep = !drop_info.contains(&i);
-        i += 1;
-        keep
-    });
-    let mut drop_fmt = HashSet::new();
-    let n_sample = r.n_sample;
-    for i in 0..r.fmt.len() {
-        let f = &mut r.fmt[i];
-        let info = h.id_info(f.id, HL_FMT);
-        if f.n == 0 || f.typ == BT_NULL {
-            continue;
-        }
-        if h.ids.get(f.id as usize).map(|x| x.as_slice()) == Some(b"GT") {
-            let mut d = vec![0i32; n_sample * f.n];
-            for (k, dv) in d.iter_mut().enumerate() {
-                let v = get_int(f.typ, &f.data, k);
-                if v == INT32_VEC_END as i64 || v == INT32_MISSING as i64 || v >> 1 == 0 {
-                    *dv = v as i32;
+                if jj == 1 && s0 == b'.' {
                     continue;
                 }
-                let a = (v >> 1) - 1;
-                let na = mp[a as usize];
-                *dv = (((na + 1) << 1) | (v & 1)) as i32;
-            }
-            let (data, t) = enc_ints(&d);
-            f.data = data;
-            f.typ = t;
-            continue;
-        }
-        let vl = length_of(info);
-        if vl != VL_A && vl != VL_R && vl != VL_G {
-            continue;
-        }
-        if type_of(info) == HT_STR {
-            let sz = f.size();
-            let mut per: Vec<Vec<u8>> = Vec::new();
-            let mut w = 0;
-            for smp in 0..n_sample {
-                let d = &f.data[smp * sz..(smp + 1) * sz];
-                let mut st = Vec::new();
-                if f.n != 0 {
-                    fmt_array(&mut st, f.n, f.typ, d);
+                if jj != nexp {
+                    return Err(());
                 }
-                let parts: Vec<&[u8]> = st.split(|&c| c == b',').collect();
-                let keep = if vl == VL_G && parts.len() == n_r && n_r != n_g { keep_idx(VL_R) } else { keep_idx(vl) };
-                let mut kept: Vec<&[u8]> = Vec::new();
-                for k in keep {
-                    if k < parts.len() {
-                        kept.push(parts[k]);
+            } else {
+                let mut n = 0;
+                'outer: for a in 0..n_r_ori {
+                    for b in 0..=a {
+                        if d[se] == 0 {
+                            break;
+                        }
+                        while d[se] != 0 && d[se] != b',' {
+                            se += 1;
+                        }
+                        n += 1;
+                        if rmx(a) || rmx(b) {
+                            if d[se] != 0 {
+                                se += 1;
+                            }
+                            ss = se;
+                            continue;
+                        }
+                        if !out.is_empty() {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(&d[ss..se]);
+                        if d[se] != 0 {
+                            se += 1;
+                        }
+                        ss = se;
+                    }
+                    if d[se] == 0 {
+                        break 'outer;
                     }
                 }
-                if parts.len() == 1 && parts[0] == b"." {
-                    kept = vec![b"."];
+                if n == 1 && s0 == b'.' {
+                    continue;
                 }
-                let ns = kept.join(&b","[..]);
-                w = w.max(ns.len());
-                per.push(ns);
+                if n != n_g_ori {
+                    return Err(());
+                }
             }
-            let mut all = Vec::new();
-            for ns in &per {
-                all.extend_from_slice(ns);
-                all.resize(all.len() + (w - ns.len()), 0);
+            if out.is_empty() {
+                drop_info[ii] = true;
+            } else {
+                f.typ = BT_CHAR;
+                f.len = out.len();
+                f.data = out;
             }
-            f.data = all;
-            f.n = w;
             continue;
         }
-        if f.n == 1 {
+        if nret == 1 && raw_is_missing(f.typ, &f.data) {
+            continue;
+        }
+        let mut dat: Vec<u32> = (0..nret).map(|k| get_val(f.typ, &f.data, k)).collect();
+        let ndat;
+        if vlen == VL_A || vlen == VL_R {
+            let (ntop, inc);
+            if vlen == VL_A {
+                if nret != n_a_ori * multiple {
+                    return Err(());
+                }
+                ntop = n_a_ori * multiple;
+                ndat = n_a_new * multiple;
+                inc = 1;
+            } else {
+                if nret != n_r_ori {
+                    return Err(());
+                }
+                ntop = n_r_ori;
+                ndat = n_r_new;
+                inc = 0;
+            }
+            let mut k = 0;
+            for jj in 0..ntop {
+                if val_is_vec_end(ht, dat[jj]) {
+                    dat[k] = dat[jj];
+                    break;
+                }
+                if rmx(jj / multiple + inc) {
+                    continue;
+                }
+                dat[k] = dat[jj];
+                k += 1;
+            }
+        } else {
+            if nret != n_g_ori {
+                return Err(());
+            }
+            ndat = n_g_new;
+            let mut l_ori: i64 = -1;
+            let mut l_new = 0usize;
+            for a in 0..n_r_ori {
+                for b in 0..=a {
+                    l_ori += 1;
+                    if val_is_vec_end(ht, dat[l_ori as usize]) {
+                        dat[l_new] = dat[l_ori as usize];
+                        break;
+                    }
+                    if rmx(a) || rmx(b) {
+                        continue;
+                    }
+                    dat[l_new] = dat[l_ori as usize];
+                    l_new += 1;
+                }
+            }
+        }
+        dat.truncate(ndat.min(dat.len()));
+        if !set_info_vals(f, ht, &dat) {
+            drop_info[ii] = true;
+        }
+    }
+    let mut k = 0;
+    r.info.retain(|_| {
+        let keep = !drop_info[k];
+        k += 1;
+        keep
+    });
+    let ns = r.n_sample;
+    // GT
+    if (1..n_r_ori).any(|i| map[i] != i as i64) {
+        let gt_id = h.id(b"GT");
+        if let Some(gi) = r.fmt.iter().position(|f| f.id == gt_id) {
+            let f = &mut r.fmt[gi];
+            let n = f.n;
+            if n > 0 && ns > 0 {
+                let mut vals: Vec<i32> = (0..ns * n).map(|k| get_int(f.typ, &f.data, k) as i32).collect();
+                for smp in 0..ns {
+                    for jj in 0..n {
+                        let v = vals[smp * n + jj];
+                        if v >> 1 == 0 {
+                            continue;
+                        }
+                        if v == INT32_VEC_END {
+                            break;
+                        }
+                        let a = (v >> 1) - 1;
+                        if a < 0 {
+                            continue; // int32-missing: undefined behaviour in C (map[negative])
+                        }
+                        if a as usize >= n_r_ori {
+                            return Err(());
+                        }
+                        let m = map[a as usize];
+                        vals[smp * n + jj] = (if m < 0 { 0 } else { ((m + 1) << 1) as i32 }) | (v & 1);
+                    }
+                }
+                let mut s = Vec::new();
+                enc_vint(&mut s, &vals, n as i64);
+                let (nn, t, m) = dec_size(&s);
+                f.typ = t;
+                f.n = nn;
+                f.data = s[m..].to_vec();
+            }
+        }
+    }
+    // Local alleles: LAA renumbered, and per sample a map from old LAA slots (0 = REF) to new ones.
+    let mut laa_map: Option<(Vec<i64>, usize, Vec<usize>)> = None;
+    let laa_id = h.id(b"LAA");
+    if let Some(li) = r.fmt.iter().position(|f| f.id == laa_id && laa_id >= 0) {
+        let f = &mut r.fmt[li];
+        let nv = f.n;
+        if f.typ != BT_FLOAT && f.typ != BT_CHAR && nv > 0 && ns > 0 {
+            let mut laa: Vec<i32> = (0..ns * nv).map(|k| get_int(f.typ, &f.data, k) as i32).collect();
+            let stride = nv + 1;
+            let mut lmap = vec![0i64; stride * ns];
+            let mut lr_orig = vec![0usize; ns];
+            let mut max_k = 0;
+            let mut changed = false;
+            for i in 0..ns {
+                let sl = &mut laa[i * nv..(i + 1) * nv];
+                let sm = &mut lmap[i * stride..(i + 1) * stride];
+                sm[0] = 0;
+                let mut k = 0;
+                let mut jj = 0;
+                while jj < nv {
+                    if sl[jj] == INT32_VEC_END || sl[jj] == INT32_MISSING {
+                        break;
+                    }
+                    let allele = if sl[jj] > 0 && (sl[jj] as usize) < n_r_ori { sl[jj] as usize } else { 0 };
+                    if allele == 0 || map[allele] < 0 {
+                        sm[jj + 1] = -1;
+                        changed = true;
+                        jj += 1;
+                        continue;
+                    }
+                    if allele as i64 != map[allele] {
+                        changed = true;
+                    }
+                    sl[k] = map[allele] as i32;
+                    k += 1;
+                    sm[jj + 1] = k as i64;
+                    jj += 1;
+                }
+                lr_orig[i] = jj + 1;
+                max_k = max_k.max(k);
+                for x in jj..nv {
+                    sm[x + 1] = -1;
+                }
+                for x in k..nv {
+                    sl[x] = if x > 0 { INT32_VEC_END } else { INT32_MISSING };
+                }
+            }
+            if changed {
+                let mut per = nv;
+                if max_k < nv {
+                    if max_k > 0 {
+                        for i in 1..ns {
+                            for x in 0..max_k {
+                                laa[i * max_k + x] = laa[i * nv + x];
+                            }
+                        }
+                        laa.truncate(ns * max_k);
+                        per = max_k;
+                    } else {
+                        for i in 0..ns {
+                            laa[i] = INT32_MISSING;
+                        }
+                        laa.truncate(ns);
+                        per = 1;
+                    }
+                }
+                let mut sb = Vec::new();
+                enc_vint(&mut sb, &laa, per as i64);
+                let (nn, t, m) = dec_size(&sb);
+                f.typ = t;
+                f.n = nn;
+                f.data = sb[m..].to_vec();
+            }
+            laa_map = Some((lmap, stride, lr_orig));
+        }
+    }
+    let mut n_g_new = n_g_new;
+    // FORMAT
+    let mut drop_fmt = vec![false; r.fmt.len()];
+    for fi in 0..r.fmt.len() {
+        let id = r.fmt[fi].id;
+        let info = h.id_info(id, HL_FMT);
+        let vlen = length_of(info);
+        if !matches!(vlen, VL_A | VL_G | VL_R | VL_LA | VL_LG | VL_LR) {
+            continue;
+        }
+        let is_local = matches!(vlen, VL_LA | VL_LG | VL_LR);
+        let ht = type_of(info);
+        if ht == HT_FLAG {
+            continue;
+        }
+        if is_local && laa_map.is_none() {
+            return Err(());
+        }
+        // sample_map[k] for sample smp: the global map, or that sample's LAA map
+        let smap = |smp: usize, k: usize| -> i64 {
+            match (&laa_map, is_local) {
+                (Some((lm, stride, _)), true) => lm[smp * stride + k],
+                _ => map[k],
+            }
+        };
+        let lr = |smp: usize| -> usize { laa_map.as_ref().map(|l| l.2[smp]).unwrap_or(0) };
+        let f = &mut r.fmt[fi];
+        let nret = ns * f.n;
+        if nret == 0 {
+            continue;
+        }
+        if ht == HT_STR {
+            let size = f.n;
+            let mut out: Vec<u8> = Vec::new();
+            for smp in 0..ns {
+                let sd = &f.data[smp * size..(smp + 1) * size];
+                let at = |p: usize| if p < size { sd[p] } else { 0 };
+                let s0 = sd[0];
+                let l0 = out.len();
+                let (mut ss, mut ptr) = (0usize, 0usize);
+                let mut k_dst = 0;
+                if matches!(vlen, VL_A | VL_R | VL_LA | VL_LR) {
+                    let (mut nexp, inc) = match vlen {
+                        VL_A => (n_a_ori, 1),
+                        VL_R => (n_r_ori, 0),
+                        VL_LA => (0, 1),
+                        _ => (0, 0),
+                    };
+                    if is_local {
+                        nexp = lr(smp).saturating_sub(inc);
+                    }
+                    let mut k_src = 0;
+                    while k_src < nexp {
+                        if ptr >= size || at(ptr) == 0 {
+                            break;
+                        }
+                        while ptr < size && at(ptr) != 0 && at(ptr) != b',' {
+                            ptr += 1;
+                        }
+                        if smap(smp, k_src + inc) < 0 {
+                            ptr += 1;
+                            ss = ptr;
+                            k_src += 1;
+                            continue;
+                        }
+                        if k_dst > 0 {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(&sd[ss..ptr.min(size)]);
+                        ptr += 1;
+                        ss = ptr;
+                        k_dst += 1;
+                        k_src += 1;
+                    }
+                    if k_src != nexp && !(k_src == 1 && s0 == b'.') {
+                        return Err(());
+                    }
+                    let mut l = out.len() - l0;
+                    while l < size {
+                        out.push(if l == 0 { b'.' } else { 0 });
+                        l += 1;
+                    }
+                } else {
+                    let mut nexp = 0;
+                    while ptr < size {
+                        if at(ptr) == 0 {
+                            break;
+                        }
+                        if at(ptr) == b',' {
+                            nexp += 1;
+                        }
+                        ptr += 1;
+                    }
+                    if ptr != 0 {
+                        nexp += 1;
+                    }
+                    let s_nr = if is_local { lr(smp) } else { n_r_ori };
+                    let s_ng = if is_local { s_nr * (s_nr + 1) / 2 } else { n_g_ori };
+                    if nexp != s_ng && nexp != s_nr && !(nexp == 1 && s0 == b'.') {
+                        return Err(());
+                    }
+                    ptr = 0;
+                    if nexp == 1 && s0 == b'.' {
+                        out.push(b'.');
+                    } else if nexp == s_ng {
+                        'dip: for ia in 0..s_nr {
+                            for ib in 0..=ia {
+                                if ptr >= size || at(ptr) == 0 {
+                                    break;
+                                }
+                                while ptr < size && at(ptr) != 0 && at(ptr) != b',' {
+                                    ptr += 1;
+                                }
+                                if smap(smp, ia) < 0 || smap(smp, ib) < 0 {
+                                    ptr += 1;
+                                    ss = ptr;
+                                    continue;
+                                }
+                                if k_dst > 0 {
+                                    out.push(b',');
+                                }
+                                out.extend_from_slice(&sd[ss..ptr.min(size)]);
+                                ptr += 1;
+                                ss = ptr;
+                                k_dst += 1;
+                            }
+                            if ptr >= size || at(ptr) == 0 {
+                                break 'dip;
+                            }
+                        }
+                    } else {
+                        let mut k_src = 0;
+                        while k_src < s_nr {
+                            if ptr >= size || at(ptr) == 0 {
+                                break;
+                            }
+                            while ptr < size && at(ptr) != 0 && at(ptr) != b',' {
+                                ptr += 1;
+                            }
+                            if smap(smp, k_src) < 0 {
+                                ptr += 1;
+                                ss = ptr;
+                                k_src += 1;
+                                continue;
+                            }
+                            if k_dst > 0 {
+                                out.push(b',');
+                            }
+                            out.extend_from_slice(&sd[ss..ptr.min(size)]);
+                            ptr += 1;
+                            ss = ptr;
+                            k_dst += 1;
+                            k_src += 1;
+                        }
+                        if k_src != n_r_ori {
+                            return Err(());
+                        }
+                    }
+                    let mut l = out.len() - l0;
+                    while l < size {
+                        out.push(0);
+                        l += 1;
+                    }
+                }
+            }
+            if out.is_empty() {
+                drop_fmt[fi] = true;
+            } else {
+                f.typ = BT_CHAR;
+                f.n = out.len() / ns;
+                f.data = out;
+            }
+            continue;
+        }
+        let nori = f.n;
+        if nori == 1 && !(vlen == VL_A && nori == n_a_ori) {
             let sz = f.size();
-            let all_miss = (0..n_sample).all(|smp| {
-                let d = &f.data[smp * sz..];
-                is_missing_val(f.typ, d) || is_vec_end(f.typ, d)
-            });
-            if all_miss {
+            if (0..ns).all(|smp| raw_is_missing(f.typ, &f.data[smp * sz..])) {
                 continue;
             }
         }
-        if keep_idx(vl).is_empty() {
-            drop_fmt.insert(i);
-            continue;
-        }
-        let sz = f.size();
-        let el = size_of(f.typ);
-        let mut per: Vec<Vec<u8>> = Vec::new();
-        let mut new_n = 0;
-        for smp in 0..n_sample {
-            let d = &f.data[smp * sz..(smp + 1) * sz];
-            let mut cnt = 0;
-            while cnt < f.n && !is_vec_end(f.typ, &d[cnt * el..]) {
-                cnt += 1;
-            }
-            let keep = if vl == VL_G && cnt == n_r && n_r != n_g {
-                keep_idx(VL_R)
-            } else if cnt == 1 && is_missing_val(f.typ, d) {
-                vec![0]
-            } else {
-                keep_idx(vl)
-            };
-            let mut nd = Vec::new();
-            for k in keep {
-                if k < cnt {
-                    nd.extend_from_slice(&d[k * el..(k + 1) * el]);
+        let dat: Vec<u32> = (0..nret).map(|k| get_val(f.typ, &f.data, k)).collect();
+        let missing = if ht == HT_REAL { FLOAT_MISSING } else { INT32_MISSING as u32 };
+        let vec_end = if ht == HT_REAL { FLOAT_VEC_END } else { INT32_VEC_END as u32 };
+        let mut out: Vec<u32>;
+        if matches!(vlen, VL_A | VL_R | VL_LA | VL_LR) || (vlen == VL_G && nori == n_r_ori) {
+            let (nnew, inc) = match vlen {
+                VL_LA => (nori, 1),
+                VL_LR => (nori, 0),
+                VL_A => {
+                    if nori != n_a_ori {
+                        return Err(());
+                    }
+                    (n_a_new, 1)
                 }
+                VL_R => {
+                    if nori != n_r_ori {
+                        return Err(());
+                    }
+                    (n_r_new, 0)
+                }
+                _ => (n_r_new, 0),
+            };
+            out = Vec::with_capacity(nnew * ns);
+            for smp in 0..ns {
+                let src = &dat[smp * nori..(smp + 1) * nori];
+                let start = out.len();
+                let s_nori = if is_local { lr(smp).saturating_sub(inc).min(nori) } else { nori };
+                for k_src in 0..s_nori {
+                    if val_is_vec_end(ht, src[k_src]) {
+                        break;
+                    }
+                    if smap(smp, k_src + inc) < 0 {
+                        continue;
+                    }
+                    out.push(src[k_src]);
+                }
+                if out.len() == start {
+                    out.push(missing);
+                }
+                while out.len() - start < nnew {
+                    out.push(vec_end);
+                }
+                out.truncate(start + nnew.max(0));
             }
-            new_n = new_n.max(nd.len() / el);
-            per.push(nd);
-        }
-        let mut all = Vec::new();
-        for nd in &per {
-            all.extend_from_slice(nd);
-            for _ in nd.len() / el..new_n {
-                all.extend_from_slice(vec_end_bytes(f.typ));
+            if nnew == 0 {
+                out.clear();
+            }
+        } else {
+            if !is_local && nori != n_g_ori {
+                return Err(());
+            }
+            if is_local {
+                n_g_new = nori; // as in C, this sticks for the fields after it
+            }
+            out = Vec::with_capacity(n_g_new * ns);
+            for smp in 0..ns {
+                let src = &dat[smp * nori..(smp + 1) * nori];
+                let start = out.len();
+                let s_nr = if is_local { lr(smp) } else { n_r_ori };
+                let s_ng = if is_local { s_nr * (s_nr + 1) / 2 } else { n_g_ori };
+                let nset = src.iter().take(s_ng).take_while(|&&v| !val_is_vec_end(ht, v)).count();
+                if nset == s_nr {
+                    for k_src in 0..s_nr.min(src.len()) {
+                        if smap(smp, k_src) < 0 {
+                            continue;
+                        }
+                        out.push(src[k_src]);
+                    }
+                } else {
+                    let mut k_src: i64 = -1;
+                    'g: for ia in 0..s_nr {
+                        for ib in 0..=ia {
+                            k_src += 1;
+                            if k_src as usize >= src.len() {
+                                break 'g;
+                            }
+                            if val_is_vec_end(ht, src[k_src as usize]) {
+                                out.push(src[k_src as usize]);
+                                break 'g;
+                            }
+                            if smap(smp, ia) < 0 || smap(smp, ib) < 0 {
+                                continue;
+                            }
+                            out.push(src[k_src as usize]);
+                        }
+                    }
+                }
+                while out.len() - start < n_g_new {
+                    out.push(vec_end);
+                }
+                out.truncate(start + n_g_new);
             }
         }
-        f.data = all;
-        f.n = new_n;
-        if f.typ != BT_FLOAT {
-            let n = n_sample * new_n;
-            let vals: Vec<i32> = (0..n).map(|k| get_int(f.typ, &f.data, k) as i32).collect();
-            let (data, t) = enc_ints(&vals);
-            f.data = data;
-            f.typ = t;
+        if !set_fmt_vals(f, ht, &out, ns) {
+            drop_fmt[fi] = true;
         }
     }
-    let mut i = 0;
+    let mut k = 0;
     r.fmt.retain(|_| {
-        let keep = !drop_fmt.contains(&i);
-        i += 1;
+        let keep = !drop_fmt[k];
+        k += 1;
         keep
     });
     r.repack();
     Ok(())
+}
+
+fn raw_val(t: u8, d: &[u8], i: usize) -> i64 {
+    match t {
+        BT_INT8 => d[i] as i8 as i64,
+        BT_INT16 => i16::from_le_bytes([d[2 * i], d[2 * i + 1]]) as i64,
+        BT_INT32 => i32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap()) as i64,
+        _ => get_int(t, d, i),
+    }
 }
 
 /// bcf_calc_ac: from INFO AC/AN when asked and present, else from GT.
@@ -782,13 +1203,8 @@ fn calc_acs(h: &Header, r: &mut Record, use_info: bool, use_fmt: bool) -> Vec<i6
         if an_id >= 0 && ac_id >= 0 {
             for z in &r.info {
                 if z.key == an_id {
-                    an = 0;
-                    if z.len == 1 {
-                        an = get_int(z.typ, &z.data, 0);
-                        if z.typ == BT_INT8 && an == INT32_MISSING as i64 {
-                            an = -128;
-                        }
-                    }
+                    // z->v1.i: the raw value (an int8 missing is -128)
+                    an = if z.len == 1 { raw_val(z.typ, &z.data, 0) } else { 0 };
                 } else if z.key == ac_id {
                     acf = Some(z);
                 }
@@ -800,7 +1216,8 @@ fn calc_acs(h: &Header, r: &mut Record, use_info: bool, use_fmt: bool) -> Vec<i6
             }
             let mut nac = 0;
             for i in 0..acf.len {
-                let v = get_int(acf.typ, &acf.data, i);
+                // the raw values, as bcf_calc_ac's BRANCH_INT reads them
+                let v = raw_val(acf.typ, &acf.data, i);
                 ac[i + 1] = v;
                 nac += v;
             }

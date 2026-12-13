@@ -757,15 +757,6 @@ pub fn main_sort(args: &[String]) -> i32 {
             Ok(false) => break,
             Ok(true) => {}
         }
-        if rec.errcode != 0 {
-            eprintln!(
-                "[E::bcf_write] Unchecked error ({}) at {}:{}",
-                rec.errcode,
-                String::from_utf8_lossy(r.header.ctg_name(rec.rid)),
-                rec.pos + 1
-            );
-            return fail("Error: failed to write\n");
-        }
         if rec.is_64bit {
             // buf_push's assertion: htslib marks the record (unpacked |= BCF_IS_64BIT), so it no longer equals
             // BCF_UN_STR, and bcftools sort aborts.
@@ -774,7 +765,16 @@ pub fn main_sort(args: &[String]) -> i32 {
             );
             std::process::abort();
         }
+        if rec.errcode != 0 {
+            return fail(&format!(
+                "Error encountered while parsing the input at {}:{}\n",
+                String::from_utf8_lossy(r.header.ctg_name(rec.rid)),
+                rec.pos + 1
+            ));
+        }
+        // vcfsort.c packs the record (pack_bcf_data): its errcode does not travel with it.
         let mut c = rec.clone_packed();
+        c.errcode = 0;
         c.unpack();
         recs.push(c);
     }

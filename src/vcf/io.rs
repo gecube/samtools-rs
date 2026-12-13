@@ -208,6 +208,21 @@ impl Reader {
         }
         let res = r.read_vcf_header();
         r.hdr_end = r.last_end;
+        if res.is_ok() && name != "-" {
+            // vcf_hdr_read: contigs named by a tabix/CSI index next to the file but missing from the header are added.
+            if let Some(ip) = super::csi::find_index(name, false) {
+                if let Some(l) = super::csi::Loaded::load(&ip) {
+                    for n in l.tbx_names().unwrap_or_default() {
+                        if r.header.rid(&n) < 0 {
+                            let mut line = b"##contig=<ID=".to_vec();
+                            line.extend_from_slice(&n);
+                            line.push(b'>');
+                            r.header.append(&line);
+                        }
+                    }
+                }
+            }
+        }
         match res {
             Ok(()) => Ok(r),
             Err(e) => Err((Some(r), e)),
