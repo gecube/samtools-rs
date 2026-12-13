@@ -26,8 +26,23 @@ ported from the C.
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
 | `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_tell` |
 | `getopt.rs` | getopt_long with permutation, `strtol`, `parse_int_value` |
+| `vcf/hdr.rs` | vcf.c `bcf_hdr_parse_line`, `bcf_hdr_register_hrec` (IDX, PASS replacement), `bcf_hrec_check`, `bcf_hdr_add_hrec`, `bcf_hdr_parse`, `bcf_hdr_parse_sample_line`, `bcf_hdr_format`, `bcf_hdr_dup`, `bcf_hdr_subset` |
+| `vcf/rec.rs` | vcf.c `bcf_enc_size`, `bcf_enc_int1`, `bcf_enc_vint`, `bcf_enc_vfloat`, `bcf_enc_vchar`, `bcf_dec_*`, `bcf_unpack`, `bcf1_sync`, `bcf_write1` body |
+| `vcf/text.rs` | vcf.c `vcf_parse` (`vcf_parse_filter`, `vcf_parse_info`, `vcf_parse_format_*` dict2/max3/alloc4/fill5/gt6/check7), dummy header lines, `get_rlen`, `vcf_format`, `bcf_fmt_array`, `bcf_fmt_array1`, `bcf_format_gt_v2`; `hts_str2int`, `hts_str2uint` |
+| `vcf/io.rs` | hts.c/vcf.c open and header read for VCF (plain, gzip, BGZF) and BCF, `bgzf_getline`/`bgzf_tell` virtual offsets (BGZF blocks read here with libdeflate, CRC checked), `bcf_read1`, `bcf_write`, `vcf_hdr_write`/`bcf_hdr_write` |
+| `vcf/csi.rs` | hts.c `hts_idx_*` with min_shift/n_lvls, `hts_adjust_csi_settings`, CSI/TBI save, `bcf_index_build3`, tbx.c `tbx_index`, `tbx_parse1` (VCF preset), index load |
+| `vcf/regions.rs` | synced_bcf_reader.c `bcf_sr_regions_init` (string and file), `_regions_parse_line`, `_regions_sort_and_merge` |
+| `vcf/filter.rs` | bcftools filter.c, the subset the contract uses (as the Go port: columns, INFO/FORMAT, TYPE, GT classes, computed AF/AC/AN/MAF/MAC, per-sample `&`/`|`), vcfutils.c `bcf_set_variant_type` |
+| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfsort.c, vcfconcat.c (`--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
 
 ## Decisions
+- bcftools is the same program: Cargo.toml builds `src/main.rs` twice, as `samtools` and as `bcftools`, and
+  `main()` dispatches on the basename of argv[0] (the harness and a shell call it by that name). A library crate with
+  two thin binaries would compile the code once, but would have moved every `mod` out of main.rs.
+- VCF/BCF is htslib's, not noodles-vcf/bcf: records are kept as BCF-typed blocks as htslib keeps them, so VCF
+  text, BCF bytes, typing (int8/16/32 choice), dummy header lines for undefined tags and the error codes follow
+  htslib. noodles-bcf's indexer cannot be used either: it builds every CSI with depth 5, which cannot hold a position
+  past 2^29 (findings/noodles-bcf-index-long-contig.md in hts-conformance).
 
 - Records keep htslib's in-memory layout (`bam1_t`: qname padded to 4, cigar, seq, qual, aux), so the C
   logic (fix-ups, tag removal, formatting) ports line for line; noodles' record types are not used.
