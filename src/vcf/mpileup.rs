@@ -1322,7 +1322,8 @@ pub fn main_mpileup(args: &[String]) -> i32 {
             }
             "no-reference" => noref = true,
             "no-version" => record_cmd_line = false,
-            "threads" | "seed" => {}
+            "threads" => {}
+            "seed" => hts_srand48(atoi(v) as i64),
             "d" => conf.max_depth = atoi(v),
             "r" => {
                 reg_fname = Some(v.clone());
