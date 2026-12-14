@@ -46,8 +46,8 @@ samtools on the same platform.
 ## CI
 
 `.github/workflows/ci.yml`: build and test on Linux and macOS, then the conformance harness against samtools 1.25 on
-macOS and on Linux, against samtools built on each. Pushes leave out the 1M-read BAM; the weekly run and a manual
-run (`full`) include it.
+macOS and on Linux, against samtools built on each. Every run takes every input, the 1M-read BAM included, split
+between parallel jobs (four on macOS, two on Linux).
 
 ## Conformance
 
