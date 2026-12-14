@@ -103,7 +103,9 @@ ported from the C.
 - The .crai is gzip from the platform zlib's deflate (level 6, BGZF_BLOCK_SIZE pieces with Z_PARTIAL_FLUSH, then
   Z_FINISH), as bgzf "wg" writes it, so it is byte-identical to `samtools index`.
 - CRAM decoding is single-threaded (`-@` does not split it). CRAM 1.x and 4.0 and LZMA blocks are refused (the
-  oracle is built without lzma too).
+  oracle is built without lzma too). On mp_synth_M.v31.cram (207k reads, Apple M4 Pro, medians of 9): `view -c`
+  16 ms against samtools' 18, `view -u` 145 ms against 112 (htscodecs decodes rANS 32x16 with NEON, the port with
+  scalar code), `bcftools mpileup -f` 1.28 s against 1.32.
 - CRAM input: view, index, idxstats, flagstat, quickcheck, sort, collate, fastq/fasta, fixmate, markdup and
   bcftools mpileup/mpileup-call; merge, cat and reheader still take BAM only.
 - Not supported: CRAM output, plain gzip or uncompressed BAM input, `--write-index`, sort by tag,
