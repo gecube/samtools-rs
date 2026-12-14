@@ -38,16 +38,20 @@ struct Tok {
     str_: i64,
 }
 
-#[derive(Default, Clone)]
+/// ctx->lc[i]: where the name starts in the output, its token count, and where its tokens start in `Ctx::toks`
+/// (a duplicate shares those of the name it copies).
+#[derive(Default, Clone, Copy)]
 struct Last {
     name: usize,
     ntok: usize,
-    toks: Vec<Tok>,
+    tok: usize,
 }
 
 struct Ctx {
     desc: Vec<Desc>,
     lc: Vec<Last>,
+    /// The tokens of every name decoded, each name's run ending at its N_END.
+    toks: Vec<Tok>,
     counter: usize,
     max_tok: usize,
     max_names: usize,
@@ -114,7 +118,9 @@ fn put_var(out: &mut Vec<u8>, mut i: u32) {
 }
 
 /// decode_name: one name appended to out (NUL-terminated); Ok(len incl. NUL), Ok(0) at the end, Err on failure.
-fn decode_name(ctx: &mut Ctx, out: &mut Vec<u8>, name_len: usize) -> Result<usize, ()> {
+/// `cur` holds the tokens of the name being decoded (the C mallocs MAX_TOKENS of them per name; here entries are
+/// cleared as they are reached, so what a token leaves unset reads as zero).
+fn decode_name(ctx: &mut Ctx, out: &mut Vec<u8>, name_len: usize, cur: &mut [Tok; MAX_TOKENS]) -> Result<usize, ()> {
     let t0 = ctx.token_type(0);
     let cnum = ctx.counter;
     ctx.counter += 1;
@@ -141,18 +147,24 @@ fn decode_name(ctx: &mut Ctx, out: &mut Vec<u8>, name_len: usize) -> Result<usiz
         }
         out.extend_from_within(pn..pn + plen);
         out.push(0);
-        let prev = ctx.lc[pnum].clone();
-        let n = prev.ntok;
-        ctx.lc[cnum] = Last { name: start, ntok: n, toks: prev.toks[..n.min(prev.toks.len())].to_vec() };
+        let prev = ctx.lc[pnum];
+        ctx.lc[cnum] = Last { name: start, ntok: prev.ntok, tok: prev.tok };
         return Ok(plen + 1);
     }
-    let mut toks = vec![Tok::default(); MAX_TOKENS];
+    decode_tokens(ctx, out, name_len, cnum, pnum, start, cur)
+}
+
+/// The tokens of a name that is not a duplicate (decode_name's loop).
+fn decode_tokens(ctx: &mut Ctx, out: &mut Vec<u8>, name_len: usize, cnum: usize, pnum: usize, start: usize, toks: &mut [Tok; MAX_TOKENS]) -> Result<usize, ()> {
+    toks[0] = Tok::default();
     let mut len = 0usize;
     let mut ntok = 1;
     while ntok < MAX_TOKENS && ntok < ctx.max_tok {
         let tok = ctx.token_type(ntok);
         ctx.lc[cnum].ntok = 0;
+        toks[ntok] = Tok::default();
         let prev_ok = |ctx: &Ctx| ntok < ctx.lc[pnum].ntok;
+        let ptok = |ctx: &Ctx| ctx.toks[ctx.lc[pnum].tok + ntok];
         match tok {
             t if t == N_CHAR as i32 => {
                 if len + 1 >= name_len {
@@ -203,7 +215,7 @@ fn decode_name(ctx: &mut Ctx, out: &mut Vec<u8>, name_len: usize) -> Result<usiz
                     return Err(());
                 }
                 let d = ctx.token_int1(ntok, N_DDELTA0).ok_or(())?;
-                let pt = ctx.lc[pnum].toks[ntok];
+                let pt = ptok(ctx);
                 let v = d.wrapping_add(pt.int as u32);
                 if len + pt.str_ as usize + 1 >= name_len {
                     return Err(());
@@ -227,7 +239,7 @@ fn decode_name(ctx: &mut Ctx, out: &mut Vec<u8>, name_len: usize) -> Result<usiz
                     return Err(());
                 }
                 let d = ctx.token_int1(ntok, N_DDELTA).ok_or(())?;
-                let v = d.wrapping_add(ctx.lc[pnum].toks[ntok].int as u32);
+                let v = d.wrapping_add(ptok(ctx).int as u32);
                 if len + 20 >= name_len {
                     return Err(());
                 }
@@ -243,7 +255,7 @@ fn decode_name(ctx: &mut Ctx, out: &mut Vec<u8>, name_len: usize) -> Result<usiz
                 if !prev_ok(ctx) {
                     return Err(());
                 }
-                let pt = ctx.lc[pnum].toks[ntok];
+                let pt = ptok(ctx);
                 match pt.ty {
                     N_CHAR => {
                         if len + 1 >= name_len {
@@ -290,8 +302,9 @@ fn decode_name(ctx: &mut Ctx, out: &mut Vec<u8>, name_len: usize) -> Result<usiz
                 out.push(0);
                 len += 1;
                 toks[ntok].ty = N_END;
-                toks.truncate(ntok + 1);
-                ctx.lc[cnum] = Last { name: start, ntok, toks };
+                let tok = ctx.toks.len();
+                ctx.toks.extend_from_slice(&toks[..ntok + 1]);
+                ctx.lc[cnum] = Last { name: start, ntok, tok };
                 return Ok(len);
             }
         }
@@ -314,7 +327,14 @@ pub fn tok3_decode(inp: &[u8]) -> Option<Vec<u8>> {
     if nreads == 0 || nreads as f64 > 1e7 {
         return None;
     }
-    let mut ctx = Ctx { desc: vec![Desc::default(); MAX_TBLOCKS], lc: vec![Last::default(); nreads + 1], counter: 0, max_tok: 1, max_names: nreads + 1 };
+    let mut ctx = Ctx {
+        desc: vec![Desc::default(); MAX_TBLOCKS],
+        lc: vec![Last::default(); nreads + 1],
+        toks: Vec::new(),
+        counter: 0,
+        max_tok: 1,
+        max_names: nreads + 1,
+    };
     let mut o = 9usize;
     let mut tnum: i64 = -1;
     let sz = inp.len();
@@ -392,8 +412,10 @@ pub fn tok3_decode(inp: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(ulen + 1024);
     let mut room = ulen + 1024;
+    let mut cur = [Tok::default(); MAX_TOKENS];
+    ctx.toks.reserve(nreads * 8);
     loop {
-        match decode_name(&mut ctx, &mut out, room) {
+        match decode_name(&mut ctx, &mut out, room, &mut cur) {
             Ok(0) => break,
             Ok(n) => room -= n,
             Err(()) => return None,
