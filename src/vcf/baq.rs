@@ -237,8 +237,10 @@ pub fn probaln_glocal(
             }
         }
         pr1 = fmac((p * l_ref as f64 * lq as f64).ln(), -4.343, pr1);
-        // A read whose qualities the overlapping-mate tweak set to 0 has likelihood 0: Pr1 is +inf, and C's (int) of
-        // it is INT_MIN on x86, which sam_prob_realn takes for a failure (no BAQ for that read), INT_MAX on arm64.
+        // When a forward row is exactly 0 (15 or more quality-0 bases, as the overlapping-mate tweak leaves them, in a
+        // homopolymer), 1/s is inf and Pr1 NaN. C's (int) of it is INT_MIN on x86, which sam_prob_realn takes for a
+        // failure (no BAQ for that read), and 0 on arm64 (BAQ applied from NaN: the read's qualities become 0).
+        // htslib PR #2222 makes it INT_MIN everywhere.
         c_int(pr1 + 0.499)
     };
     let Some((state, q)) = out else {

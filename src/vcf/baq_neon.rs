@@ -2,8 +2,8 @@
 //! of two f64 lanes per cell, one read per lane. Every lane performs exactly the scalar operations of
 //! baq::probaln_glocal in the same order (fused multiply-adds where the scalar code fuses them), so each read's
 //! state and q are the scalar ones bit for bit. The likelihood (forward-only result) is not computed: BAQ uses it
-//! only to tell a failure (INT_MIN), which C's saturating (int) on arm64 gives only for a likelihood overflowing to
-//! infinity, out of reach of the scaled forward pass (x86, where +inf also gives INT_MIN, takes the scalar path). Buffers are reused between calls; only the cells a row reads before writing them are zeroed (the guard
+//! only to tell a failure (INT_MIN), which C's (int) on arm64 gives only for a Pr1 of -inf, out of reach of the scaled
+//! forward pass (NaN gives 0 there, +inf INT_MAX); x86, where NaN gives INT_MIN, takes the scalar path. Buffers are reused between calls; only the cells a row reads before writing them are zeroed (the guard
 //! cell on each side of a row's band), except when the band spans the whole reference row, where the C code reads
 //! across rows and everything is zeroed as calloc would.
 //!
