@@ -28,6 +28,10 @@ pub fn read_header_file(path: &str) -> Result<Header, ()> {
             let src = open_src(path).map_err(|_| ())?;
             Header::read(&mut Bgzf::new(src, 0)).map_err(|_| ())
         }
+        Ok((Format::Cram, _)) => {
+            let src = open_src(path).map_err(|_| ())?;
+            crate::cram::CramReader::open(src, path).map(|c| c.header())
+        }
         Ok(_) => {
             let data = std::fs::read(path).map_err(|_| ())?;
             if data.first().is_some_and(|&c| c == 0x1f) {
@@ -145,6 +149,10 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
     }
     match detect_path(&infns[0]) {
         Ok((Format::Bam, _)) => {}
+        Ok((Format::Cram, _)) => {
+            eprintln!("samtools cat: CRAM input is not supported by this port");
+            return 1;
+        }
         Ok(_) => {
             eprintln!("[main_cat] ERROR: input is not BAM or CRAM");
             return 1;
@@ -310,6 +318,10 @@ pub fn reheader_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    if fmt == Format::Cram {
+        eprintln!("samtools reheader: CRAM input is not supported by this port");
+        return 1;
+    }
     if fmt != Format::Bam {
         eprintln!("samtools reheader: input file '{inpath}' must be BAM or CRAM");
         return 1;

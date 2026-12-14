@@ -1025,13 +1025,17 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     let mut trans = Vec::with_capacity(n);
     let mut resetorder = false;
     for f in &operands {
-        let src = match open_src(f) {
+        let mut src = match open_src(f) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("samtools merge: fail to open \"{f}\": {e}");
                 return 1;
             }
         };
+        if src.peek(6).map(crate::cram::is_cram).unwrap_or(false) {
+            eprintln!("samtools merge: CRAM input is not supported by this port");
+            return 1;
+        }
         // samtools decompresses merge inputs on the calling thread; with -@ the port also reads them
         // with the multithreaded reader (same records, faster).
         let mut rd = Bgzf::new(src, if uncomp { 0 } else { nthreads });

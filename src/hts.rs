@@ -259,6 +259,7 @@ pub fn check_eof_path(path: &str) -> i32 {
 pub enum Format {
     Empty,
     Bam,
+    Cram,
     /// Anything we do not read (text, plain gzip, other binary).
     Other,
 }
@@ -308,6 +309,9 @@ pub fn detect_path(path: &str) -> io::Result<(Format, Compression)> {
     }
     if len == 0 {
         return Ok((Format::Empty, Compression::None));
+    }
+    if crate::cram::is_cram(&s[..len]) {
+        return Ok((Format::Cram, Compression::None));
     }
     Ok((Format::Other, Compression::None))
 }
