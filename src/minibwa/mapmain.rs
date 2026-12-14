@@ -1,0 +1,686 @@
+//! map-main.c: `minibwa map`: options, index loading, the SAM header, and the batch pipeline (read, map with worker
+//! threads, pair, write) of mb_map_file. Batches are cut exactly as the C cuts them (insert sizes are estimated per
+//! batch); within a batch the work is spread over threads, which does not change any read's result.
+
+use crate::bwt::{Bwt, Sai};
+use crate::format::{escape, fmt_sam, sam_hdr};
+use crate::hit::{map_sai, Hit, MapBuf};
+use crate::ketopt::{ketopt, Ketopt, LongOpt, NO_ARG, OPT_ARG, REQ_ARG};
+use crate::kseq::{bseq_open, bseq_read, bseq_read_frag, qname_same, BSeq, BSeqFile, GzFile, KStream, SEP_LINE};
+use crate::l2b::L2b;
+use crate::opt::*;
+use crate::pe::{pair, pestat, PairBuf, PeStat};
+use crate::util::{c_atof, c_atoi, c_strtod, c_strtol, die_abort, parse_num, percent_cpu, realtime, NT4};
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
+
+pub struct Idx {
+    pub l2b: L2b,
+    pub bwt: Bwt,
+}
+
+/// mb_idx_load: prefix.l2b and prefix.mbw, with the 10-mer interval cache.
+pub fn idx_load(prefix: &[u8]) -> Option<Idx> {
+    let mut p = prefix.to_vec();
+    p.extend_from_slice(b".l2b");
+    let l2b = L2b::load(&p)?;
+    let mut p = prefix.to_vec();
+    p.extend_from_slice(b".mbw");
+    let mut bwt = Bwt::load(&p)?;
+    bwt.cache(10);
+    Some(Idx { l2b, bwt })
+}
+
+struct Step {
+    seqs: Vec<BSeq>,
+    seg_off: Vec<i32>,
+    seg_cnt: Vec<i32>,
+    sb_off: Vec<i32>,
+    sb_cnt: Vec<i32>,
+    n_pe: i32,
+    pes: [PeStat; 4],
+    hits: Vec<Vec<Hit>>,
+}
+
+/// Slots written by several threads, each slot by one.
+struct Slots<T>(*mut T, usize);
+unsafe impl<T: Send> Sync for Slots<T> {}
+unsafe impl<T: Send> Send for Slots<T> {}
+impl<T> Slots<T> {
+    /// SAFETY: each index is taken by one thread only.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn get(&self, i: usize) -> &mut T {
+        assert!(i < self.1);
+        unsafe { &mut *self.0.add(i) }
+    }
+}
+
+/// Per-thread scratch for the mapping step.
+#[derive(Default)]
+struct WorkBuf {
+    mb: MapBuf,
+    pb: PairBuf,
+    nt4: Vec<u8>,
+    sai: Vec<Vec<Sai>>,
+    smem: Vec<crate::bwt::SmemEntry>,
+}
+
+/// kt_for: items handed out in order to n threads (the C steals work the same way; results do not depend on it).
+fn kt_for<F: Fn(usize, &mut WorkBuf) + Sync>(bufs: &mut [WorkBuf], n: usize, f: F) {
+    let nt = bufs.len();
+    if nt <= 1 || n <= 1 {
+        for i in 0..n {
+            f(i, &mut bufs[0]);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for b in bufs.iter_mut() {
+            let next = &next;
+            let f = &f;
+            sc.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    f(i, b);
+                }
+            });
+        }
+    });
+}
+
+fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
+    let n_seq = s.seqs.len();
+    s.hits = (0..n_seq).map(|_| Vec::new()).collect();
+    let hits = Slots(s.hits.as_mut_ptr(), n_seq);
+    let seqs = &s.seqs;
+    let (seg_off, seg_cnt, sb_off, sb_cnt) = (&s.seg_off, &s.seg_cnt, &s.sb_off, &s.sb_cnt);
+    kt_for(bufs, sb_cnt.len(), |i, b| {
+        // worker_for_se_batch
+        let f0 = sb_off[i] as usize;
+        let nf = sb_cnt[i] as usize;
+        let mut ids: Vec<usize> = Vec::new();
+        for k in 0..nf {
+            let off = seg_off[f0 + k] as usize;
+            for j in 0..seg_cnt[f0 + k] as usize {
+                ids.push(off + j);
+            }
+        }
+        let n = ids.len();
+        b.nt4.clear();
+        let mut starts = Vec::with_capacity(n + 1);
+        for &r in &ids {
+            starts.push(b.nt4.len());
+            b.nt4.extend(seqs[r].seq.iter().map(|&c| NT4[c as usize]));
+        }
+        starts.push(b.nt4.len());
+        let qs: Vec<&[u8]> = (0..n).map(|k| &b.nt4[starts[k]..starts[k + 1]]).collect();
+        if b.sai.len() < n {
+            b.sai.resize_with(n, Vec::new);
+        }
+        crate::seed::seed_intv_batch(&idx.bwt, &qs, opt.min_len, opt.max_sub_occ, &mut b.sai[..n], &mut b.smem);
+        drop(qs);
+        for (k, &r) in ids.iter().enumerate() {
+            let t = &seqs[r];
+            let oa = opt.adap(t.seq.len() as i32);
+            let mut u = std::mem::take(&mut b.sai[k]);
+            let h = map_sai(&oa, &idx.l2b, &idx.bwt, t.seq.len() as i64, &t.seq, &mut u, &mut b.mb, &t.name);
+            u.clear();
+            b.sai[k] = u;
+            // SAFETY: read r belongs to this sub-batch only.
+            unsafe {
+                *hits.get(r) = h;
+            }
+        }
+    });
+    let n_frag = seg_off.len();
+    if opt.flag & F_PE != 0 && n_frag < n_seq && opt.flag & (F_NO_PAIRING | F_NO_ALN) == 0 {
+        if opt.flag & F_PE_PREDEF != 0 || s.n_pe < 20 {
+            s.pes[1].failed = false;
+            s.pes[1].avg = opt.pe_avg as f64;
+            s.pes[1].std = opt.pe_std as f64;
+            s.pes[1].lo = opt.pe_lo;
+            s.pes[1].hi = opt.pe_hi;
+        } else {
+            s.pes = pestat(opt, seg_off, seg_cnt, &s.hits);
+        }
+        let pes = s.pes;
+        let hits = Slots(s.hits.as_mut_ptr(), n_seq);
+        kt_for(bufs, n_frag, |i, b| {
+            if seg_cnt[i] != 2 {
+                return;
+            }
+            let off = seg_off[i] as usize;
+            // SAFETY: the two reads of fragment i are touched by this item only.
+            let (h0, h1) = unsafe { (std::mem::take(hits.get(off)), std::mem::take(hits.get(off + 1))) };
+            let mut hp = [h0, h1];
+            let len = [seqs[off].seq.len() as i32, seqs[off + 1].seq.len() as i32];
+            pair(opt, &idx.l2b, &mut hp, &pes, len, [&seqs[off].seq, &seqs[off + 1].seq], &mut b.pb);
+            let [h0, h1] = hp;
+            unsafe {
+                *hits.get(off) = h0;
+                *hits.get(off + 1) = h1;
+            }
+        });
+    }
+}
+
+fn write_step(opt: &Opt, idx: &Idx, s: &Step, rg_id: &[u8], out: &mut Vec<u8>) -> i64 {
+    let mut tot_len = 0i64;
+    for k in 0..s.seg_off.len() {
+        let seg_st = s.seg_off[k] as usize;
+        let seg_en = seg_st + s.seg_cnt[k] as usize;
+        let hits = &s.hits[seg_st..seg_en];
+        for i in seg_st..seg_en {
+            let t = &s.seqs[i];
+            let mut mate_qlen = 0;
+            if seg_en - seg_st > 1 {
+                let mate_idx = if i != seg_en - 1 { i + 1 } else { seg_st };
+                mate_qlen = s.seqs[mate_idx].seq.len() as i32;
+            }
+            tot_len += t.seq.len() as i64;
+            let hi = &s.hits[i];
+            if !hi.is_empty() {
+                let mut n_sec = 0;
+                for (j, h) in hi.iter().enumerate() {
+                    if h.parent == h.id || n_sec < opt.out_n {
+                        if h.parent != h.id {
+                            let p = &hi[h.parent as usize];
+                            match (&p.p, &h.p) {
+                                (Some(pp), Some(hp)) => {
+                                    if (hp.dp_max as f64) < opt.out_s as f64 * pp.dp_max as f64 {
+                                        continue;
+                                    }
+                                }
+                                _ => {
+                                    if (h.score as f64) < opt.out_s as f64 * p.score as f64 {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        fmt_sam(out, &idx.l2b, t, hits, j as i32, opt, i - seg_st, mate_qlen, rg_id);
+                        n_sec += (h.parent != h.id) as i32;
+                    }
+                }
+            } else if opt.flag & F_NO_UNMAP == 0 {
+                fmt_sam(out, &idx.l2b, t, hits, -1, opt, i - seg_st, mate_qlen, rg_id);
+            }
+        }
+    }
+    tot_len
+}
+
+/// worker_pipeline step 0: a batch, with fragments and sub-batches as the C sets them.
+fn read_step(opt: &Opt, fps: &mut [BSeqFile]) -> Option<Step> {
+    const MIN_READ_CNT: usize = 40000;
+    let with_qual = opt.flag & F_PAF == 0;
+    let with_comment = opt.flag & F_COPY_COMMENT != 0;
+    let frag_mode = fps.len() > 1 || opt.flag & F_PE != 0;
+    let mut seqs = if fps.len() > 1 {
+        bseq_read_frag(fps, opt.mb_size, with_qual, with_comment)?
+    } else {
+        bseq_read(&mut fps[0], opt.mb_size, with_qual, with_comment, frag_mode, MIN_READ_CNT, opt.max_mb_size)?
+    };
+    let n_seq = seqs.len();
+    let mut s = Step { seqs: Vec::new(), seg_off: Vec::new(), seg_cnt: Vec::new(), sb_off: Vec::new(), sb_cnt: Vec::new(), n_pe: 0, pes: [PeStat { failed: true, ..Default::default() }; 4], hits: Vec::new() };
+    let mut j = 0usize;
+    for i in 1..=n_seq {
+        if i == n_seq || !frag_mode || !qname_same(&seqs[i - 1].name, &seqs[i].name) {
+            if i - j > 2 {
+                die_abort();
+            }
+            s.seg_cnt.push((i - j) as i32);
+            s.seg_off.push(j as i32);
+            if i - j == 2 {
+                s.n_pe += 1;
+            }
+            j = i;
+        }
+    }
+    if s.n_pe > 0 {
+        for i in 0..s.seg_off.len() {
+            if s.seg_cnt[i] != 2 {
+                continue;
+            }
+            let j0 = s.seg_off[i] as usize;
+            let l0 = crate::format::cs(&seqs[j0].name).len();
+            let l1 = crate::format::cs(&seqs[j0 + 1].name).len();
+            if l0 < 3 || l0 != l1 {
+                continue;
+            }
+            if seqs[j0].name[l0 - 1] != seqs[j0 + 1].name[l1 - 1] && seqs[j0].name[l0 - 2] == b'/' {
+                seqs[j0].name.truncate(l0 - 2);
+                seqs[j0 + 1].name.truncate(l1 - 2);
+            }
+        }
+    }
+    let (mut sb_len, mut sb_off) = (0i64, 0usize);
+    let n_frag = s.seg_off.len();
+    let mut i = 0;
+    while i < n_frag {
+        if sb_len >= opt.sb_len as i64 || (i - sb_off) as i64 >= opt.sb_seq as i64 {
+            s.sb_off.push(sb_off as i32);
+            s.sb_cnt.push((i - sb_off) as i32);
+            sb_len = 0;
+            sb_off = i;
+        }
+        for k in 0..s.seg_cnt[i] as usize {
+            sb_len += seqs[s.seg_off[i] as usize + k].seq.len() as i64;
+        }
+        i += 1;
+    }
+    s.sb_off.push(sb_off as i32);
+    s.sb_cnt.push((i - sb_off) as i32);
+    s.seqs = std::mem::take(&mut seqs);
+    Some(s)
+}
+
+/// mb_map_file
+fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<&[u8]>, rg_id: &[u8]) -> i32 {
+    if files.is_empty() {
+        return -1;
+    }
+    let mut out: Box<dyn Write + Send> = match fn_out {
+        None => Box::new(std::io::stdout()),
+        Some(f) if f == b"-" => Box::new(std::io::stdout()),
+        Some(f) => match std::fs::File::create(crate::util::os(f)) {
+            Ok(x) => Box::new(x),
+            Err(_) => return -1,
+        },
+    };
+    let _ = out.write_all(hdr);
+    let mut fps: Vec<BSeqFile> = Vec::new();
+    for f in files {
+        match bseq_open(f) {
+            Some(x) => fps.push(x),
+            None => {
+                let e = std::io::Error::last_os_error();
+                eprintln!("ERROR: failed to open file '{}': {}", String::from_utf8_lossy(f), strerror(&e));
+                let _ = out.flush();
+                return -1;
+            }
+        }
+    }
+    let nt = opt.n_thread.max(1) as usize;
+    let mut bufs: Vec<WorkBuf> = (0..nt).map(|_| WorkBuf::default()).collect();
+    let (tx_r, rx_r) = sync_channel::<Step>(1);
+    let (tx_w, rx_w) = sync_channel::<Step>(1);
+    std::thread::scope(|sc| {
+        // reader
+        sc.spawn(move || {
+            while let Some(s) = read_step(opt, &mut fps) {
+                if tx_r.send(s).is_err() {
+                    break;
+                }
+            }
+        });
+        // writer
+        let writer = sc.spawn(move || {
+            let mut buf: Vec<u8> = Vec::with_capacity(1 << 24);
+            for s in rx_w {
+                buf.clear();
+                let tot = write_step(opt, idx, &s, rg_id, &mut buf);
+                if out.write_all(&buf).is_err() {
+                    // the C ignores write errors (fwrite); SIGPIPE ends a closed pipe
+                }
+                if crate::VERBOSE >= 3 {
+                    eprintln!("[M::worker_pipeline::{:.3}*{:.2}] mapped {} bp in {} sequences", realtime(), percent_cpu(), tot, s.seqs.len());
+                }
+                drop(s);
+            }
+            let _ = out.flush();
+        });
+        for mut s in rx_r {
+            map_step(opt, idx, &mut s, &mut bufs);
+            if tx_w.send(s).is_err() {
+                break;
+            }
+        }
+        drop(tx_w);
+        let _ = writer.join();
+    });
+    0
+}
+
+fn strerror(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    match s.find(" (os error") {
+        Some(k) => s[..k].to_string(),
+        None => s,
+    }
+}
+
+/// mb_insert_hdr (-H): "@..." escaped, or the @XX\t lines of a file; each -H replaces the previous one.
+fn insert_hdr(out: &mut Vec<u8>, s: &[u8]) {
+    out.clear();
+    let s = crate::format::cs(s);
+    if s.first() == Some(&b'@') && s.len() > 4 {
+        let d = escape(s);
+        out.extend_from_slice(crate::format::cs(&d));
+        out.push(b'\n');
+    } else if s.first() != Some(&b'@') {
+        let f = match GzFile::open(s) {
+            Some(f) if s != b"-" => f,
+            Some(f) => f,
+            None => return,
+        };
+        let mut ks = KStream::new(f, 0x10000);
+        let mut tmp = Vec::new();
+        let mut d = 0;
+        while ks.getuntil(SEP_LINE, &mut tmp, Some(&mut d), false) >= 0 {
+            if tmp.first() == Some(&b'@') && tmp.len() > 4 && tmp[3] == b'\t' {
+                out.extend_from_slice(crate::format::cs(&tmp));
+                out.push(b'\n');
+            }
+        }
+    }
+}
+
+fn long_options() -> Vec<LongOpt> {
+    let v: &[(&'static [u8], i32, i32)] = &[
+        (b"kalloc", NO_ARG, 301),
+        (b"outn", REQ_ARG, 302),
+        (b"rescue", REQ_ARG, 304),
+        (b"eqx", NO_ARG, 305),
+        (b"pe", REQ_ARG, 306),
+        (b"long", OPT_ARG, 307),
+        (b"adap", REQ_ARG, 308),
+        (b"chain-only", NO_ARG, 309),
+        (b"meth", NO_ARG, 310),
+        (b"hic", NO_ARG, 311),
+        (b"xa", REQ_ARG, 312),
+        (b"mmap", OPT_ARG, 313),
+        (b"xa-ratio", REQ_ARG, 314),
+        (b"outs", REQ_ARG, 315),
+        (b"dbg-aln-seq", NO_ARG, 601),
+        (b"dbg-anchor", NO_ARG, 602),
+        (b"dbg-seed", NO_ARG, 603),
+        (b"dbg-qname", NO_ARG, 604),
+        (b"dbg-aln-pe", NO_ARG, 605),
+        (b"dbg-an-pos", NO_ARG, 606),
+        (b"version", NO_ARG, 901),
+        (b"help", NO_ARG, 902),
+    ];
+    v.iter().map(|&(name, has_arg, val)| LongOpt { name, has_arg, val }).collect()
+}
+
+fn fmt_g(x: f32) -> String {
+    // %g of the C's defaults (0.5, 0.8): no exponent, trailing zeros dropped
+    let s = format!("{}", x as f64);
+    s
+}
+
+fn usage_map(to_stdout: bool, o: &Opt) -> i32 {
+    let mut s = String::new();
+    s += "Usage: minibwa map [options] <in.idx> <in.fastq>\n";
+    s += "Options:\n";
+    s += "  Common:\n";
+    s += "    -f               output PAF (SAM by default)\n";
+    s += &format!("    -t INT           number of worker threads [{}]\n", o.n_thread);
+    s += &format!("    -l NUM           treat reads <NUM as short reads in the default adaptive mode [{}]\n", o.max_sr_len);
+    s += "    -R STR           SAM read group line in a format like '@RG\\tID:foo\\tSM:bar' []\n";
+    s += "    -b STR           output a base alignment tag: cs, ds or MD []\n";
+    s += "    --hic            map Hi-C reads; equivalent to option -5P\n";
+    s += "    --meth           map *directional* bisulfite sequencing reads\n";
+    s += "  Mapping:\n";
+    s += &format!("    -k INT           min seed length [{}]\n", o.min_len);
+    s += &format!("    -c NUM           max seed occurrences [{}]\n", o.max_occ);
+    s += &format!("    -g NUM           max gap size, controlling extension and chain breaking [{}]\n", o.max_gap);
+    s += &format!("    -w NUM           bandwidth [{}]\n", o.bw);
+    s += &format!("    -W NUM           long bandwidth (for long reads or the adaptive mode) [{}]\n", o.bw_long);
+    s += &format!("    -m INT           min chaining score [{}]\n", o.min_chain_score);
+    s += &format!("    -p FLOAT         min secondary-to-primary score ratio [{}]\n", fmt_g(o.pri_ratio));
+    s += &format!("    -N INT           retain at most INT secondary alignments [{}]\n", o.best_n);
+    s += "    --chain-only     perform chaining only without base alignment; force -fP\n";
+    s += "    -x STR           preset (sr, lr or adap for mixed short/long reads) [adap]\n";
+    s += "  Alignment:\n";
+    s += &format!("    -A INT           matching score [{}]\n", o.a);
+    s += &format!("    -B INT           mismatching openalty [{}]\n", o.b);
+    s += &format!("    -O INT1[,INT2]   gap open penalty [{},{}]\n", o.q, o.q2);
+    s += &format!("    -E INT1[,INT2]   gap extension penalty [{},{}]\n", o.e, o.e2);
+    s += &format!("    -s INT           suppress alignment with DP score lower than INT*{{-A}} [{}]\n", o.min_dp_max);
+    s += "  Paired-end:\n";
+    s += "    -P               skip pairing and mate rescue\n";
+    s += &format!("    --rescue=INT     mate rescue for up to INT candidates; 0 to skip rescue [{}]\n", o.max_rescue);
+    s += "    -I INT[,INT[,INT[,INT]]]\n";
+    s += "                     mean, stddev, max and min of isize distribution [inferred]\n";
+    s += "  Input/Output:\n";
+    s += "    -o FILE          output file name [stdout]\n";
+    s += "    -u               don't output unmapped reads\n";
+    s += "    --outn=NUM       output up to {NUM,-N} secondary alignments [0]\n";
+    s += &format!("    --outs=FLOAT     output a secondary hit if score at least FLOAT*bestScore [{}]\n", fmt_g(o.out_s));
+    s += &format!("    --xa=NUM         if <=NUM hits with score >{}% of the best hit, output them to XA [{}]\n", fmt_g((o.out_s as f64 * 100.0) as f32), o.xa_max);
+    s += "    -y               copy FASTA/Q comments to output\n";
+    s += "    -Y               use soft clipping for supplementary alignments\n";
+    s += "    -H STR           if STR starts with @, insert to header; or insert lines in file STR []\n";
+    s += "    -5               take the alignment with the smallest query position as primary\n";
+    s += "    -K NUM1[,NUM2]   process NUM1-NUM2 bp of query sequences in a batch [100m,1g]\n";
+    s += "    --mmap[=lite]    load the index via memory mapped files (slower mapping) []\n";
+    s += "    --version        print version number\n";
+    s += "    --help           print this help message\n";
+    if to_stdout {
+        print!("{s}");
+        0
+    } else {
+        eprint!("{s}");
+        1
+    }
+}
+
+fn yes_or_no(o: &mut Opt, flag: u64, name: &[u8], arg: &[u8], yes_to_set: bool) {
+    let yes = arg == b"yes" || arg == b"y";
+    let no = arg == b"no" || arg == b"n";
+    if !yes && !no {
+        eprintln!("[WARNING]\x1b[1;31m option '--{}' only accepts 'yes' or 'no'.\x1b[0m", String::from_utf8_lossy(name));
+        return;
+    }
+    if yes == yes_to_set {
+        o.flag |= flag;
+    } else {
+        o.flag &= !flag;
+    }
+}
+
+fn set_ins_size(o: &mut Opt, arg: &[u8]) {
+    let (v, mut p) = c_strtod(arg);
+    o.pe_avg = (0.499 + v) as i32;
+    o.pe_std = if arg.get(p) == Some(&b',') {
+        let (v2, p2) = c_strtod(&arg[p + 1..]);
+        p += 1 + p2;
+        (0.499 + v2) as i32
+    } else {
+        (0.499 + o.pe_avg as f64 * 0.1) as i32
+    };
+    o.pe_hi = if arg.get(p) == Some(&b',') {
+        let (v3, p3) = c_strtol(&arg[p + 1..]);
+        p += 1 + p3;
+        v3 as i32
+    } else {
+        o.pe_avg + o.pe_std * 4
+    };
+    o.pe_lo = if arg.get(p) == Some(&b',') {
+        let (v4, _) = c_strtol(&arg[p + 1..]);
+        v4 as i32
+    } else {
+        o.pe_avg - o.pe_std * 4
+    };
+    if o.pe_lo < 1 {
+        o.pe_lo = 1;
+    }
+    o.flag |= F_PE_PREDEF;
+}
+
+fn refuse(what: &str) -> i32 {
+    eprintln!("minibwa map: option not supported by this port ({what})");
+    1
+}
+
+/// main_map
+pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
+    const OPT_STR: &[u8] = b"x:o:k:c:m:p:A:B:U:b:O:E:t:K:N:PyYR:H:aul:w:W:g:5s:fI:";
+    let lo = long_options();
+    let mut mo = Opt::init();
+    let mut o = Ketopt::new();
+    loop {
+        let c = ketopt(&mut o, &mut argv, true, OPT_STR, &lo);
+        if c < 0 {
+            break;
+        }
+        if c == b'x' as i32 {
+            let a = o.arg.clone().unwrap_or_default();
+            if mo.preset(&a).is_err() {
+                eprintln!("[ERROR] unknown preset '{}'", String::from_utf8_lossy(&a));
+                return 1;
+            }
+        } else if c == b':' as i32 {
+            eprintln!("[ERROR] missing option argument");
+            return 1;
+        } else if c == b'?' as i32 {
+            eprintln!("[ERROR] unknown option in \"{}\"", String::from_utf8_lossy(crate::format::cs(&argv[o.erri as usize])));
+            return 1;
+        }
+    }
+    let mut o = Ketopt::new();
+    let mut fn_out: Option<Vec<u8>> = None;
+    let mut rg_line: Option<Vec<u8>> = None;
+    let mut hdr_ins: Vec<u8> = Vec::new();
+    loop {
+        let c = ketopt(&mut o, &mut argv, true, OPT_STR, &lo);
+        if c < 0 {
+            break;
+        }
+        let arg = o.arg.clone().unwrap_or_default();
+        let ch = if (0..256).contains(&c) { c as u8 } else { 0 };
+        match (c, ch) {
+            (_, b'k') => mo.min_len = c_atoi(&arg),
+            (_, b'c') => mo.max_occ = parse_num(&arg).0 as i32,
+            (_, b'p') => mo.pri_ratio = c_atof(&arg) as f32,
+            (_, b'm') => mo.min_chain_score = c_atoi(&arg),
+            (_, b'N') => mo.best_n = c_atoi(&arg),
+            (_, b'A') => mo.a = c_atoi(&arg),
+            (_, b'B') => mo.b = c_atoi(&arg),
+            (_, b'U') => mo.pen_unpair = c_atoi(&arg),
+            (_, b'l') => mo.max_sr_len = parse_num(&arg).0 as i32,
+            (_, b'g') => mo.max_gap = parse_num(&arg).0 as i32,
+            (_, b'w') => mo.bw = parse_num(&arg).0 as i32,
+            (_, b'W') => mo.bw_long = parse_num(&arg).0 as i32,
+            (_, b'a') => mo.flag &= !F_PAF,
+            (_, b'f') => return refuse("-f"),
+            (_, b'u') => mo.flag |= F_NO_UNMAP,
+            (_, b'y') => mo.flag |= F_COPY_COMMENT,
+            (_, b'Y') => mo.flag |= F_SUPP_SOFT,
+            (_, b'5') => mo.flag |= F_PRIMARY5,
+            (_, b'P') => mo.flag |= F_NO_PAIRING,
+            (_, b's') => mo.min_dp_max = c_atoi(&arg),
+            (_, b'o') => fn_out = Some(arg),
+            (_, b't') => mo.n_thread = c_atoi(&arg),
+            (_, b'R') => rg_line = Some(arg),
+            (_, b'H') => insert_hdr(&mut hdr_ins, &arg),
+            (_, b'I') => set_ins_size(&mut mo, &arg),
+            (301, _) => {
+                // only switches the allocator (no effect on the output); without "=yes|no" the C passes NULL to
+                // strcmp and crashes, and so does this
+                match o.arg.clone() {
+                    Some(a) => yes_or_no(&mut mo, F_NO_KALLOC, b"kalloc", &a, false),
+                    None => crate::util::die_segv(),
+                }
+            }
+            (302, _) => mo.out_n = parse_num(&arg).0 as i32,
+            (304, _) => mo.max_rescue = c_atoi(&arg),
+            (305, _) => mo.flag |= F_EQX,
+            (306, _) => yes_or_no(&mut mo, F_PE, b"pe", &arg, true),
+            (307, _) => match &o.arg {
+                None => mo.flag |= F_LONG,
+                Some(a) => {
+                    let a = a.clone();
+                    yes_or_no(&mut mo, F_LONG, b"long", &a, true)
+                }
+            },
+            (308, _) => yes_or_no(&mut mo, F_ADAP, b"adap", &arg, true),
+            (309, _) => return refuse("--chain-only"),
+            (310, _) => return refuse("--meth"),
+            (311, _) => mo.flag |= F_PRIMARY5 | F_NO_PAIRING,
+            (312, _) => mo.xa_max = parse_num(&arg).0 as i32,
+            (313, _) => {} // --mmap: the index is read into memory either way; the output is the same
+            (314, _) | (315, _) => mo.out_s = c_atof(&arg) as f32,
+            (601..=606, _) => {}
+            (_, b'K') => {
+                let (v, p) = parse_num(&arg);
+                mo.mb_size = v;
+                mo.max_mb_size = v;
+                if arg.get(p) == Some(&b',') {
+                    mo.max_mb_size = parse_num(&arg[p + 1..]).0;
+                }
+                if mo.max_mb_size < mo.mb_size {
+                    mo.max_mb_size = mo.mb_size;
+                }
+            }
+            (_, b'O') => {
+                let (v, p) = c_strtol(&arg);
+                mo.q = v as i32;
+                mo.q2 = v as i32;
+                if arg.get(p) == Some(&b',') {
+                    mo.q2 = c_strtol(&arg[p + 1..]).0 as i32;
+                }
+            }
+            (_, b'E') => {
+                let (v, p) = c_strtol(&arg);
+                mo.e = v as i32;
+                mo.e2 = v as i32;
+                if arg.get(p) == Some(&b',') {
+                    mo.e2 = c_strtol(&arg[p + 1..]).0 as i32;
+                }
+            }
+            (_, b'b') => {
+                mo.flag &= !(F_WRITE_CS | F_WRITE_DS | F_WRITE_MD);
+                match arg.as_slice() {
+                    b"cs" => mo.flag |= F_WRITE_CS,
+                    b"ds" => mo.flag |= F_WRITE_DS,
+                    b"MD" | b"md" => mo.flag |= F_WRITE_MD,
+                    _ => {
+                        mo.flag |= F_WRITE_CS;
+                        eprintln!("[WARNING]\x1b[1;31m -b only takes 'cs', 'ds' or 'MD'. Invalid values are assumed to be 'cs'.\x1b[0m");
+                    }
+                }
+            }
+            (901, _) => {
+                println!("{}", crate::version());
+                std::process::exit(0);
+            }
+            (902, _) => return usage_map(true, &mo),
+            _ => {}
+        }
+    }
+    if mo.flag & F_NO_ALN != 0 {
+        mo.flag |= F_NO_PAIRING | F_PAF;
+    }
+    if argv.len() - o.ind < 2 {
+        return usage_map(false, &mo);
+    }
+    let idx = match idx_load(&argv[o.ind]) {
+        Some(x) => x,
+        None => {
+            eprintln!("[E::main_map] failed to load the index. ABORT!");
+            die_abort();
+        }
+    };
+    if crate::VERBOSE >= 3 {
+        eprintln!("[M::main_map::{:.3}*{:.2}] index loaded", realtime(), percent_cpu());
+    }
+    let mut hdr = Vec::new();
+    let rg_id = match sam_hdr(&mut hdr, &idx.l2b, rg_line.as_deref(), crate::MB_VERSION, &argv) {
+        Ok(id) => id,
+        Err(()) => return 1,
+    };
+    if !hdr_ins.is_empty() {
+        hdr.extend_from_slice(crate::format::cs(&hdr_ins));
+    }
+    let files: Vec<Vec<u8>> = argv[o.ind + 1..].to_vec();
+    map_file(&mo, &idx, &files, &hdr, fn_out.as_deref(), &rg_id);
+    0
+}
