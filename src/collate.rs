@@ -202,6 +202,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
     let mut prefix: Option<String> = None;
     let mut out_fmt: Option<bool> = None;
     let mut nthreads = 0usize;
+    let mut reference: Option<String> = None;
     let p = match getopt_long(args, "n:l:uOo:@:fr:T:", &longs) {
         Ok(p) => p,
         Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => return usage(n_files, store),
@@ -229,7 +230,12 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             },
-            2001 | 2002 | 2004 | 2005 | 2007 | 2008 => {}
+            2002 | 2005 => {
+                if let Some(r) = crate::alnout::in_reference(c, &a) {
+                    reference = Some(r);
+                }
+            }
+            2001 | 2004 | 2007 | 2008 => {}
             _ => return usage(n_files, store),
         }
     }
@@ -266,7 +272,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
         }
     };
     let fn_in = String::from_utf8_lossy(&ops[0]).into_owned();
-    match bamshuf(&fn_in, n_files as usize, &prefix, clevel, is_stdout, output_file.as_deref(), fast, store, out_fmt, nthreads, no_pg) {
+    match bamshuf(&fn_in, n_files as usize, &prefix, clevel, is_stdout, output_file.as_deref(), fast, store, out_fmt, nthreads, no_pg, reference.as_deref()) {
         Ok(()) => 0,
         Err(()) => 1,
     }
@@ -285,8 +291,9 @@ fn bamshuf(
     out_fmt: Option<bool>,
     nthreads: usize,
     no_pg: bool,
+    reference: Option<&str>,
 ) -> Result<(), ()> {
-    let mut rd = AlnIn::open(fn_in, nthreads).map_err(|_| eprintln!("samtools collate: Cannot open input file \"{fn_in}\": No such file or directory"))?;
+    let mut rd = AlnIn::open_ref(fn_in, nthreads, reference).map_err(|_| eprintln!("samtools collate: Cannot open input file \"{fn_in}\": No such file or directory"))?;
     let mut h = rd.read_header().map_err(|_| eprintln!("Couldn't read header for '{fn_in}'"))?;
     {
         let hr = h.hrecs_mut().map_err(|_| eprintln!("samtools collate: failed to update HD line"))?;

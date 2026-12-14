@@ -111,6 +111,16 @@ pub fn global_longs(threads: i32, out_fmt: i32) -> Vec<crate::getopt::LongOpt> {
     v
 }
 
+/// --reference FILE (2005) and --input-fmt-option reference=FILE (2002): the input's reference, if this option
+/// names one.
+pub fn in_reference(c: i32, a: &[u8]) -> Option<String> {
+    match c {
+        2005 => Some(String::from_utf8_lossy(a).into_owned()),
+        2002 => a.strip_prefix(b"reference=").map(|r| String::from_utf8_lossy(r).into_owned()),
+        _ => None,
+    }
+}
+
 /// -O / --output-fmt value: Some(true) BAM, Some(false) SAM, None for formats this port does not write.
 pub fn parse_out_fmt(a: &[u8]) -> Option<bool> {
     let name = a.split(|&c| c == b',').next().unwrap_or(a);

@@ -282,6 +282,8 @@ struct Opts {
     umi_tag: Vec<u8>,
     nthreads: usize,
     fn_input: String,
+    /// --reference / --input-fmt-option reference= (a CRAM input's reference)
+    reference: Option<String>,
 }
 
 fn usage(cmd: &str) {
@@ -327,6 +329,7 @@ fn parse_opts(args: &[Vec<u8>]) -> Result<Opts, i32> {
         umi_tag: b"OX,RX".to_vec(),
         nthreads: 0,
         fn_input: "-".into(),
+        reference: None,
     };
     let mut longs = crate::alnout::global_longs(b'@' as i32, 2003);
     longs.extend([
@@ -462,7 +465,12 @@ fn parse_opts(args: &[Vec<u8>]) -> Result<Opts, i32> {
                     return Err(1);
                 }
             },
-            2001 | 2002 | 2003 | 2004 | 2005 | 2007 | 2008 => {}
+            2002 | 2005 => {
+                if let Some(r) = crate::alnout::in_reference(c, &a) {
+                    o.reference = Some(r);
+                }
+            }
+            2001 | 2003 | 2004 | 2007 | 2008 => {}
             _ => {
                 usage(&cmd);
                 return Err(1);
@@ -562,7 +570,7 @@ pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
         Err(code) => return code,
     };
     let prg = if o.fasta { "fasta" } else { "fastq" };
-    let mut rd = match AlnIn::open(&o.fn_input, o.nthreads) {
+    let mut rd = match AlnIn::open_ref(&o.fn_input, o.nthreads, o.reference.as_deref()) {
         Ok(r) => r,
         Err(_) => {
             eprintln!("samtools bam2fq: Cannot read file \"{}\": No such file or directory", o.fn_input);

@@ -1,5 +1,5 @@
-//! Alignment input of any kind samtools reads here: BAM, or SAM text (plain, gzip or BGZF), detected from the
-//! content as hts_open does. SAM records are parsed as htslib's sam_parse1 parses them.
+//! Alignment input of any kind samtools reads here: BAM, CRAM, or SAM text (plain, gzip or BGZF), detected from
+//! the content as hts_open does. SAM records are parsed as htslib's sam_parse1 parses them.
 
 use std::io;
 
@@ -10,6 +10,7 @@ use crate::textin::{Kind, Lines, open_detect, text_reader};
 pub enum AlnIn {
     Bam(Bgzf),
     Sam(SamIn),
+    Cram(Box<crate::cram::CramReader>),
     /// A file htslib opens but cannot read a header from (empty, text, ...).
     Unreadable,
 }
@@ -44,9 +45,22 @@ pub enum OpenErr {
 impl AlnIn {
     /// sam_open + format detection. `threads` for BGZF decompression of BAM.
     pub fn open(path: &str, threads: usize) -> Result<AlnIn, OpenErr> {
+        Self::open_ref(path, threads, None)
+    }
+
+    /// sam_open_format with a "reference=" option (--reference): the reference a CRAM decodes against.
+    pub fn open_ref(path: &str, threads: usize, reference: Option<&str>) -> Result<AlnIn, OpenErr> {
         let (kind, compressed, src) = open_detect(path).map_err(OpenErr::Io)?;
         match kind {
             Kind::Bam => Ok(AlnIn::Bam(Bgzf::new(src, threads))),
+            Kind::Cram => {
+                let bad = || OpenErr::Io(io::Error::from_raw_os_error(8));
+                let mut c = crate::cram::CramReader::open(src, path).map_err(|_| bad())?;
+                if let Some(r) = reference {
+                    c.set_reference(r).map_err(|_| bad())?;
+                }
+                Ok(AlnIn::Cram(Box::new(c)))
+            }
             Kind::Sam => Ok(AlnIn::Sam(SamIn { lines: text_reader(src, compressed).map_err(OpenErr::Io)?, pending: None, line: Vec::new() })),
             _ => Ok(AlnIn::Unreadable),
         }
@@ -57,6 +71,7 @@ impl AlnIn {
         match self {
             AlnIn::Bam(r) => Header::read(r).map_err(|_| ()),
             AlnIn::Sam(s) => s.read_header(),
+            AlnIn::Cram(c) => Ok(c.header()),
             AlnIn::Unreadable => Err(()),
         }
     }
@@ -66,6 +81,7 @@ impl AlnIn {
         match self {
             AlnIn::Bam(r) => crate::view::sam_read1(r, h, b),
             AlnIn::Sam(s) => s.read(h, b),
+            AlnIn::Cram(c) => c.read(b),
             AlnIn::Unreadable => Ok(false),
         }
     }

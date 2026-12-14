@@ -407,6 +407,7 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
     let mut sanitize_flags = FIX_ALL;
     let mut out_fmt: Option<bool> = None;
     let mut nthreads = 0usize;
+    let mut reference: Option<String> = None;
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         match c {
@@ -438,7 +439,12 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
                 eprintln!("samtools fixmate: -M is not supported by this port");
                 return 1;
             }
-            2007 | 2008 | 2001 | 2002 | 2004 | 2005 => {}
+            2002 | 2005 => {
+                if let Some(r) = crate::alnout::in_reference(c, &a) {
+                    reference = Some(r);
+                }
+            }
+            2007 | 2008 | 2001 | 2004 => {}
             _ => {
                 usage();
                 return 1;
@@ -451,7 +457,7 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
     }
     let fn_in = String::from_utf8_lossy(&p.operands[0]).into_owned();
     let fn_out = String::from_utf8_lossy(&p.operands[1]).into_owned();
-    let mut rd = match AlnIn::open(&fn_in, nthreads) {
+    let mut rd = match AlnIn::open_ref(&fn_in, nthreads, reference.as_deref()) {
         Ok(r) => r,
         Err(_) => {
             eprintln!("samtools fixmate: cannot open input file: No such file or directory");

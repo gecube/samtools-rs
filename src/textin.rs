@@ -214,6 +214,7 @@ impl Lines {
 pub enum Kind {
     Empty,
     Bam,
+    Cram,
     Sam,
     Fastq,
     Fasta,
@@ -314,6 +315,9 @@ pub fn classify(s: &[u8]) -> Kind {
     }
     if s.len() >= 4 && &s[..4] == b"BAM\x01" {
         return Kind::Bam;
+    }
+    if crate::cram::is_cram(s) {
+        return Kind::Cram;
     }
     if s.len() >= 4 && s[0] == b'@' && matches!(&s[..4], b"@HD\t" | b"@SQ\t" | b"@RG\t" | b"@PG\t" | b"@CO\t") {
         return Kind::Sam;

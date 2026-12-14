@@ -1170,6 +1170,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     let mut bc_name = false;
     let mut out_fmt: Option<bool> = None;
     let mut nthreads = 0usize;
+    let mut reference: Option<String> = None;
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         match c {
@@ -1227,7 +1228,12 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             },
-            2001 | 2002 | 2004 | 2005 | 2008 => {}
+            2002 | 2005 => {
+                if let Some(r) = crate::alnout::in_reference(c, &a) {
+                    reference = Some(r);
+                }
+            }
+            2001 | 2004 | 2008 => {}
             _ => return usage(),
         }
     }
@@ -1287,7 +1293,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     }
     let fn_in = s(&p.operands[0]);
     let fn_out = s(&p.operands[1]);
-    let mut rd = match AlnIn::open(&fn_in, nthreads) {
+    let mut rd = match AlnIn::open_ref(&fn_in, nthreads, reference.as_deref()) {
         Ok(r) => r,
         Err(_) => {
             eprintln!("samtools markdup: error, failed to open \"{fn_in}\" for input: No such file or directory");

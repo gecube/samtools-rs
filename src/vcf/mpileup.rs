@@ -11,7 +11,8 @@ use super::io::Writer;
 use super::plp::{CD_INDEL, CD_REALN, CD_SOFT_CLIP, Feeder, Mplp, Node, Pileup1, cd_sample};
 use super::rec::{BT_CHAR, BT_NULL, Record as VRec, enc_int1, enc_size, enc_vchar, enc_vfloat, enc_vint};
 use crate::bam::{BAM_FDUP, BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FQCFAIL, BAM_FSECONDARY, BAM_FUNMAP, Header, Record};
-use crate::hts::{Bgzf, open_src};
+use crate::hts::Bgzf;
+use crate::view::Rd;
 use crate::index::Index;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -555,10 +556,12 @@ enum ItState {
     Rest(u64),
     Chunks { tid: i32, beg: i64, end: i64, off: Vec<(u64, u64)>, i: isize, curr_off: u64 },
     Finished,
+    /// A CRAM iterator: the range is set on the reader (cram_itr_query, read_rest).
+    Cram,
 }
 
 struct InFile {
-    rd: Bgzf,
+    rd: Rd,
     it: Option<ItState>,
     idx: Option<Index>,
 }
@@ -574,20 +577,37 @@ fn read1(rd: &mut Bgzf, h: &Header, b: &mut Record) -> i32 {
 impl InFile {
     /// sam_itr_next / sam_read1
     fn next(&mut self, h: &Header, b: &mut Record) -> i32 {
+        let rd = match &mut self.rd {
+            Rd::Bam(r) => r,
+            Rd::Cram(c) => {
+                if matches!(self.it, Some(ItState::Finished)) {
+                    return -1;
+                }
+                let r = match c.read(b) {
+                    Ok(true) => 0,
+                    Ok(false) => -1,
+                    Err(_) => -2,
+                };
+                if r < 0 && self.it.is_some() {
+                    self.it = Some(ItState::Finished);
+                }
+                return r;
+            }
+        };
         let Some(it) = self.it.as_mut() else {
-            return read1(&mut self.rd, h, b);
+            return read1(rd, h, b);
         };
         match it {
-            ItState::Finished => -1,
+            ItState::Finished | ItState::Cram => -1,
             ItState::Rest(off) => {
                 if *off != 0 {
-                    if self.rd.seek(*off).is_err() {
+                    if rd.seek(*off).is_err() {
                         *it = ItState::Finished;
                         return -2;
                     }
                     *off = 0;
                 }
-                let r = read1(&mut self.rd, h, b);
+                let r = read1(rd, h, b);
                 if r < 0 {
                     *it = ItState::Finished;
                 }
@@ -602,17 +622,17 @@ impl InFile {
                             break;
                         }
                         if *i < 0 || off[*i as usize].1 != off[(*i + 1) as usize].0 {
-                            if self.rd.seek(off[(*i + 1) as usize].0).is_err() {
+                            if rd.seek(off[(*i + 1) as usize].0).is_err() {
                                 ret = -2;
                                 break;
                             }
-                            *curr_off = self.rd.tell();
+                            *curr_off = rd.tell();
                         }
                         *i += 1;
                     }
-                    let r = read1(&mut self.rd, h, b);
+                    let r = read1(rd, h, b);
                     if r >= 0 {
-                        *curr_off = self.rd.tell();
+                        *curr_off = rd.tell();
                         if b.tid != *tid || b.pos >= *end {
                             ret = -1;
                             break;
@@ -1513,21 +1533,25 @@ fn run(
     let mut i = 0;
     while i < files.len() {
         let fname = files[i].clone();
-        let src = match open_src(&fname) {
-            Ok(s) => s,
-            Err(e) => {
+        // sam_open, CRAM_OPT_DECODE_MD 1, hts_set_fai_filename(-f), sam_hdr_read
+        let (mut rd, mut h) = match crate::view::open_bam_or_cram(&fname, 0, fai_fname.as_deref()) {
+            Ok(x) => x,
+            Err((0, e)) => {
                 eprintln!("[mpileup] failed to open {fname}: {e}");
                 return 1;
             }
-        };
-        let mut rd = Bgzf::new(src, 0);
-        let mut h = match Header::read(&mut rd) {
-            Ok(h) => h,
+            Err((2, _)) => {
+                eprintln!("[mpileup] failed to process {}: No such file or directory", fai_fname.as_deref().unwrap_or(""));
+                return 1;
+            }
             Err(_) => {
                 eprintln!("[mpileup] fail to read the header of {fname}");
                 return 1;
             }
         };
+        if let Rd::Cram(c) = &mut rd {
+            c.decode_md = 1;
+        }
         let text = h.text_cstr().to_vec();
         let bam_id = bsmpl.add_bam(&text, &fname);
         if bam_id < 0 {
@@ -1537,17 +1561,28 @@ fn run(
         let mut f = InFile { rd, it: None, idx: None };
         if let Some(r) = &regs {
             if nregs > 0 {
-                let Some(idx) = Index::load_for(&fname) else {
-                    eprintln!("[mpileup] fail to load index for {fname}");
-                    return 1;
-                };
                 let (seq, b, e) = &r[0];
                 let hq = hdr.as_mut().unwrap_or(&mut h);
-                match open_region(&idx, hq, seq, *b, *e, &fname) {
-                    Ok(it) => f.it = Some(it),
-                    Err(code) => return code,
+                if let Rd::Cram(c) = &mut f.rd {
+                    if !c.load_index(&fname, None) {
+                        eprintln!("[mpileup] fail to load index for {fname}");
+                        return 1;
+                    }
+                    match open_region_cram(c, hq, seq, *b, *e, &fname) {
+                        Ok(it) => f.it = Some(it),
+                        Err(code) => return code,
+                    }
+                } else {
+                    let Some(idx) = Index::load_for(&fname) else {
+                        eprintln!("[mpileup] fail to load index for {fname}");
+                        return 1;
+                    };
+                    match open_region(&idx, hq, seq, *b, *e, &fname) {
+                        Ok(it) => f.it = Some(it),
+                        Err(code) => return code,
+                    }
+                    f.idx = Some(idx);
                 }
-                f.idx = Some(idx);
             }
         }
         infiles.push(f);
@@ -1779,6 +1814,14 @@ fn run(
                 if ireg > 0 {
                     for fi in 0..nfiles {
                         let fname = inputs.bsmpl.files[inputs.bam_ids[fi]].fname.clone();
+                        if let Rd::Cram(c) = &mut inputs.files[fi].rd {
+                            match open_region_cram(c, &mut inputs.hdr, seq, *beg, *end, &fname) {
+                                Ok(it) => inputs.files[fi].it = Some(it),
+                                Err(code) => return code,
+                            }
+                            ctx.mplp.reset();
+                            continue;
+                        }
                         let idx = inputs.files[fi].idx.take().unwrap();
                         match open_region(&idx, &mut inputs.hdr, seq, *beg, *end, &fname) {
                             Ok(it) => inputs.files[fi].it = Some(it),
@@ -1808,6 +1851,22 @@ fn run(
         }
     }
     0
+}
+
+/// open_region over a CRAM (sam_itr_querys -> cram_itr_query).
+fn open_region_cram(c: &mut crate::cram::CramReader, h: &mut Header, seq: &[u8], beg: u32, end: u32, fname: &str) -> Result<ItState, i32> {
+    let reg = format!("{}:{}-{}", String::from_utf8_lossy(seq), beg as u64 + 1, end as u64 + 1);
+    match crate::view::cram_query(c, h, reg.as_bytes()) {
+        Some(true) => return Ok(ItState::Cram),
+        Some(false) => return Ok(ItState::Finished),
+        None => {}
+    }
+    if crate::view::cram_query(c, h, seq).is_some() {
+        eprintln!("[E::mpileup] fail to parse region '{reg}'");
+        return Err(1);
+    }
+    eprintln!("[E::mpileup] the sequence \"{}\" not found: {fname}", String::from_utf8_lossy(seq));
+    Err(1)
 }
 
 fn open_region(idx: &Index, h: &mut Header, seq: &[u8], beg: u32, end: u32, fname: &str) -> Result<ItState, i32> {

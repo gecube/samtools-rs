@@ -37,7 +37,7 @@ impl FastqIn {
     pub fn open(path: &str) -> std::io::Result<FastqIn> {
         let (kind, compressed, src) = open_detect(path)?;
         let lines = match kind {
-            Kind::Fastq | Kind::Fasta | Kind::Empty | Kind::Other | Kind::Sam => Some(text_reader(src, compressed)?),
+            Kind::Fastq | Kind::Fasta | Kind::Empty | Kind::Other | Kind::Sam | Kind::Cram => Some(text_reader(src, compressed)?),
             Kind::Bam => None,
         };
         Ok(FastqIn {
