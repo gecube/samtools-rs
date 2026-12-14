@@ -62,6 +62,14 @@ impl AlnIn {
         }
     }
 
+    /// What setting a thread pool (or hts_set_threads) on the input does for a CRAM: decoding on `n` threads with a
+    /// results queue of `qsize` (BAM and SAM inputs get their threads when opened).
+    pub fn set_cram_threads(&mut self, n: usize, qsize: usize) {
+        if let AlnIn::Cram(c) = self {
+            c.set_threads(n, qsize);
+        }
+    }
+
     /// sam_hdr_read.
     pub fn read_header(&mut self) -> Result<Header, ()> {
         match self {

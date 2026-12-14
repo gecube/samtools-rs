@@ -27,6 +27,7 @@ mod samfmt;
 mod samin;
 mod sort;
 mod textin;
+mod tpool;
 mod vcf;
 mod view;
 

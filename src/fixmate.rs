@@ -464,6 +464,9 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    if nthreads > 0 {
+        rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
+    }
     // wmode "wb" (+"0" with -u), then sam_open_mode by extension; .bam/.sam overwrite the level digit.
     let ext = ext_is_bam(&fn_out);
     let bam = out_fmt.unwrap_or(ext != Some(false));

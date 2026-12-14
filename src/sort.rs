@@ -422,6 +422,10 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    // bam_sort_core_ext: a pool of n_threads on the input when n_threads > 1.
+    if n_threads > 1 {
+        rd.set_cram_threads(n_threads, crate::cram::qsize_pool(n_threads));
+    }
     let nref = h.names.len() as u32;
     // Temporary file prefix (bam_sort): -T, else <out>.tmp or "." for stdout; a directory gets
     // samtools.<pid>.<rand>.tmp inside it.

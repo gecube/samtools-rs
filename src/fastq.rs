@@ -577,6 +577,10 @@ pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    // bam2fq_mainloop's pool: qsize nthreads*2.
+    if o.nthreads > 0 {
+        rd.set_cram_threads(o.nthreads, o.nthreads * 2);
+    }
     let mut st = State { fpse: None, fpr: [0; 3], fpi: [None, None], outs: Vec::new() };
     let fail_open = |what: String| {
         eprintln!("samtools bam2fq: {what}");

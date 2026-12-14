@@ -142,6 +142,10 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
         }
     };
     if let Rd::Cram(c) = &mut rd {
+        // hts_set_threads (CRAM_OPT_NTHREADS), then the required fields.
+        if nthreads > 0 {
+            c.set_threads(nthreads, crate::cram::qsize_nthreads(nthreads));
+        }
         c.set_required_fields(crate::cram::SAM_FLAG | crate::cram::SAM_MAPQ | crate::cram::SAM_RNEXT);
         c.decode_md = 0;
     }
@@ -296,7 +300,10 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
     let rd = match rd0 {
         Rd::Bam(r) => r,
         Rd::Cram(mut c) => {
-            // Not BAM: straight to slow_idxstats on the open file.
+            // Not BAM: straight to slow_idxstats on the open file (with hts_set_threads's decoding threads).
+            if nthreads > 0 {
+                c.set_threads(nthreads, crate::cram::qsize_nthreads(nthreads));
+            }
             c.set_required_fields(crate::cram::SAM_RNAME | crate::cram::SAM_FLAG);
             let mut rd = Rd::Cram(c);
             return match slow_idxstats(&mut rd, &h) {
@@ -507,6 +514,9 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
         // sam_index_build3 -> cram_index_build: the .crai is created first, so it is left behind on failure too.
         let Ok(src) = open_src(fname) else { return -2 };
         let Ok(mut c) = crate::cram::CramReader::open(src, fname) else { return -2 };
+        if nthreads > 0 {
+            c.set_threads(nthreads, crate::cram::qsize_nthreads(nthreads));
+        }
         let out = match fn_idx {
             Some(p) => p.to_string(),
             None => format!("{fname}.crai"),

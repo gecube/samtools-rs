@@ -294,6 +294,9 @@ fn bamshuf(
     reference: Option<&str>,
 ) -> Result<(), ()> {
     let mut rd = AlnIn::open_ref(fn_in, nthreads, reference).map_err(|_| eprintln!("samtools collate: Cannot open input file \"{fn_in}\": No such file or directory"))?;
+    if nthreads > 0 {
+        rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
+    }
     let mut h = rd.read_header().map_err(|_| eprintln!("Couldn't read header for '{fn_in}'"))?;
     {
         let hr = h.hrecs_mut().map_err(|_| eprintln!("samtools collate: failed to update HD line"))?;

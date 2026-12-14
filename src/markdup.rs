@@ -1300,6 +1300,9 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    if nthreads > 0 {
+        rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
+    }
     // wmode "w"[0]"b", the last letter replaced by the extension's: .sam gives SAM, anything else BAM.
     let ext = crate::alnout::ext_is_bam(&fn_out);
     let bam = out_fmt.unwrap_or(ext != Some(false));

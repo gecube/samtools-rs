@@ -1,7 +1,13 @@
 //! CRAM input (htslib 1.25's cram/ and htscodecs), decoded into the port's bam1_t records as sam_read1 does:
 //! cram_io.c `cram_dopen` (file definition, SAM header, refs from @SQ), cram_decode.c `cram_first_slice`,
-//! `cram_next_slice`, `cram_get_seq`, `cram_get_bam_seq` (single-threaded), cram_index.c `cram_seek_to_refpos`
-//! (CRAM_OPT_RANGE, for sam_itr_querys over a .crai) and `cram_check_EOF`.
+//! `cram_next_slice`, `cram_get_seq`, `cram_get_bam_seq`, cram_index.c `cram_seek_to_refpos` (CRAM_OPT_RANGE, for
+//! sam_itr_querys over a .crai) and `cram_check_EOF`.
+//!
+//! With threads (CRAM_OPT_NTHREADS / CRAM_OPT_THREAD_POOL, what `hts_set_threads` and `HTS_OPT_THREAD_POOL` set on
+//! an input) slices are decoded ahead on a pool as htslib does it: `cram_next_slice`'s threaded loop reads slices
+//! and dispatches them (`cram_decode_slice_mt`) until the results queue holds more than its qsize or the input queue
+//! is full (the slice is then held as `job_pending`), the workers decode them and convert every record to BAM
+//! (`bulk_cram_to_bam`), and the results come back in order; `cram_drain_rqueue` on a seek.
 
 pub mod arith;
 pub mod bz2;
@@ -15,10 +21,16 @@ pub mod refs;
 pub mod slice;
 pub mod tok3;
 
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use crate::bam::{Header, ReadErr, Record};
 use crate::hts::Src;
+use crate::tpool::Pool;
 use io::{Block, COMPRESSION_HEADER, Container, Input, ReadCont, read_container};
-use slice::{CompHdr, ContInfo, Ctx, Slice};
+use slice::{CompHdr, ContInfo, Ctx, Packed, Slice};
 
 pub use slice::{ALL_FIELDS, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_RNAME, SAM_RNEXT, SAM_SEQ};
 
@@ -33,11 +45,120 @@ struct Range {
 /// A container being read: its header, compression header and slice counters.
 struct Cont {
     c: Container,
-    comp: Option<CompHdr>,
+    comp: Option<Arc<CompHdr>>,
     curr_slice: i32,
     curr_slice_mt: i32,
     max_slice: i32,
     unsorted: bool,
+}
+
+/// A container of the threaded reader. fd->ctr (being consumed) and fd->ctr_mt (being read ahead) may be the same
+/// one, compared by identity as the C compares the pointers; only the main thread touches it.
+struct MtCont {
+    c: Container,
+    comp: Option<Arc<CompHdr>>,
+    curr_slice: Cell<i32>,
+    curr_slice_mt: Cell<i32>,
+    max_slice: i32,
+}
+
+type CRef = Rc<MtCont>;
+
+fn same(a: &Option<CRef>, b: &CRef) -> bool {
+    a.as_ref().is_some_and(|a| Rc::ptr_eq(a, b))
+}
+
+/// What the decoding threads read: the file's header data, fixed once the reference is set.
+struct Env {
+    major: u8,
+    ref_lens: Vec<i64>,
+    ref_names: Vec<Vec<u8>>,
+    rg_names: Vec<Vec<u8>>,
+    refs: Arc<refs::Refs>,
+    prefix: Vec<u8>,
+}
+
+/// cram_decode_job
+struct Job {
+    env: Arc<Env>,
+    comp: Arc<CompHdr>,
+    ref_seq_start: i64,
+    s: Slice,
+    rf: u32,
+    range_refid: i32,
+    bams: Packed,
+}
+
+/// A decoded slice with its records as BAM (s->bl), or a failure (j->exit_code).
+struct Done {
+    s: Slice,
+    bams: Packed,
+    ok: bool,
+}
+
+thread_local! {
+    /// Each decoding thread's scratch record for bulk_cram_to_bam.
+    static TMP: std::cell::RefCell<Record> = std::cell::RefCell::new(Record::default());
+}
+
+/// cram_decode_slice_thread: cram_decode_slice, then bulk_cram_to_bam.
+fn decode_job(j: Job) -> Done {
+    let Job { env, comp, ref_seq_start, mut s, rf, range_refid, mut bams } = j;
+    let mut unsorted = false;
+    let mut c_unsorted = false;
+    let mut ctx = Ctx {
+        major: env.major,
+        required_fields: rf,
+        ref_lens: &env.ref_lens,
+        ref_names: &env.ref_names,
+        rg_names: &env.rg_names,
+        refs: &env.refs,
+        range_refid,
+        unsorted: &mut unsorted,
+        ignore_md5: false,
+    };
+    let mut ci = ContInfo { comp: &comp, ref_seq_start, unsorted: &mut c_unsorted };
+    let ok = s.decode(&mut ctx, &mut ci).is_ok()
+        && TMP.with(|t| s.bulk_to_bam(rf, &env.prefix, &env.rg_names, &mut bams, &mut t.borrow_mut()).is_ok());
+    // Only a range query reads the records' positions again (cram_get_seq).
+    s.release_buffers(range_refid == -2);
+    Done { s, bams, ok }
+}
+
+/// The threaded reader's state (fd->pool, fd->rqueue, fd->ctr_mt, fd->job_pending, fd->bl).
+struct Mt {
+    pool: Pool<Job, Done>,
+    /// The results queue's size: nthreads*2 (hts_set_threads) or the pool size*1.3+1 (a shared pool).
+    qsize: usize,
+    /// The container of each job in flight, in dispatch order.
+    inflight: VecDeque<CRef>,
+    ctr: Option<CRef>,
+    ctr_mt: Option<CRef>,
+    pending: Option<(CRef, Slice)>,
+    /// The current slice's records, and spare buffers for the next ones.
+    bams: Packed,
+    free: Vec<Packed>,
+    env: Option<Arc<Env>>,
+}
+
+impl Mt {
+    /// Keeps a few spare record buffers (fd->bl), enough for the slices a full queue holds; more are dropped.
+    fn recycle(&mut self, mut l: Packed) {
+        if self.free.len() < self.qsize + 2 {
+            l.clear();
+            self.free.push(l);
+        }
+    }
+}
+
+/// The results queue size htslib gives a CRAM decoder: `hts_set_threads(fp, n)` (CRAM_OPT_NTHREADS) makes it n*2,
+/// a shared pool (HTS_OPT_THREAD_POOL with qsize 0) n*1.3+1.
+pub fn qsize_nthreads(n: usize) -> usize {
+    n * 2
+}
+
+pub fn qsize_pool(n: usize) -> usize {
+    (n as f64 * 1.3 + 1.0) as usize
 }
 
 pub struct CramReader {
@@ -49,7 +170,9 @@ pub struct CramReader {
     ref_names: Vec<Vec<u8>>,
     ref_lens: Vec<i64>,
     rg_names: Vec<Vec<u8>>,
-    refs: refs::Refs,
+    refs: Arc<refs::Refs>,
+    /// (ref id, .fai length) where an @SQ LN differs from the reference's own (sanitise_SQ_lines).
+    ln_fix: Vec<(usize, i64)>,
     prefix: Vec<u8>,
     required_fields: u32,
     pub decode_md: i32,
@@ -62,6 +185,7 @@ pub struct CramReader {
     empty_container: bool,
     unsorted: bool,
     index: Option<index::Crai>,
+    mt: Option<Box<Mt>>,
 }
 
 /// Peeks at a stream: is it CRAM (hts_detect_format's "CRAM" magic with a version byte)?
@@ -113,7 +237,8 @@ impl CramReader {
             major,
             minor,
             hdr_text,
-            refs: refs::Refs::new(ref_names.clone(), m5, ur),
+            refs: Arc::new(refs::Refs::new(ref_names.clone(), m5, ur)),
+            ln_fix: Vec::new(),
             ref_names,
             ref_lens,
             rg_names,
@@ -129,13 +254,32 @@ impl CramReader {
             empty_container: false,
             unsorted: false,
             index: None,
+            mt: None,
         })
+    }
+
+    /// CRAM_OPT_NTHREADS / CRAM_OPT_THREAD_POOL: decode on `n` threads (none for 0) with a results queue of `qsize`.
+    pub fn set_threads(&mut self, n: usize, qsize: usize) {
+        if n == 0 || self.mt.is_some() {
+            return;
+        }
+        self.mt = Some(Box::new(Mt {
+            pool: Pool::new(n, decode_job),
+            qsize,
+            inflight: VecDeque::new(),
+            ctr: None,
+            ctr_mt: None,
+            pending: None,
+            bams: Packed::default(),
+            free: Vec::new(),
+            env: None,
+        }));
     }
 
     /// sam_hdr_read: the header with its targets.
     pub fn header(&self) -> Header {
         let mut lens: Vec<u32> = self.ref_lens.iter().map(|&l| if l < u32::MAX as i64 { l as u32 } else { u32::MAX }).collect();
-        for &(i, l) in &self.refs.ln_fix {
+        for &(i, l) in &self.ln_fix {
             lens[i] = l as u32;
         }
         Header { text: self.hdr_text.clone(), names: self.ref_names.clone(), lens, hrecs: None }
@@ -145,6 +289,9 @@ impl CramReader {
     pub fn set_reference(&mut self, path: &str) -> Result<(), ()> {
         let r = self.refs.set_reference(path);
         self.sanitise_sq();
+        if let Some(m) = &mut self.mt {
+            m.env = None;
+        }
         r
     }
 
@@ -160,7 +307,7 @@ impl CramReader {
                     l as i32
                 );
                 self.ref_lens[i] = l;
-                self.refs.ln_fix.push((i, l));
+                self.ln_fix.push((i, l));
             }
         }
     }
@@ -191,7 +338,7 @@ impl CramReader {
         }
         match slice::decode_comp_hdr(&mut b, self.major) {
             Some(h) => {
-                c.comp = Some(h);
+                c.comp = Some(Arc::new(h));
                 true
             }
             None => false,
@@ -212,6 +359,7 @@ impl CramReader {
                     || (self.range.refid >= 0 && c.c.ref_seq_id == self.range.refid && c.c.ref_seq_start + c.c.ref_seq_span - 1 < self.range.start))
             {
                 self.ooc = false;
+                self.drain();
                 if !self.inp.skip(c.c.length as i64) {
                     return None;
                 }
@@ -235,6 +383,9 @@ impl CramReader {
 
     /// cram_next_slice (no thread pool): Ok(true) with self.slice set, Ok(false) at the end, Err on failure.
     fn next_slice(&mut self) -> Result<bool, ()> {
+        if self.mt.is_some() {
+            return self.next_slice_mt();
+        }
         if self.ctr.is_none() {
             match self.first_slice() {
                 Some(c) => self.ctr = Some(c),
@@ -323,7 +474,7 @@ impl CramReader {
                 ref_lens: &self.ref_lens,
                 ref_names: &self.ref_names,
                 rg_names: &self.rg_names,
-                refs: &mut self.refs,
+                refs: &self.refs,
                 range_refid: self.range.refid,
                 unsorted: &mut self.unsorted,
                 ignore_md5: false,
@@ -341,10 +492,239 @@ impl CramReader {
         Ok(false)
     }
 
+    /// fd->ctr != NULL
+    fn have_ctr(&self) -> bool {
+        match &self.mt {
+            Some(m) => m.ctr.is_some(),
+            None => self.ctr.is_some(),
+        }
+    }
+
+    /// cram_free_slice of the current slice; with threads its BAM list goes back to fd->bl.
+    fn drop_slice(&mut self) {
+        self.slice = None;
+        if let Some(m) = &mut self.mt {
+            let l = std::mem::take(&mut m.bams);
+            m.recycle(l);
+        }
+    }
+
+    /// cram_drain_rqueue: waits for the decode jobs in flight and drops them, the pending one too; their containers
+    /// stop being fd->ctr / fd->ctr_mt.
+    fn drain(&mut self) {
+        let Some(m) = &mut self.mt else { return };
+        let mut lc: Option<CRef> = None;
+        let forget = |m: &mut Mt, c: CRef, lc: &mut Option<CRef>| {
+            if !same(lc, &c) {
+                if let Some(l) = lc.take() {
+                    if same(&m.ctr, &l) {
+                        m.ctr = None;
+                    }
+                    if same(&m.ctr_mt, &l) {
+                        m.ctr_mt = None;
+                    }
+                }
+                *lc = Some(c);
+            }
+        };
+        while let Some(d) = m.pool.next_result_wait() {
+            let c = m.inflight.pop_front().unwrap();
+            m.recycle(d.bams);
+            forget(m, c, &mut lc);
+        }
+        if let Some((c, _)) = m.pending.take() {
+            forget(m, c, &mut lc);
+        }
+        if let Some(l) = lc {
+            if same(&m.ctr, &l) {
+                m.ctr = None;
+            }
+            if same(&m.ctr_mt, &l) {
+                m.ctr_mt = None;
+            }
+        }
+    }
+
+    /// The header data the decoding threads share, made when the first slice is dispatched.
+    fn env(&mut self) -> Arc<Env> {
+        let m = self.mt.as_mut().unwrap();
+        if let Some(e) = &m.env {
+            return e.clone();
+        }
+        let e = Arc::new(Env {
+            major: self.major,
+            ref_lens: self.ref_lens.clone(),
+            ref_names: self.ref_names.clone(),
+            rg_names: self.rg_names.clone(),
+            refs: self.refs.clone(),
+            prefix: self.prefix.clone(),
+        });
+        m.env = Some(e.clone());
+        e
+    }
+
+    /// cram_next_slice with a thread pool: reads slices ahead and dispatches them until the queue is full, then takes
+    /// the next decoded one. Ok(true) with self.slice set, Ok(false) at the end, Err on failure.
+    fn next_slice_mt(&mut self) -> Result<bool, ()> {
+        let mut c_curr: Option<CRef> = match &self.mt.as_ref().unwrap().ctr {
+            Some(c) => Some(c.clone()),
+            None => {
+                let Some(c) = self.first_slice() else { return Ok(false) };
+                let max_slice = c.max_slice;
+                let cr = Rc::new(MtCont { c: c.c, comp: c.comp, curr_slice: Cell::new(0), curr_slice_mt: Cell::new(0), max_slice });
+                self.mt.as_mut().unwrap().ctr = Some(cr.clone());
+                Some(cr)
+            }
+        };
+        // Discard the previous slice, and the container too once all its slices are consumed.
+        self.drop_slice();
+        let m = self.mt.as_mut().unwrap();
+        if let Some(cc) = &c_curr
+            && cc.curr_slice.get() == cc.max_slice
+        {
+            if same(&m.ctr, cc) {
+                m.ctr = None;
+            }
+            if same(&m.ctr_mt, cc) {
+                m.ctr_mt = None;
+            }
+            c_curr = None;
+        }
+        if m.ctr_mt.is_none() {
+            m.ctr_mt = c_curr.clone();
+        }
+        loop {
+            let mut c_next = self.mt.as_ref().unwrap().ctr_mt.clone();
+            let mut s_next: Option<Slice> = None;
+            if let Some((c, sl)) = self.mt.as_mut().unwrap().pending.take() {
+                c_next = Some(c);
+                s_next = Some(sl);
+            } else if !self.ooc {
+                let mut c = loop {
+                    // empty_container:
+                    if let Some(c) = &c_next
+                        && c.curr_slice_mt.get() != c.max_slice
+                    {
+                        if c.c.num_records != 0 {
+                            break Some(c.clone());
+                        }
+                        let m = self.mt.as_mut().unwrap();
+                        if same(&m.ctr, c) {
+                            m.ctr = None;
+                        }
+                        if same(&c_curr, c) {
+                            c_curr = None;
+                        }
+                        if same(&m.ctr_mt, c) {
+                            m.ctr_mt = None;
+                        }
+                        c_next = None;
+                        continue;
+                    }
+                    // A new container.
+                    let mut cont = loop {
+                        match self.read_cont() {
+                            None => {
+                                self.ooc = true;
+                                break None;
+                            }
+                            Some(c) if c.c.length != 0 => break Some(c),
+                            Some(_) => {}
+                        }
+                    };
+                    let Some(cont) = cont.take() else { break None };
+                    if self.range.refid != -2 && cont.c.ref_seq_id != -2 {
+                        if cont.c.ref_seq_id != self.range.refid
+                            || (self.range.refid != -1 && cont.c.ref_seq_start > self.range.end)
+                        {
+                            self.mt.as_mut().unwrap().ctr_mt = None;
+                            self.ooc = true;
+                            break None;
+                        }
+                        if self.range.refid != -1 && cont.c.ref_seq_start + cont.c.ref_seq_span - 1 < self.range.start {
+                            self.ooc = false;
+                            if !self.inp.skip(cont.c.length as i64) {
+                                return Err(());
+                            }
+                            c_next = self.mt.as_ref().unwrap().ctr_mt.clone();
+                            continue;
+                        }
+                    }
+                    let mut cont = cont;
+                    if !self.read_comp(&mut cont) {
+                        return Err(());
+                    }
+                    let max_slice = cont.max_slice;
+                    let cr = Rc::new(MtCont { c: cont.c, comp: cont.comp, curr_slice: Cell::new(0), curr_slice_mt: Cell::new(0), max_slice });
+                    self.mt.as_mut().unwrap().ctr_mt = Some(cr.clone());
+                    c_next = Some(cr);
+                };
+                let Some(c) = c.take() else { break };
+                let mut sl = slice::read_slice(&mut self.inp, self.major, self.decode_md).ok_or(())?;
+                c.curr_slice_mt.set(c.curr_slice_mt.get() + 1);
+                sl.slice_num = c.curr_slice_mt.get();
+                sl.curr_rec = 0;
+                sl.max_rec = sl.hdr.num_records.max(0) as usize;
+                if self.range.refid != -2 && sl.hdr.ref_seq_id != -2 {
+                    if sl.hdr.ref_seq_id != self.range.refid || (self.range.refid != -1 && sl.hdr.ref_seq_start > self.range.end) {
+                        self.ooc = true;
+                        break;
+                    }
+                    if self.range.refid != -1 && sl.hdr.ref_seq_start + sl.hdr.ref_seq_span - 1 < self.range.start {
+                        continue;
+                    }
+                }
+                c_next = Some(c);
+                s_next = Some(sl);
+            }
+            let (Some(c), Some(sl)) = (c_next, s_next) else { break };
+            // cram_decode_slice_mt: a non-blocking dispatch fails while the input queue holds qsize jobs.
+            let env = self.env();
+            let rf = self.required_fields;
+            let range_refid = self.range.refid;
+            let m = self.mt.as_mut().unwrap();
+            if m.pool.size() != 0 && m.pool.n_input() >= m.qsize {
+                m.pending = Some((c, sl));
+                break;
+            }
+            let comp = c.comp.clone().unwrap();
+            let bams = m.free.pop().unwrap_or_default();
+            m.pool.dispatch(Job { env, comp, ref_seq_start: c.c.ref_seq_start, s: sl, rf, range_refid, bams });
+            m.inflight.push_back(c);
+            // Read on while the results queue holds no more than qsize.
+            if m.pool.n_output() > m.qsize {
+                break;
+            }
+        }
+        let m = self.mt.as_mut().unwrap();
+        if self.ooc && m.pool.is_empty() {
+            self.eof = 1;
+            return Ok(false);
+        }
+        let Some(d) = m.pool.next_result_wait() else {
+            eprintln!("[E::cram_next_slice] Call to hts_tpool_next_result failed");
+            return Err(());
+        };
+        let c = m.inflight.pop_front().unwrap();
+        if !d.ok {
+            eprintln!("[E::cram_next_slice] Slice decode failure");
+            m.recycle(d.bams);
+            self.eof = 0;
+            return Err(());
+        }
+        c.curr_slice.set(d.s.slice_num);
+        m.ctr = Some(c);
+        m.bams = d.bams;
+        let mut sl = d.s;
+        sl.curr_rec = 0;
+        self.slice = Some(sl);
+        Ok(true)
+    }
+
     /// cram_get_seq: the next record's index in the current slice.
     fn get_seq(&mut self) -> Result<Option<usize>, ()> {
         loop {
-            let have = matches!(&self.slice, Some(s) if s.curr_rec < s.max_rec) && self.ctr.is_some();
+            let have = matches!(&self.slice, Some(s) if s.curr_rec < s.max_rec) && self.have_ctr();
             if !have {
                 // fd->eof is what cram_next_slice and cram_read_container left: 1 at the end, 0 on a failure.
                 if !self.next_slice()? {
@@ -366,12 +746,12 @@ impl CramReader {
                 }
                 if cr.ref_id != r.refid {
                     self.eof = 1;
-                    self.slice = None;
+                    self.drop_slice();
                     return Ok(None);
                 }
                 if r.refid != -1 && cr.apos > r.end {
                     self.eof = 1;
-                    self.slice = None;
+                    self.drop_slice();
                     return Ok(None);
                 }
                 if r.refid != -1 && cr.aend < r.start {
@@ -388,6 +768,11 @@ impl CramReader {
     pub fn read(&mut self, b: &mut Record) -> Result<bool, ReadErr> {
         match self.get_seq() {
             Ok(Some(i)) => {
+                if let Some(m) = &self.mt {
+                    // cram_get_bam_seq with s->bl: the record converted on the decoding thread.
+                    m.bams.get(i, b);
+                    return Ok(true);
+                }
                 let s = self.slice.as_mut().unwrap();
                 if s.to_bam(i, self.required_fields, &self.prefix, &self.rg_names, b).is_err() {
                     return if self.eof != 0 { Ok(false) } else { Err(ReadErr::Invalid) };
@@ -455,6 +840,7 @@ impl CramReader {
             return Ok(false);
         };
         self.ooc = false;
+        self.drain();
         if !self.inp.seek(e.offset as u64) {
             self.range = r;
             return Err(());
@@ -466,9 +852,13 @@ impl CramReader {
         } else if r.refid == -3 || r.refid == -4 {
             self.range.refid = -2;
         }
-        if self.ctr.is_some() {
+        if self.have_ctr() {
             self.ctr = None;
-            self.slice = None;
+            if let Some(m) = &mut self.mt {
+                m.ctr = None;
+                m.ctr_mt = None;
+            }
+            self.drop_slice();
             self.ooc = false;
             self.eof = 0;
         }
@@ -523,7 +913,7 @@ impl CramReader {
                 break;
             }
             match slice::decode_comp_hdr(&mut b, self.major) {
-                Some(h) => c.comp = Some(h),
+                Some(h) => c.comp = Some(Arc::new(h)),
                 None => {
                     ret = -1;
                     break;
@@ -570,7 +960,7 @@ impl CramReader {
                         ref_lens: &self.ref_lens,
                         ref_names: &self.ref_names,
                         rg_names: &self.rg_names,
-                        refs: &mut self.refs,
+                        refs: &self.refs,
                         range_refid: self.range.refid,
                         unsorted: &mut self.unsorted,
                         ignore_md5: false,
@@ -579,6 +969,16 @@ impl CramReader {
                     if s.decode(&mut ctx, &mut ci).is_err() {
                         ret = -1;
                         break 'outer;
+                    }
+                    // With a thread pool cram_decode_slice also converts the records (bulk_cram_to_bam).
+                    if let Some(m) = &mut self.mt {
+                        let mut bams = m.free.pop().unwrap_or_default();
+                        let r = s.bulk_to_bam(self.required_fields, &self.prefix, &self.rg_names, &mut bams, &mut Record::default());
+                        m.free.push(bams);
+                        if r.is_err() {
+                            ret = -1;
+                            break 'outer;
+                        }
                     }
                     let mut rf_ref: i32 = -2;
                     let mut ref_start: i64 = 0;

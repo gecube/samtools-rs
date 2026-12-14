@@ -1,11 +1,13 @@
 //! The reference sequences a CRAM decodes against (cram_io.c refs_t): `cram_load_reference` / `refs_load_fai`
 //! for an explicit reference (-T, --reference, `reference=`), and for the others `cram_populate_ref`'s order:
-//! the @SQ M5 in REF_CACHE, then in the REF_PATH directories, then the @SQ UR local file (`refs2id`,
+//! the @SQ M5 in REF_CACHE, then in the REF_PATH directories, then the @SQ UR file (`refs2id`,
 //! `cram_get_ref`, `load_ref_portion`'s upper-casing).
 //!
 //! Unlike htslib, this never reads a URL (REF_PATH http/https/ftp entries are skipped) and never writes REF_CACHE.
+//! The decoding threads share it: what `cram_get_ref` does under fd->ref_lock and refs->lock is done here under
+//! one mutex.
 
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::faidx::{Reference, fai_load};
 
@@ -16,27 +18,34 @@ enum Slot {
     /// A sequence of a loaded .fai reference, under the same name.
     Fasta { fa: usize, len: i64 },
     /// A whole sequence read by its M5 (REF_CACHE or REF_PATH).
-    Raw { data: Rc<Vec<u8>> },
+    Raw { data: Arc<Vec<u8>> },
 }
 
-pub struct Refs {
-    names: Vec<Vec<u8>>,
+struct Inner {
     m5: Vec<Option<Vec<u8>>>,
     ur: Vec<Option<Vec<u8>>>,
     slots: Vec<Slot>,
     fastas: Vec<Reference>,
     /// The last sequences used, so slice after slice does not reload them.
-    cache: Vec<(i32, Rc<Vec<u8>>)>,
+    cache: Vec<(i32, Arc<Vec<u8>>)>,
     ref_fn: Option<String>,
-    /// (ref id, .fai length) where an @SQ LN differs from the reference's own (sanitise_SQ_lines).
-    pub ln_fix: Vec<(usize, i64)>,
+}
+
+pub struct Refs {
+    names: Vec<Vec<u8>>,
+    inner: Mutex<Inner>,
 }
 
 impl Refs {
     /// refs_from_header: one entry per @SQ, with its M5 and UR.
     pub fn new(names: Vec<Vec<u8>>, m5: Vec<Option<Vec<u8>>>, ur: Vec<Option<Vec<u8>>>) -> Refs {
         let n = names.len();
-        Refs { names, m5, ur, slots: vec![Slot::Unknown; n], fastas: Vec::new(), cache: Vec::new(), ref_fn: None, ln_fix: Vec::new() }
+        let inner = Inner { m5, ur, slots: vec![Slot::Unknown; n], fastas: Vec::new(), cache: Vec::new(), ref_fn: None };
+        Refs { names, inner: Mutex::new(inner) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn nref(&self) -> usize {
@@ -49,6 +58,29 @@ impl Refs {
 
     /// fd->refs->ref_id[id]->length: 0 until the sequence's source is known.
     pub fn length(&self, id: i32) -> i64 {
+        self.lock().length(id)
+    }
+
+    /// cram_load_reference(fd, fn) for an explicit reference.
+    pub fn set_reference(&self, path: &str) -> Result<(), ()> {
+        let mut inner = self.lock();
+        let r = inner.load_fai(&self.names, path, true);
+        inner.ref_fn = Some(path.to_string());
+        r
+    }
+
+    /// cram_get_ref(fd, id, 1, 0): the whole sequence (None with htslib's warnings when it cannot be had).
+    pub fn get(&self, id: i32) -> Option<Arc<Vec<u8>>> {
+        if id < 0 || id as usize >= self.names.len() {
+            eprintln!("[E::cram_get_ref] No reference found for id {id}");
+            return None;
+        }
+        self.lock().get(&self.names, id)
+    }
+}
+
+impl Inner {
+    fn length(&self, id: i32) -> i64 {
         match self.slots.get(id as usize) {
             Some(Slot::Fasta { len, .. }) => *len,
             Some(Slot::Raw { data }) => data.len() as i64,
@@ -58,7 +90,7 @@ impl Refs {
 
     /// refs_load_fai + refs2id: the sequences of `path` (a FASTA, or its .fai) back the header's names that
     /// have no source yet. Err when the reference cannot be opened.
-    pub fn load_fai(&mut self, path: &str, is_err: bool) -> Result<(), ()> {
+    fn load_fai(&mut self, names: &[Vec<u8>], path: &str, is_err: bool) -> Result<(), ()> {
         let fa_path = path.strip_suffix(".fai").filter(|_| path.len() > 4).unwrap_or(path);
         let Some(r) = fai_load(fa_path) else {
             eprintln!("[E::refs_load_fai] Failed to open reference file '{fa_path}'");
@@ -71,7 +103,7 @@ impl Refs {
         self.fastas.push(r);
         let fa = self.fastas.len() - 1;
         for (name, len) in ents {
-            if let Some(i) = self.names.iter().position(|n| *n == name)
+            if let Some(i) = names.iter().position(|n| *n == name)
                 && matches!(self.slots[i], Slot::Unknown)
             {
                 self.slots[i] = Slot::Fasta { fa, len: len as i64 };
@@ -80,15 +112,8 @@ impl Refs {
         Ok(())
     }
 
-    /// cram_load_reference(fd, fn) for an explicit reference.
-    pub fn set_reference(&mut self, path: &str) -> Result<(), ()> {
-        let r = self.load_fai(path, true);
-        self.ref_fn = Some(path.to_string());
-        r
-    }
-
     /// cram_populate_ref: M5 in REF_CACHE, then REF_PATH, then the UR file.
-    fn populate(&mut self, id: usize) -> Result<(), ()> {
+    fn populate(&mut self, names: &[Vec<u8>], id: usize) -> Result<(), ()> {
         if let Some(m5) = self.m5[id].clone() {
             let m5s = String::from_utf8_lossy(&m5).into_owned();
             if let Ok(cache) = std::env::var("REF_CACHE")
@@ -98,7 +123,7 @@ impl Refs {
                 && let Some(d) = read_whole(&p)
             {
                 // cram_ref_load -> load_ref_portion: upper-cased
-                self.slots[id] = Slot::Raw { data: Rc::new(d.to_ascii_uppercase()) };
+                self.slots[id] = Slot::Raw { data: Arc::new(d.to_ascii_uppercase()) };
                 return Ok(());
             }
             let path = std::env::var("REF_PATH").ok().or_else(|| std::env::var("RAWDATA").ok()).unwrap_or_default();
@@ -112,7 +137,7 @@ impl Refs {
                 if std::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false)
                     && let Some(d) = read_whole(&p)
                 {
-                    self.slots[id] = Slot::Raw { data: Rc::new(d) };
+                    self.slots[id] = Slot::Raw { data: Arc::new(d) };
                     return Ok(());
                 }
             }
@@ -124,29 +149,24 @@ impl Refs {
             return Err(());
         }
         let f = ur.strip_prefix("file:").unwrap_or(&ur).to_string();
-        self.load_fai(&f, false)?;
+        self.load_fai(names, &f, false)?;
         if matches!(self.slots[id], Slot::Unknown) {
             return Err(());
         }
         Ok(())
     }
 
-    /// cram_get_ref(fd, id, 1, 0): the whole sequence (None with htslib's warnings when it cannot be had).
-    pub fn get(&mut self, id: i32) -> Option<Rc<Vec<u8>>> {
-        if id < 0 || id as usize >= self.names.len() {
-            eprintln!("[E::cram_get_ref] No reference found for id {id}");
-            return None;
-        }
+    fn get(&mut self, names: &[Vec<u8>], id: i32) -> Option<Arc<Vec<u8>>> {
         if let Some((_, d)) = self.cache.iter().find(|(i, _)| *i == id) {
             return Some(d.clone());
         }
         let u = id as usize;
         if matches!(self.slots[u], Slot::Unknown) {
-            let name = String::from_utf8_lossy(&self.names[u]).into_owned();
+            let name = String::from_utf8_lossy(&names[u]).into_owned();
             if self.ref_fn.is_some() {
                 eprintln!("[W::cram_get_ref] Reference file given, but ref '{name}' not present");
             }
-            if self.populate(u).is_err() {
+            if self.populate(names, u).is_err() {
                 eprintln!("[W::cram_get_ref] Failed to populate reference \"{name}\"");
                 eprintln!("[W::cram_get_ref] See https://www.htslib.org/doc/reference_seqs.html for further suggestions");
                 return None;
@@ -154,9 +174,9 @@ impl Refs {
         }
         let d = match &self.slots[u] {
             Slot::Fasta { fa, .. } => {
-                let mut s = self.fastas[*fa].fetch_seq(&self.names[u])?;
+                let mut s = self.fastas[*fa].fetch_seq(&names[u])?;
                 s.make_ascii_uppercase();
-                Rc::new(s)
+                Arc::new(s)
             }
             Slot::Raw { data } => data.clone(),
             Slot::Unknown => return None,

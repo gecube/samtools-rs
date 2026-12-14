@@ -4,7 +4,7 @@
 //! cram_io.c `cram_read_slice`.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::codec::{Blocks, Codec, E_BYTE_ARRAY_LEN, E_BYTE_ARRAY_STOP, Ty, decoder_init};
 use super::io::{Block, CORE, EXTERNAL, Input, MAPPED_SLICE, UNMAPPED_SLICE, itf8_get, ltf8_get};
@@ -418,6 +418,76 @@ fn decode_slice_hdr(b: &mut Block, major: u8) -> Option<SliceHdr> {
     if errc.get() { None } else { Some(h) }
 }
 
+/// The records of a slice converted to BAM (s->bl): their core fields, and their data one after the other.
+#[derive(Default)]
+pub struct Packed {
+    cores: Vec<Core>,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct Core {
+    tid: i32,
+    pos: i64,
+    bin: u16,
+    qual: u8,
+    l_qname: u16,
+    l_extranul: u8,
+    flag: u16,
+    n_cigar: u32,
+    l_qseq: i32,
+    mtid: i32,
+    mpos: i64,
+    isize: i64,
+    end: usize,
+}
+
+impl Packed {
+    pub fn clear(&mut self) {
+        self.cores.clear();
+        self.data.clear();
+    }
+
+    fn push(&mut self, b: &Record) {
+        self.data.extend_from_slice(&b.data);
+        self.cores.push(Core {
+            tid: b.tid,
+            pos: b.pos,
+            bin: b.bin,
+            qual: b.qual,
+            l_qname: b.l_qname,
+            l_extranul: b.l_extranul,
+            flag: b.flag,
+            n_cigar: b.n_cigar,
+            l_qseq: b.l_qseq,
+            mtid: b.mtid,
+            mpos: b.mpos,
+            isize: b.isize,
+            end: self.data.len(),
+        });
+    }
+
+    /// Record i into b (cram_get_bam_seq's copy out of s->bl).
+    pub fn get(&self, i: usize, b: &mut Record) {
+        let c = &self.cores[i];
+        let start = if i == 0 { 0 } else { self.cores[i - 1].end };
+        b.tid = c.tid;
+        b.pos = c.pos;
+        b.bin = c.bin;
+        b.qual = c.qual;
+        b.l_qname = c.l_qname;
+        b.l_extranul = c.l_extranul;
+        b.flag = c.flag;
+        b.n_cigar = c.n_cigar;
+        b.l_qseq = c.l_qseq;
+        b.mtid = c.mtid;
+        b.mpos = c.mpos;
+        b.isize = c.isize;
+        b.data.clear();
+        b.data.extend_from_slice(&self.data[start..c.end]);
+    }
+}
+
 /// cram_record
 #[derive(Clone, Copy, Default)]
 pub struct CRec {
@@ -449,7 +519,7 @@ pub struct CRec {
 /// A reference sequence as the slice sees it: data[off + k] is the base at 1-based position ref_start + k.
 #[derive(Clone)]
 struct RefView {
-    data: Rc<Vec<u8>>,
+    data: Arc<Vec<u8>>,
     off: i64,
 }
 
@@ -546,7 +616,7 @@ pub struct Ctx<'a> {
     pub ref_lens: &'a [i64],
     pub ref_names: &'a [Vec<u8>],
     pub rg_names: &'a [Vec<u8>],
-    pub refs: &'a mut Refs,
+    pub refs: &'a Refs,
     pub range_refid: i32,
     pub unsorted: &'a mut bool,
     pub ignore_md5: bool,
@@ -804,7 +874,7 @@ impl Slice {
                 let Some(bi) = self.blocks.by_id(self.hdr.ref_base_id) else { return Err(()) };
                 self.blocks.b[bi].uncompress()?;
                 let b = &self.blocks.b[bi];
-                self.refv = Some(RefView { data: Rc::new(b.data[..(b.uncomp_size.max(0) as usize).min(b.data.len())].to_vec()), off: 0 });
+                self.refv = Some(RefView { data: Arc::new(b.data[..(b.uncomp_size.max(0) as usize).min(b.data.len())].to_vec()), off: 0 });
                 self.ref_start = self.hdr.ref_seq_start;
                 self.ref_end = self.hdr.ref_seq_start + self.hdr.ref_seq_span - 1;
                 if self.hdr.ref_seq_span > b.uncomp_size as i64 {
@@ -1167,12 +1237,21 @@ impl Slice {
     }
 
     /// cram_decode_seq: sequence, CIGAR, MQ, the qualities, and MD/NM.
-    fn decode_seq(&mut self, ctx: &mut Ctx, ch: &CompHdr, cr: &mut CRec, cf: i32, has_md: i64, mut has_nm: i64) -> Result<(), ()> {
+    fn decode_seq(&mut self, ctx: &mut Ctx, ch: &CompHdr, cr: &mut CRec, cf: i32, has_md: i64, has_nm: i64) -> Result<(), ()> {
+        // The reference is lent out for the record rather than cloned: decoding threads would otherwise all bump one
+        // shared reference count per record.
+        let refv = self.refv.take();
+        let r = self.decode_seq_ref(ctx, ch, cr, cf, has_md, has_nm, &refv);
+        self.refv = refv;
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_seq_ref(&mut self, ctx: &mut Ctx, ch: &CompHdr, cr: &mut CRec, cf: i32, has_md: i64, mut has_nm: i64, refv: &Option<RefView>) -> Result<(), ()> {
         let ds = self.data_series;
         let codecs = &ch.codecs;
         let cdc = |d: usize| codecs[d].as_ref().ok_or(());
         let do_md = self.decode_md != 0;
-        let refv = self.refv.clone();
         let have_ref = refv.is_some();
         let mut decode_md = have_ref && cr.ref_id >= 0 && ((do_md && has_md == 0) || has_md < 0);
         let mut decode_nm = have_ref && cr.ref_id >= 0 && ((do_md && has_nm == 0) || has_nm < 0);
@@ -1857,8 +1936,37 @@ impl Slice {
         Ok(())
     }
 
+    /// bulk_cram_to_bam: every record of the slice converted up front, as cram_decode_slice does when the file has a
+    /// thread pool (so the conversion runs on the decoding thread). The records go to `out`, packed; `tmp` is
+    /// scratch. Err when any record fails (each failure has printed its message, the others are converted all the
+    /// same).
+    pub fn bulk_to_bam(&self, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], out: &mut Packed, tmp: &mut Record) -> Result<(), ()> {
+        out.clear();
+        out.cores.reserve(self.crecs.len());
+        let mut bad = false;
+        for i in 0..self.crecs.len() {
+            bad |= self.to_bam(i, rf, prefix, rg_names, tmp).is_err();
+            out.push(tmp);
+        }
+        if bad { Err(()) } else { Ok(()) }
+    }
+
+    /// What a slice converted by bulk_to_bam no longer needs: only a range query still reads its records' positions
+    /// (crecs).
+    pub fn release_buffers(&mut self, crecs_too: bool) {
+        if crecs_too {
+            self.crecs = Vec::new();
+        }
+        self.cigar = Vec::new();
+        self.seqs = Vec::new();
+        self.quals = Vec::new();
+        self.names = Vec::new();
+        self.aux = Vec::new();
+        self.refv = None;
+    }
+
     /// cram_to_bam
-    pub fn to_bam(&mut self, rec: usize, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], b: &mut Record) -> Result<(), ()> {
+    pub fn to_bam(&self, rec: usize, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], b: &mut Record) -> Result<(), ()> {
         let cr = self.crecs[rec];
         // The name, in a buffer as cram_to_bam's name_a (BAM_MAX_QNAME_LEN + 64 bytes).
         let mut nbuf = [0u8; 254 + 64];

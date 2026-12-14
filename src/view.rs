@@ -269,6 +269,13 @@ impl Rd {
             Rd::Cram(c) => c.read(b),
         }
     }
+
+    /// A thread pool (or hts_set_threads) on a CRAM input: decoding on `n` threads, results queue `qsize`.
+    pub fn set_cram_threads(&mut self, n: usize, qsize: usize) {
+        if let Rd::Cram(c) = self {
+            c.set_threads(n, qsize);
+        }
+    }
 }
 
 /// Opens an alignment file as BAM or CRAM (sam_open + sam_hdr_read), with a CRAM's reference when given. `Err`
@@ -566,6 +573,9 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    if nthreads > 0 {
+        rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
+    }
 
     let mut out = if s.is_count {
         Out::None
