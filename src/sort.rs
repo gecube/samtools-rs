@@ -343,6 +343,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let mut no_pg = false;
     let mut nthreads = 0usize;
     let mut tmp_prefix: Option<String> = None;
+    let mut reference: Option<String> = None;
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         match c {
@@ -388,6 +389,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             }
+            1001 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
             _ => {
                 eprintln!("samtools sort: option not supported by this port");
                 return 1;
@@ -409,16 +411,12 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let n_threads = nthreads.max(1);
     let max_mem = max_mem * n_threads;
 
-    let src = match open_src(&fn_in) {
-        Ok(s) => s,
-        Err(e) => {
+    let (mut rd, mut h) = match crate::view::open_bam_or_cram(&fn_in, if n_threads > 1 { n_threads } else { 0 }, reference.as_deref()) {
+        Ok(x) => x,
+        Err((0, e)) => {
             eprintln!("samtools sort: can't open \"{fn_in}\": {e}");
             return 1;
         }
-    };
-    let mut rd = Bgzf::new(src, if n_threads > 1 { n_threads } else { 0 });
-    let mut h = match Header::read(&mut rd) {
-        Ok(h) => h,
         Err(_) => {
             eprintln!("samtools sort: failed to read header from \"{fn_in}\"");
             return 1;
@@ -456,7 +454,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     };
     loop {
         let mut b = Record::default();
-        match sam_read1(&mut rd, &h, &mut b) {
+        match rd.read(&h, &mut b) {
             Ok(true) => {}
             Ok(false) => break,
             Err(_) => {
