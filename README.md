@@ -15,7 +15,7 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 | 3 | `collate`, `fixmate`, `markdup`, `fastq`/`fasta`, `import` | 25,770 / 25,779 (9 known: [samtools#2447](https://github.com/samtools/samtools/issues/2447)) |
 | 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter` | 34,365 / 34,371 (6 known: [bcftools#2629](https://github.com/samtools/bcftools/issues/2629), [#2630](https://github.com/samtools/bcftools/issues/2630)) |
 | 5 | bcftools `mpileup`, `call` (GenACGT's arguments: gVCF, ploidy, `-R` panels, `-V indels`), and `mpileup-call` (both in one process) | 820 / 820 |
-| 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `collate` \| `fastq`, bcftools `mpileup` \| `call` | 4,800 / 4,800 |
+| 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `sort`, `collate` \| `fastq`, `fixmate`, `markdup`, bcftools `mpileup` \| `call` | 5,534 / 5,534 |
 
 The build gives two binaries, `samtools` and `bcftools`. BGZF output (BAM, compressed VCF, BCF) is byte for byte
 htslib's: the same libdeflate levels and the same block boundaries. In mpileup and call the floating point is the

@@ -39,7 +39,7 @@ byte htslib's: the same libdeflate levels and the same block boundaries.
 |---|---|
 | samtools `view`, `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import` | samtools `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit), samtools `coverage` |
 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter`, `mpileup`, `call` | bcftools `consensus`, `convert` |
-| BAM, SAM, FASTQ, FASTA, VCF, BCF | **CRAM** (any input) |
+| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup), SAM, FASTQ, FASTA, VCF, BCF | CRAM output; CRAM into merge, cat, reheader |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
 guess. So it does not replace the stock tools: use it where it is checked and where it pays, and keep samtools and
@@ -63,7 +63,7 @@ SAMTOOLS_RS_ACCEL=all bcftools mpileup-call -f REF -r REGION -G readgroups.txt -
 
 Its output is the pipe's, byte for byte (`piece.vcf.gz` included), and its exit status is the pipe's as one process
 gives it: mpileup's when mpileup fails, else call's. The mpileup part's `-O` is accepted and ignored; `-o` there is
-refused. The input must be a BAM (with its index): for a CRAM keep the stock pipe. The reference may be plain or
+refused. The input is a BAM with its .bai or a CRAM with its .crai, decoded against `-f`. The reference may be plain or
 bgzipped (`.fa.gz` with its `.fai` and `.gzi`), as with bcftools; a missing index is built beside it as bcftools
 builds it.
 
@@ -104,7 +104,9 @@ Any difference is a bug in the port: please send the command and the input regio
 ## Limits of this release
 
 - macOS on Apple silicon only.
-- No CRAM.
+- CRAM is read, not written; merge, cat and reheader take BAM only. CRAM decoding is single-threaded (`-@` does not
+  split it). The reference is never fetched over the network: `-T`/`-f`, then REF_CACHE and local REF_PATH
+  directories by the @SQ M5, then the @SQ UR file.
 - bcftools itself computes BAQ differently on x86-64 and on arm64 (a read with zero alignment likelihood gets BAQ on
   arm64 and not on x86-64); the port follows the CPU it is built for, so this macOS build matches bcftools on
   Apple silicon.
