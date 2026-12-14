@@ -107,7 +107,7 @@ pub fn main_index(mut argv: Vec<Vec<u8>>) -> i32 {
             x if x == b's' as i32 => seed = c_atol(&arg) as u64,
             901 => return usage_index(true, seed, sa_bit),
             902 => {
-                eprintln!("minibwa index: option not supported by this port (--meth)");
+                eprintln!("minibwa index: option not supported by this port");
                 return 1;
             }
             _ => {}

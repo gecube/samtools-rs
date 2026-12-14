@@ -542,8 +542,9 @@ fn set_ins_size(o: &mut Opt, arg: &[u8]) {
     o.flag |= F_PE_PREDEF;
 }
 
-fn refuse(what: &str) -> i32 {
-    eprintln!("minibwa map: option not supported by this port ({what})");
+/// The options left out (`-f`, `--chain-only`, `--meth`): the port's refusal, as samtools-rs words it.
+fn refuse() -> i32 {
+    eprintln!("minibwa map: option not supported by this port");
     1
 }
 
@@ -597,7 +598,7 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
             (_, b'w') => mo.bw = parse_num(&arg).0 as i32,
             (_, b'W') => mo.bw_long = parse_num(&arg).0 as i32,
             (_, b'a') => mo.flag &= !F_PAF,
-            (_, b'f') => return refuse("-f"),
+            (_, b'f') => return refuse(),
             (_, b'u') => mo.flag |= F_NO_UNMAP,
             (_, b'y') => mo.flag |= F_COPY_COMMENT,
             (_, b'Y') => mo.flag |= F_SUPP_SOFT,
@@ -629,8 +630,8 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
                 }
             },
             (308, _) => yes_or_no(&mut mo, F_ADAP, b"adap", &arg, true),
-            (309, _) => return refuse("--chain-only"),
-            (310, _) => return refuse("--meth"),
+            (309, _) => return refuse(),
+            (310, _) => return refuse(),
             (311, _) => mo.flag |= F_PRIMARY5 | F_NO_PAIRING,
             (312, _) => mo.xa_max = parse_num(&arg).0 as i32,
             (313, _) => {} // --mmap: the index is read into memory either way; the output is the same
