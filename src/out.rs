@@ -1,11 +1,14 @@
-//! Output sinks: SAM text (buffered) or BAM through a noodles-bgzf writer.
+//! Output sinks: SAM text (buffered) or BAM through BGZF: a noodles-bgzf writer on one thread, with threads blocks
+//! compressed on a worker pool (`Deflater`, which several files can share as htslib's files share a thread pool).
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::num::NonZero;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use noodles_bgzf as bgzf;
 use noodles_bgzf::io::writer::CompressionLevel;
+
+use crate::tpool::Pool;
 
 /// htslib's BGZF_BLOCK_SIZE: the most uncompressed data one block it writes holds (0xff00, not 64 KiB).
 const BLOCK: usize = 0xff00;
@@ -20,9 +23,151 @@ fn htslib_level(level: Option<u8>) -> u8 {
     }
 }
 
+/// The BGZF end-of-file block.
+const BGZF_EOF: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+thread_local! {
+    /// A compressor per thread and libdeflate level.
+    static COMPRESSOR: std::cell::RefCell<Option<(i32, libdeflater::Compressor)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One BGZF block of `src` into `dst` (kept at its length between uses, so it is not zeroed again): the header with
+/// BSIZE, raw deflate at libdeflate level `lvl`, CRC32 and ISIZE, framed as noodles-bgzf frames it. Returns the
+/// block's length.
+fn deflate_block(lvl: i32, src: &[u8], dst: &mut Vec<u8>) -> io::Result<usize> {
+    COMPRESSOR.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.as_ref().is_none_or(|(l, _)| *l != lvl) {
+            let level = libdeflater::CompressionLvl::new(lvl).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            *c = Some((lvl, libdeflater::Compressor::new(level)));
+        }
+        let comp = &mut c.as_mut().unwrap().1;
+        let bound = comp.deflate_compress_bound(src.len());
+        if dst.len() < 18 + bound + 8 {
+            dst.resize(18 + bound + 8, 0);
+        }
+        let n = comp.deflate_compress(src, &mut dst[18..18 + bound]).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let total = 18 + n + 8;
+        let bsize = u16::try_from(total - 1).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        dst[..16].copy_from_slice(&BGZF_EOF[..16]);
+        dst[16..18].copy_from_slice(&bsize.to_le_bytes());
+        dst[18 + n..18 + n + 4].copy_from_slice(&libdeflater::crc32(src).to_le_bytes());
+        dst[18 + n + 4..total].copy_from_slice(&(src.len() as u32).to_le_bytes());
+        Ok(total)
+    })
+}
+
+/// (sink, data to compress, a buffer for the block)
+type DJob = (usize, Vec<u8>, Vec<u8>);
+/// (sink, the data buffer back, the block, its length)
+type DRes = (usize, Vec<u8>, Vec<u8>, io::Result<usize>);
+
+/// BGZF blocks compressed on a pool of threads and written in order to their files, as htslib's BGZF writers on a
+/// thread pool (bgzf_mt / bgzf_thread_pool) do; the files sharing one pool get their blocks in the order they gave
+/// them. The calling thread writes the compressed blocks.
+pub struct Deflater {
+    pool: Pool<DJob, DRes>,
+    sinks: Vec<Option<Box<dyn Write + Send>>>,
+    /// A write error of each sink, reported on its next call.
+    errs: Vec<Option<io::Error>>,
+    inflight: usize,
+    max_inflight: usize,
+    spare: Vec<Vec<u8>>,
+    blocks: Vec<Vec<u8>>,
+}
+
+pub type SharedDeflater = Arc<Mutex<Deflater>>;
+
+impl Deflater {
+    /// A pool of `threads` compressing at a zlib-style `level` as htslib maps it (htslib_level).
+    pub fn shared(threads: usize, level: Option<u8>) -> SharedDeflater {
+        let lvl = htslib_level(level) as i32;
+        let pool = Pool::new(threads, move |(sink, src, mut dst): DJob| {
+            let r = deflate_block(lvl, &src, &mut dst);
+            (sink, src, dst, r)
+        });
+        Arc::new(Mutex::new(Deflater {
+            pool,
+            sinks: Vec::new(),
+            errs: Vec::new(),
+            inflight: 0,
+            max_inflight: 4 * threads.max(1),
+            spare: Vec::new(),
+            blocks: Vec::new(),
+        }))
+    }
+
+    fn add_sink(&mut self, w: Box<dyn Write + Send>) -> usize {
+        self.sinks.push(Some(w));
+        self.errs.push(None);
+        self.sinks.len() - 1
+    }
+
+    /// A data buffer for a new block.
+    fn spare(&mut self) -> Vec<u8> {
+        self.spare.pop().unwrap_or_else(|| Vec::with_capacity(BLOCK))
+    }
+
+    /// Writes the oldest block in flight to its file.
+    fn write_one(&mut self) {
+        let Some((sink, mut src, blk, r)) = self.pool.next_result_wait() else { return };
+        self.inflight -= 1;
+        if self.errs[sink].is_none() {
+            let w = r.and_then(|n| match self.sinks[sink].as_mut() {
+                Some(w) => w.write_all(&blk[..n]),
+                None => Ok(()),
+            });
+            if let Err(e) = w {
+                self.errs[sink] = Some(e);
+            }
+        }
+        src.clear();
+        self.spare.push(src);
+        self.blocks.push(blk);
+    }
+
+    fn take_err(&mut self, sink: usize) -> io::Result<()> {
+        match self.errs[sink].take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Queues `data` as the next block of `sink`.
+    fn submit(&mut self, sink: usize, data: Vec<u8>) -> io::Result<()> {
+        let blk = self.blocks.pop().unwrap_or_default();
+        self.pool.dispatch((sink, data, blk));
+        self.inflight += 1;
+        while self.inflight > self.max_inflight {
+            self.write_one();
+        }
+        self.take_err(sink)
+    }
+
+    /// Writes every block in flight, then the EOF block of `sink`, and flushes it.
+    fn finish_sink(&mut self, sink: usize) -> io::Result<()> {
+        while self.inflight > 0 {
+            self.write_one();
+        }
+        self.take_err(sink)?;
+        match self.sinks[sink].take() {
+            Some(mut w) => w.write_all(&BGZF_EOF).and_then(|_| w.flush()),
+            None => Ok(()),
+        }
+    }
+}
+
+fn lock(d: &SharedDeflater) -> MutexGuard<'_, Deflater> {
+    d.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 enum Inner {
     St(bgzf::io::Writer<Box<dyn Write + Send>>),
-    Mt(bgzf::io::MultithreadedWriter<Box<dyn Write + Send>>),
+    /// A file of a Deflater; finished (EOF written) or not.
+    Mt(SharedDeflater, usize, bool),
 }
 
 /// BGZF output cut into blocks as htslib cuts them: at most BLOCK bytes each, a block ended after the header, and a
@@ -35,17 +180,18 @@ pub struct BgzfOut {
 
 impl BgzfOut {
     pub fn new(inner: Box<dyn Write + Send>, level: Option<u8>, threads: usize) -> Self {
-        let lvl = CompressionLevel::new(htslib_level(level)).unwrap_or_default();
-        let inner = match NonZero::new(threads) {
-            None => Inner::St(bgzf::io::writer::Builder::default().set_compression_level(lvl).build_from_writer(inner)),
-            Some(n) => Inner::Mt(
-                bgzf::io::multithreaded_writer::Builder::default()
-                    .set_compression_level(lvl)
-                    .set_worker_count(n)
-                    .build_from_writer(inner),
-            ),
-        };
-        BgzfOut { inner, stage: Vec::with_capacity(BLOCK) }
+        if threads == 0 {
+            let lvl = CompressionLevel::new(htslib_level(level)).unwrap_or_default();
+            let inner = Inner::St(bgzf::io::writer::Builder::default().set_compression_level(lvl).build_from_writer(inner));
+            return BgzfOut { inner, stage: Vec::with_capacity(BLOCK) };
+        }
+        Self::on(&Deflater::shared(threads, level), inner)
+    }
+
+    /// A file whose blocks are compressed by `d`'s threads (at its level).
+    pub fn on(d: &SharedDeflater, inner: Box<dyn Write + Send>) -> Self {
+        let sink = lock(d).add_sink(inner);
+        BgzfOut { inner: Inner::Mt(d.clone(), sink, false), stage: Vec::with_capacity(BLOCK) }
     }
 
     /// The staged data as one block (it is never larger than BLOCK, below noodles' own limit, so noodles keeps it whole).
@@ -54,10 +200,17 @@ impl BgzfOut {
             return Ok(());
         }
         match &mut self.inner {
-            Inner::St(w) => w.write_all(&self.stage).and_then(|_| w.flush()),
-            Inner::Mt(w) => w.write_all(&self.stage).and_then(|_| w.flush()),
-        }?;
-        self.stage.clear();
+            Inner::St(w) => {
+                w.write_all(&self.stage).and_then(|_| w.flush())?;
+                self.stage.clear();
+            }
+            Inner::Mt(d, sink, _) => {
+                let mut d = lock(d);
+                let next = d.spare();
+                let data = std::mem::replace(&mut self.stage, next);
+                d.submit(*sink, data)?;
+            }
+        }
         Ok(())
     }
 
@@ -99,9 +252,26 @@ impl BgzfOut {
 
     pub fn finish(mut self) -> io::Result<()> {
         self.emit()?;
-        match self.inner {
-            Inner::St(w) => w.finish().and_then(|mut i| i.flush()),
-            Inner::Mt(w) => w.finish().and_then(|mut i| i.flush()),
+        match &mut self.inner {
+            Inner::St(_) => match std::mem::replace(&mut self.inner, Inner::St(bgzf::io::Writer::new(Box::new(io::sink())))) {
+                Inner::St(w) => w.finish().and_then(|mut i| i.flush()),
+                Inner::Mt(..) => unreachable!(),
+            },
+            Inner::Mt(d, sink, done) => {
+                *done = true;
+                lock(d).finish_sink(*sink)
+            }
+        }
+    }
+}
+
+impl Drop for BgzfOut {
+    /// As noodles' writers on drop: the blocks given so far and the EOF block (what is still staged is lost).
+    fn drop(&mut self) {
+        if let Inner::Mt(d, sink, done) = &mut self.inner
+            && !*done
+        {
+            let _ = lock(d).finish_sink(*sink);
         }
     }
 }

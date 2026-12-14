@@ -342,6 +342,8 @@ fn bamshuf(
             }
         }
     };
+    // With -@ the temporary files share the thread pool (hts_set_opt(fpt[i], HTS_OPT_THREAD_POOL)).
+    let pool = if nthreads > 0 { Some(crate::out::Deflater::shared(nthreads, Some(1))) } else { None };
     for _ in 0..n_files {
         loop {
             let path = format!("{pre}.{counter:04}.bam");
@@ -349,7 +351,10 @@ fn bamshuf(
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(f) => {
                     let w: Box<dyn io::Write + Send> = Box::new(io::BufWriter::with_capacity(1 << 16, f));
-                    let mut out = BgzfOut::new(w, Some(1), 0);
+                    let mut out = match &pool {
+                        Some(d) => BgzfOut::on(d, w),
+                        None => BgzfOut::new(w, Some(1), 0),
+                    };
                     if out.write_all(&hdr_bytes).and_then(|_| out.flush_block()).is_err() {
                         eprintln!("samtools collate: Couldn't write header to intermediate file \"{path}\"");
                         cleanup(&mut bins);
