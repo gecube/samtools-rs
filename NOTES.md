@@ -74,8 +74,12 @@ ported from the C.
 - merge's random ID suffixes use a port of POSIX `srand48`/`lrand48` seeded like samtools (`-s`, else the time).
 - cat and reheader copy BGZF blocks raw like samtools; the new header and the rest of the current block are
   recompressed.
-- faidx reads the whole (decompressed) FASTA into memory and retrieves from it; `.gzi` entries come from the
-  noodles-bgzf block positions.
+- A plain FASTA (faidx, and the reference of mpileup and CRAM) is read region by region through a window of up to
+  1 MiB, as htslib reads it through its buffer. One pread a line, as before, cost a whole-genome gVCF tens of seconds
+  of system time a piece: mpileup fetches the whole chromosome, and 16 processes reading one FASTA so contend in the
+  kernel (16 fetches of hs37d5's X: 516 s of system time, now 5.6 s). A BGZF FASTA is decompressed whole into memory
+  by the faidx command, and from the block its `.gzi` names by the others; `.gzi` entries come from the noodles-bgzf
+  block positions.
 - The BAI is built by the ported htslib algorithm with an emulated khash, written uncompressed like htslib's
   ("wu"); `-c`/`-m` (CSI) are refused.
 - The index's final offset is the offset after the last record, not noodles' position after the EOF read.

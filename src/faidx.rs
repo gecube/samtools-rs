@@ -774,6 +774,37 @@ impl Source {
     }
 }
 
+/// The largest read of a plain FASTA at once.
+const WINDOW: usize = 1 << 20;
+
+/// fai_retrieve's reads of one region, forward and line by line. A plain file is read through a window, as htslib
+/// reads it through its buffer, and not with one pread a line: mpileup fetches a whole chromosome for each region,
+/// and with many processes reading one FASTA a pread a line cost tens of seconds of system time each. The window
+/// never reaches past the region's last byte (span_end), so many small regions do not read a window each.
+struct Reader<'a> {
+    data: &'a Source,
+    span_end: usize,
+    win: Vec<u8>,
+    win_pos: usize,
+}
+
+impl Reader<'_> {
+    /// Source::read_at, the same bytes.
+    fn read_at(&mut self, pos: usize, n: usize, out: &mut Vec<u8>) -> usize {
+        let Source::File(_) = self.data else { return self.data.read_at(pos, n, out) };
+        if pos < self.win_pos || pos + n > self.win_pos + self.win.len() {
+            self.win.clear();
+            self.win_pos = pos;
+            let want = self.span_end.saturating_sub(pos).min(WINDOW).max(n);
+            self.data.read_at(pos, want, &mut self.win);
+        }
+        let off = pos - self.win_pos;
+        let avail = self.win.len().saturating_sub(off).min(n);
+        out.extend_from_slice(&self.win[off..off + avail]);
+        avail
+    }
+}
+
 /// bgzf_index_load: the .gzi's (compressed, uncompressed) block starts after the implicit (0, 0).
 fn gzi_load(name: &str) -> Result<Vec<(u64, u64)>, ()> {
     let d = match std::fs::read(name) {
@@ -923,9 +954,12 @@ fn retrieve(data: &Source, v: &Ent, offset: u64, beg: i64, end: i64) -> Result<V
     let blen = v.line_blen as i64;
     let line_len = blen + v.line_extra as i64;
     let mut pos = (offset as i64 + beg / blen * line_len + beg % blen) as usize;
+    // the bytes read below: the bases and at most a line end for each line they touch, and one more
+    let span = (end - beg).max(0) + ((end - beg).max(0) / blen + 2) * (line_len - blen);
+    let mut src = Reader { data, span_end: pos + span as usize, win: Vec::new(), win_pos: pos };
     let mut read = |n: i64, out: &mut Vec<u8>| -> bool {
         let n = n as usize;
-        let avail = data.read_at(pos, n, out);
+        let avail = src.read_at(pos, n, out);
         pos += avail;
         avail == n
     };
@@ -1019,4 +1053,57 @@ fn write_output(
         i += wrap;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain FASTA read through the window gives the bytes a read of the whole file gives: whole sequences longer
+    /// than the window, regions across its edges, CRLF lines, and a file cut short after its .fai was made.
+    #[test]
+    fn windowed_reads_match_memory() {
+        let dir = std::env::temp_dir().join(format!("samtools-rs-faidx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.fa");
+        let mut x: u64 = 1;
+        let mut next = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x >> 33
+        };
+        let mut fa = Vec::new();
+        for (name, len, width, eol) in [("a", 3_000_000usize, 60usize, "\n"), ("b", 2_500_017, 70, "\r\n"), ("c", 5, 60, "\n")] {
+            fa.extend_from_slice(format!(">{name}\n").as_bytes());
+            let seq: Vec<u8> = (0..len).map(|_| b"ACGTN"[(next() % 5) as usize]).collect();
+            for line in seq.chunks(width) {
+                fa.extend_from_slice(line);
+                fa.extend_from_slice(eol.as_bytes());
+            }
+        }
+        std::fs::write(&path, &fa).unwrap();
+        let r = fai_load(path.to_str().unwrap()).expect("fai_load");
+        assert!(matches!(r.data, Source::File(_)));
+        let w = WINDOW as i64;
+        let mut compare = |data: &Source, mem: &Source| {
+            for name in &r.fai.names {
+                let e = &r.fai.hash[name];
+                let len = e.len as i64;
+                let mut regions = vec![(0, len), (0, 1), (len - 1, len), (59, 61), (w - 3, w + 200), (2 * w - 70, 3 * w)];
+                for _ in 0..50 {
+                    let b = (next() as i64) % len;
+                    regions.push((b, b + (next() as i64) % (2 * w)));
+                }
+                for (b, end) in regions {
+                    let (b, end) = (b.min(len), end.min(len));
+                    assert_eq!(retrieve(data, e, e.seq_offset, b, end), retrieve(mem, e, e.seq_offset, b, end), "{b}-{end}");
+                }
+            }
+        };
+        compare(&r.data, &Source::Mem(fa.clone()));
+        // cut short under the open file: both reads end at the same byte and fail alike
+        let cut = &fa[..fa.len() - 1000];
+        std::fs::write(&path, cut).unwrap();
+        compare(&r.data, &Source::Mem(cut.to_vec()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
