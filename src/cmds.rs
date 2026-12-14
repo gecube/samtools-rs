@@ -1,5 +1,5 @@
 //! flagstat (bam_stat.c), idxstats and index (bam_index.c, sam.c sam_index), quickcheck
-//! (bam_quickcheck.c).
+//! (bam_quickcheck.c), for BAM and CRAM.
 
 use std::io::Write;
 
@@ -8,7 +8,7 @@ use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int};
 use crate::hts::{Bgzf, Compression, Format, check_eof_path, detect_path, open_src};
 use crate::index::{IdxBuilder, Index, PushErr};
 use crate::out::open_out;
-use crate::view::sam_read1;
+use crate::view::{Rd, open_bam_or_cram, sam_read1};
 
 fn arg_str(v: &[u8]) -> String {
     String::from_utf8_lossy(v).into_owned()
@@ -130,25 +130,25 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
         return if p.operands.is_empty() { 0 } else { 1 };
     }
     let fname = arg_str(&p.operands[0]);
-    let src = match open_src(&fname) {
-        Ok(s) => s,
-        Err(e) => {
+    let (mut rd, h) = match open_bam_or_cram(&fname, nthreads, None) {
+        Ok(x) => x,
+        Err((0, e)) => {
             eprintln!("samtools flagstat: Cannot open input file \"{fname}\": {e}");
             return 1;
         }
-    };
-    let mut rd = Bgzf::new(src, nthreads);
-    let h = match Header::read(&mut rd) {
-        Ok(h) => h,
         Err(_) => {
             eprintln!("Failed to read header for \"{fname}\"");
             return 1;
         }
     };
+    if let Rd::Cram(c) = &mut rd {
+        c.set_required_fields(crate::cram::SAM_FLAG | crate::cram::SAM_MAPQ | crate::cram::SAM_RNEXT);
+        c.decode_md = 0;
+    }
     let mut s = FlagStat::default();
     let mut b = Record::default();
     loop {
-        match sam_read1(&mut rd, &h, &mut b) {
+        match rd.read(&h, &mut b) {
             Ok(true) => s.add(&b),
             Ok(false) => break,
             Err(_) => {
@@ -282,19 +282,33 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
         return if p.operands.is_empty() { 0 } else { 1 };
     }
     let fname = arg_str(&p.operands[0]);
-    let src = match open_src(&fname) {
-        Ok(s) => s,
-        Err(e) => {
+    let (rd0, h) = match open_bam_or_cram(&fname, 0, None) {
+        Ok(x) => x,
+        Err((0, e)) => {
             eprintln!("samtools idxstats: failed to open \"{fname}\": {e}");
             return 1;
         }
-    };
-    let mut rd = Bgzf::new(src, 0);
-    let h = match Header::read(&mut rd) {
-        Ok(h) => h,
         Err(_) => {
             eprintln!("samtools idxstats: failed to read header for \"{fname}\"");
             return 1;
+        }
+    };
+    let mut rd = match rd0 {
+        Rd::Bam(r) => r,
+        Rd::Cram(mut c) => {
+            // Not BAM: straight to slow_idxstats on the open file.
+            c.set_required_fields(crate::cram::SAM_RNAME | crate::cram::SAM_FLAG);
+            let mut rd = Rd::Cram(c);
+            return match slow_idxstats(&mut rd, &h) {
+                Some(o) => {
+                    let mut w = open_out(None).unwrap();
+                    if w.write_all(&o).and_then(|_| w.flush()).is_err() { 1 } else { 0 }
+                }
+                None => {
+                    eprintln!("samtools idxstats: failed to process \"{fname}\"");
+                    1
+                }
+            };
         }
     };
     let idx = if has_index_file { Index::load(&arg_str(&p.operands[1])) } else { Index::load_for(&fname) };
@@ -359,6 +373,40 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
         return 1;
     }
     0
+}
+
+/// slow_idxstats over sam_read1: the per-reference mapped/unmapped counts, None on failure.
+fn slow_idxstats(rd: &mut Rd, h: &Header) -> Option<Vec<u8>> {
+    let n = h.names.len();
+    let mut counts = vec![[0u64; 2]; n + 1];
+    let mut last_tid: i32 = -2;
+    let mut b = Record::default();
+    loop {
+        match rd.read(h, &mut b) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => return None,
+        }
+        if b.tid >= n as i32 || b.tid < -1 {
+            return None;
+        }
+        let ci = (b.tid + 1) as usize;
+        if b.tid != last_tid {
+            if last_tid >= -1 && counts[ci][0] + counts[ci][1] != 0 {
+                eprintln!("samtools idxstats: file is not position sorted");
+                return None;
+            }
+            last_tid = b.tid;
+        }
+        counts[ci][(b.flag & BAM_FUNMAP != 0) as usize] += 1;
+    }
+    let mut o = Vec::new();
+    for i in 0..n {
+        o.extend_from_slice(&h.names[i]);
+        o.extend_from_slice(format!("\t{}\t{}\t{}\n", h.lens[i] as i64, counts[i + 1][0], counts[i + 1][1]).as_bytes());
+    }
+    o.extend_from_slice(format!("*\t0\t{}\t{}\n", counts[0][0], counts[0][1]).as_bytes());
+    Some(o)
 }
 
 pub fn index(args: &[Vec<u8>]) -> i32 {
@@ -455,6 +503,21 @@ pub fn build_index_pub(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i3
 }
 
 fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
+    if is_cram_path(fname) {
+        // sam_index_build3 -> cram_index_build: the .crai is created first, so it is left behind on failure too.
+        let Ok(src) = open_src(fname) else { return -2 };
+        let Ok(mut c) = crate::cram::CramReader::open(src, fname) else { return -2 };
+        let out = match fn_idx {
+            Some(p) => p.to_string(),
+            None => format!("{fname}.crai"),
+        };
+        let (bytes, r) = c.build_index();
+        if std::fs::write(&out, &bytes).is_err() {
+            eprintln!("{out}: Permission denied");
+            return -4;
+        }
+        return r;
+    }
     let (fmt, comp) = match detect_path(fname) {
         Ok(x) => x,
         Err(_) => return -2,
@@ -555,6 +618,27 @@ pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
                 eprintln!("{msg}");
             }
         };
+        if is_cram_path(&fname) {
+            match open_src(&fname).ok().and_then(|s| crate::cram::CramReader::open(s, &fname).ok()) {
+                None => err(2, format!("{fname} could not be opened for reading.")),
+                Some(mut c) => {
+                    let h = c.header();
+                    if !unmapped && h.n_targets() <= 0 {
+                        err(8, format!("{fname} had no targets in header."));
+                    }
+                    match c.check_eof() {
+                        r if r < 0 => err(16, format!("{fname} caused an error whilst checking for EOF block.")),
+                        0 => err(16, format!("{fname} was missing EOF block when one should be present.")),
+                        _ => {}
+                    }
+                }
+            }
+            if state > 0 && verbose >= 1 {
+                let _ = stdout.write_all(format!("{fname}\n").as_bytes());
+            }
+            ret |= state;
+            continue;
+        }
         match detect_path(&fname) {
             Err(_) => err(2, format!("{fname} could not be opened for reading.")),
             Ok((fmt, comp)) => {
@@ -586,4 +670,19 @@ pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
         ret |= state;
     }
     ret
+}
+
+/// hts_detect_format's CRAM check on a file's first bytes.
+fn is_cram_path(path: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut h = [0u8; 6];
+    let mut n = 0;
+    while n < 6 {
+        match f.read(&mut h[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    crate::cram::is_cram(&h[..n])
 }

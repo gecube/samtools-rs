@@ -6,6 +6,7 @@ mod bam;
 mod catrh;
 mod cmds;
 mod collate;
+mod cram;
 mod expr;
 mod faidx;
 mod fastq;

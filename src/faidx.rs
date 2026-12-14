@@ -883,6 +883,11 @@ pub fn fai_load(path: &str) -> Option<Reference> {
 }
 
 impl Reference {
+    /// The sequences in .fai order, with their lengths (for CRAM's refs_load_fai).
+    pub fn entries(&self) -> Vec<(Vec<u8>, u64)> {
+        self.fai.names.iter().filter_map(|n| self.fai.hash.get(n).map(|e| (n.clone(), e.len))).collect()
+    }
+
     /// faidx_fetch_seq(fai, name, 0, INT_MAX, &len): the whole sequence, or None (with htslib's message).
     pub fn fetch_seq(&self, name: &[u8]) -> Option<Vec<u8>> {
         let Some(v) = self.fai.hash.get(name) else {

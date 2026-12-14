@@ -576,6 +576,11 @@ impl Hrecs {
         if t.len() < 4 { None } else { Some(t[3..].to_vec()) }
     }
 
+    /// hrecs->rg[] names, in their order (CRAM's RG data series indexes it).
+    pub fn rg_names(&self) -> Vec<Vec<u8>> {
+        self.rgs.iter().map(|r| r.name.clone()).collect()
+    }
+
     pub fn name2tid(&self, name: &[u8]) -> i32 {
         self.ref_hash.get(name).map(|&i| i as i32).unwrap_or(-1)
     }

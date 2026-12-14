@@ -1,5 +1,5 @@
 //! samtools view (sam_view.c main_samview, process_aln, adjust_tags, stream_view,
-//! multi_region_view) for BAM input.
+//! multi_region_view) for BAM and CRAM input.
 
 use std::collections::HashSet;
 
@@ -29,6 +29,8 @@ struct Settings {
     /// -N: read names and whether they are excluded (file given as ^FILE).
     rnhash: Option<(HashSet<Vec<u8>>, bool)>,
     filter: Option<Filter>,
+    /// CRAM_OPT_REQUIRED_FIELDS for -c (count_rf)
+    count_rf: u32,
 }
 
 /// bam_str2flag
@@ -252,6 +254,43 @@ fn process_one(s: &mut Settings, h: &mut Header, b: &mut Record, out: &mut Out) 
     Ok(())
 }
 
+/// The input: BAM through BGZF, or CRAM.
+pub enum Rd {
+    Bam(Bgzf),
+    Cram(Box<crate::cram::CramReader>),
+}
+
+impl Rd {
+    /// sam_read1
+    #[inline]
+    pub fn read(&mut self, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
+        match self {
+            Rd::Bam(r) => sam_read1(r, h, b),
+            Rd::Cram(c) => c.read(b),
+        }
+    }
+}
+
+/// Opens an alignment file as BAM or CRAM (sam_open + sam_hdr_read), with a CRAM's reference when given. `Err`
+/// carries what failed: 0 open, 1 header, 2 reference.
+pub fn open_bam_or_cram(path: &str, threads: usize, reference: Option<&str>) -> Result<(Rd, Header), (i32, String)> {
+    let mut src = open_src(path).map_err(|e| (0, e.to_string()))?;
+    let cram = src.peek(6).map(crate::cram::is_cram).unwrap_or(false);
+    if cram {
+        let mut c = crate::cram::CramReader::open(src, path).map_err(|_| (0, "Exec format error".to_string()))?;
+        if let Some(r) = reference
+            && c.set_reference(r).is_err()
+        {
+            return Err((2, String::new()));
+        }
+        let h = c.header();
+        return Ok((Rd::Cram(Box::new(c)), h));
+    }
+    let mut rd = Bgzf::new(src, threads);
+    let h = Header::read(&mut rd).map_err(|_| (1, String::new()))?;
+    Ok((Rd::Bam(rd), h))
+}
+
 /// sam_read1 for BAM: bam_read1 plus the tid/mtid range check.
 #[inline]
 pub fn sam_read1(r: &mut Bgzf, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
@@ -323,7 +362,9 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         count: 0,
         rnhash: None,
         filter: None,
+        count_rf: crate::cram::SAM_FLAG,
     };
+    let mut reference: Option<String> = None;
     let mut no_pg = false;
     let mut is_header = false;
     let mut is_header_only = false;
@@ -354,19 +395,31 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             }
             c if c == b'o' as i32 => fn_out = Some(String::from_utf8_lossy(&a).into_owned()),
             c if c == b'f' as i32 => match flag(&a) {
-                Some(f) => s.flag_on |= f,
+                Some(f) => {
+                    s.flag_on |= f;
+                    s.count_rf |= crate::cram::SAM_FLAG | crate::cram::SAM_RNEXT;
+                }
                 None => return 1,
             },
             c if c == b'F' as i32 => match flag(&a) {
-                Some(f) => s.flag_off |= f,
+                Some(f) => {
+                    s.flag_off |= f;
+                    s.count_rf |= crate::cram::SAM_FLAG | crate::cram::SAM_RNEXT;
+                }
                 None => return 1,
             },
             c if c == longopt(b'g') => match flag(&a) {
-                Some(f) => s.flag_anyon |= f,
+                Some(f) => {
+                    s.flag_anyon |= f;
+                    s.count_rf |= crate::cram::SAM_FLAG | crate::cram::SAM_RNEXT;
+                }
                 None => return 1,
             },
             c if c == b'G' as i32 => match flag(&a) {
-                Some(f) => s.flag_alloff |= f,
+                Some(f) => {
+                    s.flag_alloff |= f;
+                    s.count_rf |= crate::cram::SAM_FLAG | crate::cram::SAM_RNEXT;
+                }
                 None => return 1,
             },
             c if c == longopt(b'r') => match flag(&a) {
@@ -378,14 +431,20 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 None => return 1,
             },
             c if c == b'q' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
-                Some(v) => s.min_mapq = v,
+                Some(v) => {
+                    s.min_mapq = v;
+                    s.count_rf |= crate::cram::SAM_MAPQ;
+                }
                 None => {
                     eprintln!("samtools view: Incorrect min_mapQ \"{}\"", String::from_utf8_lossy(&a));
                     return 0;
                 }
             },
             c if c == b'm' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
-                Some(v) => s.min_qlen = v,
+                Some(v) => {
+                    s.min_qlen = v;
+                    s.count_rf |= crate::cram::SAM_SEQ;
+                }
                 None => {
                     eprintln!("samtools view: Incorrect min_qlen \"{}\"", String::from_utf8_lossy(&a));
                     return 0;
@@ -423,8 +482,20 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
                 s.rnhash.as_mut().unwrap().1 = discard;
+                s.count_rf |= crate::cram::SAM_QNAME;
             }
-            c if c == b'e' as i32 => s.filter = Some(Filter::new(&a)),
+            c if c == b'e' as i32 => {
+                s.filter = Some(Filter::new(&a));
+                s.count_rf = crate::cram::ALL_FIELDS;
+            }
+            c if c == b'T' as i32 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
+            1001 => match a.strip_prefix(b"reference=") {
+                Some(r) => reference = Some(String::from_utf8_lossy(r).into_owned()),
+                None => {
+                    eprintln!("samtools view: input format option \"{}\" not supported by this port", String::from_utf8_lossy(&a));
+                    return 1;
+                }
+            },
             c if c == b'@' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
                 Some(v) => nthreads = v.max(0) as usize,
                 None => {
@@ -480,16 +551,16 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
 
     let operands = parsed.operands;
     let fn_in = operands.first().map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_else(|| "-".to_string());
-    let src = match open_src(&fn_in) {
-        Ok(s) => s,
-        Err(e) => {
+    let (mut rd, mut h) = match open_bam_or_cram(&fn_in, nthreads, reference.as_deref()) {
+        Ok(x) => x,
+        Err((0, e)) => {
             eprintln!("samtools view: failed to open \"{fn_in}\" for reading: {e}");
             return 1;
         }
-    };
-    let mut rd = Bgzf::new(src, nthreads);
-    let mut h = match Header::read(&mut rd) {
-        Ok(h) => h,
+        Err((2, _)) => {
+            eprintln!("[main_samview] failed to use reference \"{}.fai\".", reference.as_deref().unwrap_or(""));
+            return 1;
+        }
         Err(_) => {
             eprintln!("[main_samview] fail to read the header from \"{fn_in}\".");
             return 1;
@@ -548,9 +619,14 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         let regs = &operands[operands.len().min(1)..];
         let mut b = Record::default();
         if regs.is_empty() {
+            if s.is_count
+                && let Rd::Cram(c) = &mut rd
+            {
+                c.set_required_fields(s.count_rf);
+            }
             // stream_view
             loop {
-                match sam_read1(&mut rd, &h, &mut b) {
+                match rd.read(&h, &mut b) {
                     Ok(true) => {
                         if process_one(&mut s, &mut h, &mut b, &mut out).is_err() {
                             eprintln!("samtools view: error reading file \"{fn_in}\"");
@@ -561,6 +637,28 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                     Ok(false) => break,
                     Err(_) => {
                         eprintln!("samtools view: error reading file \"{fn_in}\"");
+                        ret = 1;
+                        break;
+                    }
+                }
+            }
+        } else if let Rd::Cram(c) = &mut rd {
+            if fn_in == "-" || !c.load_index(&fn_in, None) {
+                eprintln!("samtools view: Random alignment retrieval only works for indexed SAM.gz, BAM or CRAM files.");
+                ret = 1;
+            } else {
+                if s.is_count {
+                    c.set_required_fields(s.count_rf);
+                }
+                for reg in regs {
+                    let Some(go) = cram_query(c, &mut h, reg) else {
+                        eprintln!(
+                            "[main_samview] region \"{}\" specifies an invalid region or unknown reference. Continue anyway.",
+                            String::from_utf8_lossy(reg)
+                        );
+                        continue;
+                    };
+                    if go && cram_region_view(&mut s, &mut h, c, &mut b, &mut out).is_err() {
                         ret = 1;
                         break;
                     }
@@ -583,7 +681,8 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                             );
                             continue;
                         };
-                        if region_view(&mut s, &mut h, &mut rd, it, &mut b, &mut out).is_err() {
+                        let Rd::Bam(bz) = &mut rd else { unreachable!() };
+                        if region_view(&mut s, &mut h, bz, it, &mut b, &mut out).is_err() {
                             ret = 1;
                             break;
                         }
@@ -643,6 +742,40 @@ pub fn query_region(idx: &Index, h: &mut Header, reg: &[u8]) -> Option<Iter> {
     match idx.query(tid, beg, end) {
         Some(off) => Some(Iter::Chunks { tid, beg: beg.max(0), end, off }),
         None => Some(Iter::Finished),
+    }
+}
+
+/// sam_itr_querys on a CRAM with its .crai (cram_itr_query): None for an invalid region, else whether there is
+/// anything to read (the range is set and the file positioned).
+pub fn cram_query(c: &mut crate::cram::CramReader, h: &mut Header, reg: &[u8]) -> Option<bool> {
+    let (tid, beg, end) = if reg == b"." {
+        (-3, 0, 0)
+    } else if reg == b"*" {
+        (-2, 0, 0)
+    } else {
+        parse_region(reg, h)?
+    };
+    if tid < 0 && tid != -2 && tid != -3 {
+        return None;
+    }
+    c.set_range(tid, beg, end).ok()
+}
+
+/// multi_region_view over a CRAM iterator: records until the range ends (hts_itr_next with read_rest).
+fn cram_region_view(s: &mut Settings, h: &mut Header, c: &mut crate::cram::CramReader, b: &mut Record, out: &mut Out) -> Result<(), ()> {
+    loop {
+        match c.read(b) {
+            Ok(true) => match process_one(s, h, b, out) {
+                Ok(()) => {}
+                Err(Stop::Write) => return Err(()),
+                Err(Stop::Other) => return Ok(()),
+            },
+            Ok(false) => return Ok(()),
+            Err(_) => {
+                eprintln!("samtools view: retrieval of region #{} failed", b.tid);
+                return Err(());
+            }
+        }
     }
 }
 
