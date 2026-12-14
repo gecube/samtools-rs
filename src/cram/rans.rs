@@ -499,15 +499,17 @@ fn o0_states<const N: usize>(inp: &[u8], mut cp: usize, s3: &[u64], out_sz: usiz
         }
     }
     let mask = TOTFREQ - 1;
-    // Written byte by byte from the start, as the C fills its malloc'd buffer (no zeroing first).
+    // Filled byte by byte from the start, as the C fills its malloc'd buffer (no zeroing first).
     let mut out: Vec<u8> = Vec::with_capacity(out_sz);
+    let op = out.as_mut_ptr();
     let fast_end = inp.len().saturating_sub(2 * N);
     let mut i = 0usize;
     while i + N <= out_sz {
         let fast = cp < fast_end;
         for z in 0..N {
             let sv = s3[(r[z] & mask) as usize];
-            out.push(sv as u8);
+            // SAFETY: i + z < out_sz, the capacity.
+            unsafe { op.add(i + z).write(sv as u8) };
             r[z] = ((sv >> 32) as u32).wrapping_mul(r[z] >> TF_SHIFT).wrapping_add(((sv >> 8) & 0xffff) as u32);
             if fast {
                 renorm16_fast(&mut r[z], inp, &mut cp);
@@ -519,10 +521,13 @@ fn o0_states<const N: usize>(inp: &[u8], mut cp: usize, s3: &[u64], out_sz: usiz
     }
     for z in 0..out_sz - i {
         let sv = s3[(r[z] & mask) as usize];
-        out.push(sv as u8);
+        // SAFETY: i + z < out_sz, the capacity.
+        unsafe { op.add(i + z).write(sv as u8) };
         r[z] = ((sv >> 32) as u32).wrapping_mul(r[z] >> TF_SHIFT).wrapping_add(((sv >> 8) & 0xffff) as u32);
         renorm16(&mut r[z], inp, &mut cp);
     }
+    // SAFETY: all out_sz bytes have been written.
+    unsafe { out.set_len(out_sz) };
     Some(out)
 }
 
@@ -800,8 +805,15 @@ fn rle_decode(lit: &[u8], run: &[u8], syms: &[u8], out_len: usize) -> Option<Vec
             if o + rl >= out_len {
                 return None;
             }
-            // SAFETY: o + rl < out_len, the capacity.
-            unsafe { std::ptr::write_bytes(op.add(o), b, rl + 1) };
+            // SAFETY: o + rl < out_len, the capacity; the 16-byte store is made only when 16 bytes fit.
+            unsafe {
+                if rl < 16 && o + 16 <= out_len {
+                    // Short runs (the common case) without a memset call: 16 copies, the extra ones overwritten next.
+                    std::ptr::write_unaligned(op.add(o) as *mut [u8; 16], [b; 16]);
+                } else {
+                    std::ptr::write_bytes(op.add(o), b, rl + 1);
+                }
+            }
             o += rl + 1;
         } else {
             // SAFETY: o < out_len, the capacity.
