@@ -171,8 +171,9 @@ ported from the C.
   the merges stay few; two BWT buffers are reused. The sampled suffix array then comes from LF walks started at the
   rows of the block starts (tracked through the merges), interleaved and on `-t` threads (default 4); the C walks once
   over the whole text. Peak memory is the C's -l's order (the BWT twice at the last merge, or the BWT and the samples).
-- The C's bwtgen fails on tiny texts, after writing its input .pac as the .l2b: a crash (SIGSEGV) on an empty genome
-  and on one of 9 bases, exit 1 when the first block (`-b` as an unsigned int, capped by the text length; 0 for no cap)
+- The C's bwtgen fails on tiny texts, after writing its input .pac as the .l2b: on an empty genome it divides by zero
+  (SIGFPE on x86-64, which traps the division; on arm64, which does not, a SIGSEGV further on), on one of 9 bases a
+  SIGSEGV, exit 1 when the first block (`-b` as an unsigned int, capped by the text length; 0 for no cap)
   is under 16 bases. The port does the same. It does not mirror bwtgen's other crashes on tiny inputs with tiny `-b`
   (for example `-b 16` on 17 or 25 bases): there it writes the right index.
 - Refused (`minibwa map: option not supported by this port`, exit 1): `--meth`, `-f` (PAF), `--chain-only`; `index

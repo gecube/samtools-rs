@@ -5,7 +5,7 @@
 use crate::bwt::{Bwt, Encoder};
 use crate::ketopt::{ketopt, Ketopt, LongOpt, NO_ARG};
 use crate::l2b::L2b;
-use crate::util::{c_atoi, c_atol, die_abort, die_segv, parse_num};
+use crate::util::{c_atoi, c_atol, die_abort, die_div_zero, die_segv, parse_num};
 
 /// sa_to_bwt + mb_bwt_init_from_raw over the suffix array of seq (both strands): the BWT symbols replace seq,
 /// every (1<<sa_bit)-th SA value is kept.
@@ -137,7 +137,11 @@ pub fn main_index(mut argv: Vec<Vec<u8>>) -> i32 {
         // tiny inputs with tiny -b values are not (NOTES.md).
         let tl = l2b.tot_len * 2;
         let b = block_size as i32 as u32 as u64;
-        if l2b.tot_len == 0 || (b != 0 && tl == 18) {
+        if l2b.tot_len == 0 {
+            let _ = l2b.save_pac(&fn_l2b);
+            die_div_zero();
+        }
+        if b != 0 && tl == 18 {
             let _ = l2b.save_pac(&fn_l2b);
             die_segv();
         }

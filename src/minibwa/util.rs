@@ -127,12 +127,22 @@ pub fn die_abort() -> ! {
     std::process::abort()
 }
 
-/// Dies by SIGSEGV with the default disposition, as the C does where it crashes (bwtgen on an empty text).
+/// Dies by SIGSEGV with the default disposition, as the C does where it crashes (bwtgen on 9 bases, --kalloc).
 pub fn die_segv() -> ! {
-    // SAFETY: back to SIG_DFL for SIGSEGV (11), then raise it.
+    die_by(11)
+}
+
+/// Dies as the C does where it divides an integer by zero (bwtgen on an empty text): x86-64 traps the division
+/// (SIGFPE); arm64 does not, and the C goes on to crash with SIGSEGV.
+pub fn die_div_zero() -> ! {
+    die_by(if cfg!(target_arch = "x86_64") { 8 } else { 11 })
+}
+
+fn die_by(sig: c_int) -> ! {
+    // SAFETY: back to SIG_DFL for the signal, then raise it.
     unsafe {
-        signal(11, 0);
-        raise(11);
+        signal(sig, 0);
+        raise(sig);
     }
     std::process::abort()
 }
