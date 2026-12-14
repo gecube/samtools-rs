@@ -3,5 +3,5 @@ commit 99194dcef5bcd6edb2ad2263dc8d0ba933210e4c
 date 2026-12-14
 platform macOS 27.0.1 arm64 (local, Mac16,7); oracle samtools/htslib 1.25 + libdeflate 1.27
 result slices 1-5: 105,985 / 106,000 comparisons locally, the 1M-read BAMs included; the 15 others are known (spec/known.tsv); slice 5 also 820/820 with SAMTOOLS_RS_ACCEL=all; port at 618e3dc, at hts-conformance 80ebe18 (whose cases 99194dc keeps)
-ci https://github.com/gecube/samtools-rs/actions/runs/49180742508 (port at e2f836a, v0.1.1's code and the README): macOS 105,879 / 105,894 with 15 known, Linux 105,867 / 105,894 with 27 known (CI leaves out the two 1M-read BAMs)
+ci https://github.com/gecube/samtools-rs/actions/runs/49237363472 (port at 4bea7d0, v0.1.1's code; every input, the 1M-read BAMs included, in four macOS and two Linux shards): macOS 105,985 / 106,000 with 15 known, Linux 105,973 / 106,000 with 27 known
 release v0.1.1: https://github.com/gecube/samtools-rs/actions/runs/49178521485 (macOS arm64, every slice with the 1M-read BAMs, then slice 5 with SAMTOOLS_RS_ACCEL=all)
