@@ -1323,3 +1323,49 @@ fn ll_i16_k<S: V>(q: &mut LlQuery, tlen: i32, target: &[u8], gapo: i32, gape: i3
     r
 }
 
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use crate::simd::{neon::Neon, Scalar};
+
+    fn rng(s: &mut u64) -> u64 {
+        crate::util::splitmix64(s)
+    }
+
+    /// The scalar lanes (the x86-64 fallback, and SSE's semantics) give NEON's results on random alignments.
+    #[test]
+    fn scalar_matches_neon() {
+        let mut s = 7u64;
+        let mut mat = [0i8; 25];
+        gen_nt4_mat(&mut mat, 2, 8, 0, 1, 0);
+        for it in 0..3000 {
+            let ql = 1 + (rng(&mut s) % 300) as usize;
+            let tl = 1 + (rng(&mut s) % 300) as usize;
+            let q: Vec<u8> = (0..ql).map(|_| if rng(&mut s) % 50 == 0 { 4 } else { (rng(&mut s) % 4) as u8 }).collect();
+            let mut t: Vec<u8> = q.iter().map(|&c| if rng(&mut s) % 10 == 0 { (rng(&mut s) % 5) as u8 } else { c }).collect();
+            t.resize(tl, 1);
+            let flags = [0, EZ_RIGHT, EZ_EXTZ_ONLY | EZ_RIGHT | EZ_REV_CIGAR, EZ_APPROX_MAX, EZ_EXTZ_ONLY, EZ_SCORE_ONLY];
+            let flag = flags[it % flags.len()];
+            let w = [-1, 10, 50, 151][it % 4];
+            let (mut b1, mut b2) = (KswBuf::default(), KswBuf::default());
+            let (mut e1, mut e2) = (Ez::default(), Ez::default());
+            extz2_k::<Neon>(&mut b1, ql as i32, &q, tl as i32, &t, 5, &mat, 12, 2, w, 160, 10, flag, &mut e1);
+            extz2_k::<Scalar>(&mut b2, ql as i32, &q, tl as i32, &t, 5, &mat, 12, 2, w, 160, 10, flag, &mut e2);
+            assert_eq!(format!("{:?}", e1), format!("{:?}", e2), "extz2 it {it}");
+            extd2_k::<Neon>(&mut b1, ql as i32, &q, tl as i32, &t, 5, &mat, 12, 2, 23, 1, w, 160, 10, flag, &mut e1);
+            extd2_k::<Scalar>(&mut b2, ql as i32, &q, tl as i32, &t, 5, &mat, 12, 2, 23, 1, w, 160, 10, flag, &mut e2);
+            assert_eq!(format!("{:?}", e1), format!("{:?}", e2), "extd2 it {it}");
+            for sz in [1, 2] {
+                let mut q1 = ll_qinit(sz, ql as i32, &q, 5, &mat);
+                let mut q2 = ll_qinit(sz, ql as i32, &q, 5, &mat);
+                let (r1, r2) = if sz == 1 {
+                    (ll_u8_k::<Neon>(&mut q1, tl as i32, &t, 6, 1, LL_SUBO | 19), ll_u8_k::<Scalar>(&mut q2, tl as i32, &t, 6, 1, LL_SUBO | 19))
+                } else {
+                    (ll_i16_k::<Neon>(&mut q1, tl as i32, &t, 6, 1, 0), ll_i16_k::<Scalar>(&mut q2, tl as i32, &t, 6, 1, 0))
+                };
+                assert_eq!(format!("{:?}", r1), format!("{:?}", r2), "ll it {it}");
+            }
+        }
+    }
+}

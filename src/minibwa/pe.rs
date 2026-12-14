@@ -28,7 +28,7 @@ fn insert_dir(h0: &Hit, h1: &Hit, dist: &mut i64) -> usize {
 }
 
 fn pair_score(h0: &Hit, h1: &Hit, pes: &[PeStat; 4], match_sc: i32) -> f64 {
-    const SQRT1_2: f64 = 0.707106781186547524401;
+    const SQRT1_2: f64 = std::f64::consts::FRAC_1_SQRT_2; // M_SQRT1_2
     let mut dist = 0i64;
     let dir = insert_dir(h0, h1, &mut dist);
     let ps = &pes[dir];

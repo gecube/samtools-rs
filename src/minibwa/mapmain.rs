@@ -169,9 +169,15 @@ fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
     }
 }
 
-fn write_step(opt: &Opt, idx: &Idx, s: &Step, rg_id: &[u8], out: &mut Vec<u8>) -> i64 {
+/// Step 2: the batch's SAM, written out a megabyte at a time (the C writes each fragment's lines with fwrite).
+fn write_step(opt: &Opt, idx: &Idx, s: &Step, rg_id: &[u8], out: &mut Vec<u8>, w: &mut dyn Write) -> i64 {
     let mut tot_len = 0i64;
     for k in 0..s.seg_off.len() {
+        if out.len() >= 1 << 20 {
+            // write errors are ignored as the C ignores fwrite's; SIGPIPE ends a closed pipe
+            let _ = w.write_all(out);
+            out.clear();
+        }
         let seg_st = s.seg_off[k] as usize;
         let seg_en = seg_st + s.seg_cnt[k] as usize;
         let hits = &s.hits[seg_st..seg_en];
@@ -308,10 +314,28 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
     }
     let nt = opt.n_thread.max(1) as usize;
     let mut bufs: Vec<WorkBuf> = (0..nt).map(|_| WorkBuf::default()).collect();
-    let (tx_r, rx_r) = sync_channel::<Step>(1);
-    let (tx_w, rx_w) = sync_channel::<Step>(1);
+    let write = |s: Step, buf: &mut Vec<u8>, out: &mut dyn Write| {
+        buf.clear();
+        let tot = write_step(opt, idx, &s, rg_id, buf, out);
+        let _ = out.write_all(buf);
+        if crate::VERBOSE >= 3 {
+            eprintln!("[M::worker_pipeline::{:.3}*{:.2}] mapped {} bp in {} sequences", realtime(), percent_cpu(), tot, s.seqs.len());
+        }
+    };
+    // As kt_pipeline with min(-t, 3) workers: at most that many batches in memory. One: read, map, write in turn;
+    // two: the next batch read while one is mapped and written; three: reading, mapping and writing overlap.
+    let depth = nt.min(3);
+    if depth == 1 {
+        let mut buf: Vec<u8> = Vec::with_capacity(1 << 21);
+        while let Some(mut s) = read_step(opt, &mut fps) {
+            map_step(opt, idx, &mut s, &mut bufs);
+            write(s, &mut buf, &mut *out);
+        }
+        let _ = out.flush();
+        return 0;
+    }
+    let (tx_r, rx_r) = sync_channel::<Step>(0);
     std::thread::scope(|sc| {
-        // reader
         sc.spawn(move || {
             while let Some(s) = read_step(opt, &mut fps) {
                 if tx_r.send(s).is_err() {
@@ -319,19 +343,22 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
                 }
             }
         });
-        // writer
+        if depth == 2 {
+            let mut buf: Vec<u8> = Vec::with_capacity(1 << 21);
+            for mut s in rx_r {
+                map_step(opt, idx, &mut s, &mut bufs);
+                write(s, &mut buf, &mut *out);
+            }
+            let _ = out.flush();
+            return;
+        }
+        let (tx_w, rx_w) = sync_channel::<Step>(0);
+        let out = &mut out;
+        let write = &write;
         let writer = sc.spawn(move || {
-            let mut buf: Vec<u8> = Vec::with_capacity(1 << 24);
+            let mut buf: Vec<u8> = Vec::with_capacity(1 << 21);
             for s in rx_w {
-                buf.clear();
-                let tot = write_step(opt, idx, &s, rg_id, &mut buf);
-                if out.write_all(&buf).is_err() {
-                    // the C ignores write errors (fwrite); SIGPIPE ends a closed pipe
-                }
-                if crate::VERBOSE >= 3 {
-                    eprintln!("[M::worker_pipeline::{:.3}*{:.2}] mapped {} bp in {} sequences", realtime(), percent_cpu(), tot, s.seqs.len());
-                }
-                drop(s);
+                write(s, &mut buf, &mut **out);
             }
             let _ = out.flush();
         });
