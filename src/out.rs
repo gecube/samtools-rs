@@ -1,12 +1,10 @@
-//! Output sinks: SAM text (buffered) or BAM through BGZF: a noodles-bgzf writer on one thread, with threads blocks
-//! compressed on a worker pool (`Deflater`, which several files can share as htslib's files share a thread pool).
+//! Output sinks: SAM text (buffered) or BAM through BGZF, each block deflated with libdeflate at htslib's level and
+//! framed as noodles-bgzf frames it: on the calling thread, or with threads on a worker pool (`Deflater`, which
+//! several files can share as htslib's files share a thread pool).
 
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
-
-use noodles_bgzf as bgzf;
-use noodles_bgzf::io::writer::CompressionLevel;
 
 use crate::tpool::Pool;
 
@@ -165,7 +163,8 @@ fn lock(d: &SharedDeflater) -> MutexGuard<'_, Deflater> {
 }
 
 enum Inner {
-    St(bgzf::io::Writer<Box<dyn Write + Send>>),
+    /// The file, the libdeflate level, a buffer for the block; None once finished.
+    St(Option<Box<dyn Write + Send>>, i32, Vec<u8>),
     /// A file of a Deflater; finished (EOF written) or not.
     Mt(SharedDeflater, usize, bool),
 }
@@ -181,8 +180,7 @@ pub struct BgzfOut {
 impl BgzfOut {
     pub fn new(inner: Box<dyn Write + Send>, level: Option<u8>, threads: usize) -> Self {
         if threads == 0 {
-            let lvl = CompressionLevel::new(htslib_level(level)).unwrap_or_default();
-            let inner = Inner::St(bgzf::io::writer::Builder::default().set_compression_level(lvl).build_from_writer(inner));
+            let inner = Inner::St(Some(inner), htslib_level(level) as i32, Vec::new());
             return BgzfOut { inner, stage: Vec::with_capacity(BLOCK) };
         }
         Self::on(&Deflater::shared(threads, level), inner)
@@ -194,14 +192,17 @@ impl BgzfOut {
         BgzfOut { inner: Inner::Mt(d.clone(), sink, false), stage: Vec::with_capacity(BLOCK) }
     }
 
-    /// The staged data as one block (it is never larger than BLOCK, below noodles' own limit, so noodles keeps it whole).
+    /// The staged data as one block (never larger than BLOCK).
     fn emit(&mut self) -> io::Result<()> {
         if self.stage.is_empty() {
             return Ok(());
         }
         match &mut self.inner {
-            Inner::St(w) => {
-                w.write_all(&self.stage).and_then(|_| w.flush())?;
+            Inner::St(w, lvl, blk) => {
+                let n = deflate_block(*lvl, &self.stage, blk)?;
+                if let Some(w) = w {
+                    w.write_all(&blk[..n])?;
+                }
                 self.stage.clear();
             }
             Inner::Mt(d, sink, _) => {
@@ -253,9 +254,9 @@ impl BgzfOut {
     pub fn finish(mut self) -> io::Result<()> {
         self.emit()?;
         match &mut self.inner {
-            Inner::St(_) => match std::mem::replace(&mut self.inner, Inner::St(bgzf::io::Writer::new(Box::new(io::sink())))) {
-                Inner::St(w) => w.finish().and_then(|mut i| i.flush()),
-                Inner::Mt(..) => unreachable!(),
+            Inner::St(w, ..) => match w.take() {
+                Some(mut w) => w.write_all(&BGZF_EOF).and_then(|_| w.flush()),
+                None => Ok(()),
             },
             Inner::Mt(d, sink, done) => {
                 *done = true;
@@ -268,10 +269,17 @@ impl BgzfOut {
 impl Drop for BgzfOut {
     /// As noodles' writers on drop: the blocks given so far and the EOF block (what is still staged is lost).
     fn drop(&mut self) {
-        if let Inner::Mt(d, sink, done) = &mut self.inner
-            && !*done
-        {
-            let _ = lock(d).finish_sink(*sink);
+        match &mut self.inner {
+            Inner::St(w, ..) => {
+                if let Some(mut w) = w.take() {
+                    let _ = w.write_all(&BGZF_EOF).and_then(|_| w.flush());
+                }
+            }
+            Inner::Mt(d, sink, done) => {
+                if !*done {
+                    let _ = lock(d).finish_sink(*sink);
+                }
+            }
         }
     }
 }
