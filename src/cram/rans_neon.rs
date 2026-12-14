@@ -163,28 +163,28 @@ pub fn o0_x32(inp: &[u8], cp: usize, s3: &[u32; 4096], r: &mut [u32; 32], out: &
 }
 
 /// rans_uncompress_O1_32x16_neon's vector loop: rounds of 32 symbols, state z writing out[z * isz + k], while more
-/// than 64 input bytes remain and k < isz. `sfb[row * tot + m]` is a context's symbol for slot m, `fb[row * 256 + c]`
-/// its freq << 16 | start; `rs`/`rf` give each context's row offsets into them. The contexts start at 0. Returns the
-/// rounds done (the caller's scalar loop finishes, taking each state's context from what it wrote last).
+/// than 64 input bytes remain and k < isz. As in the C, the tables have a row per context: `sfb[ctx * 4096 + m]` is
+/// the symbol for slot m, `fb[ctx * 256 + c]` its freq << 16 | start (rows of contexts without a table are zero).
+/// The contexts start at 0. Returns the rounds done (the caller's scalar loop finishes, taking each state's context
+/// from what it wrote last).
+///
+/// SAFETY: `out` must be valid for writes of 32 * isz bytes; sfb must hold 256 * 4096 entries and fb 256 * 256.
 #[allow(clippy::too_many_arguments)]
-pub fn o1_x32(inp: &[u8], cp: &mut usize, r: &mut [u32; 32], out: &mut [u8], isz: usize, sfb: &[u8], fb: &[u32], rs: &[usize], rf: &[usize], shift: u32) -> usize {
-    if shift == 12 { o1_loop::<12>(inp, cp, r, out, isz, sfb, fb, rs, rf) } else { o1_loop::<10>(inp, cp, r, out, isz, sfb, fb, rs, rf) }
+pub unsafe fn o1_x32(inp: &[u8], cp: &mut usize, r: &mut [u32; 32], out: *mut u8, isz: usize, sfb: &[u8], fb: &[u32], shift: u32) -> usize {
+    assert!(sfb.len() >= 256 * 4096 && fb.len() >= 256 * 256);
+    unsafe { if shift == 12 { o1_loop::<12>(inp, cp, r, out, isz, sfb, fb) } else { o1_loop::<10>(inp, cp, r, out, isz, sfb, fb) } }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn o1_loop<const SHIFT: i32>(inp: &[u8], cp: &mut usize, r: &mut [u32; 32], out: &mut [u8], isz: usize, sfb: &[u8], fb: &[u32], rs: &[usize], rf: &[usize]) -> usize {
+unsafe fn o1_loop<const SHIFT: i32>(inp: &[u8], cp: &mut usize, r: &mut [u32; 32], out: *mut u8, isz: usize, sfb: &[u8], fb: &[u32]) -> usize {
     let mask = (1u32 << SHIFT) - 1;
-    let mut ls = [rs[0]; 32];
-    let mut lf = [rf[0]; 32];
+    let mut l = [0usize; 32];
     let base = inp.as_ptr();
-    let op = out.as_mut_ptr();
     let mut p = *cp;
     let mut k = 0;
-    assert!(out.len() >= 32 * isz && rs.len() == 256 && rf.len() == 256);
-    // SAFETY: ls[z]/lf[z] are row starts of sfb (1 << SHIFT entries) and fb (256 entries) and m < 1 << SHIFT, c < 256
-    // (the table builder guarantees the rows exist); z * isz + k < 32 * isz <= out.len(); a round starts with more
-    // than 64 bytes left and takes at most 64, and each load reads 16 bytes at most 48 past the round's start.
+    // SAFETY: l[z] < 256 and m < 1 << SHIFT <= 4096 index sfb, l[z] * 256 + c (c < 256) fb; z * isz + k < 32 * isz;
+    // a round starts with more than 64 bytes left and takes at most 64, and each load reads 16 bytes at most 48 past
+    // the round's start.
     unsafe {
         let maskv = vdupq_n_u32(mask);
         let lo16 = vdupq_n_u32(0xffff);
@@ -193,12 +193,11 @@ fn o1_loop<const SHIFT: i32>(inp: &[u8], cp: &mut usize, r: &mut [u32; 32], out:
                 let mut f32 = [0u32; 16];
                 for i in 0..16 {
                     let z = z0 + i;
-                    let m = r[z] & mask;
-                    let c = *sfb.get_unchecked(ls[z] + m as usize);
-                    f32[i] = *fb.get_unchecked(lf[z] + c as usize);
-                    *op.add(z * isz + k) = c;
-                    ls[z] = *rs.get_unchecked(c as usize);
-                    lf[z] = *rf.get_unchecked(c as usize);
+                    let m = (r[z] & mask) as usize;
+                    let c = *sfb.get_unchecked((l[z] << 12) + m) as usize;
+                    f32[i] = *fb.get_unchecked((l[z] << 8) + c);
+                    *out.add(z * isz + k) = c as u8;
+                    l[z] = c;
                 }
                 let mut rv = [vdupq_n_u32(0); 4];
                 for v in 0..4 {
@@ -466,6 +465,46 @@ mod tests {
                     assert_eq!(nx16_decode_scalar(&e, None).as_deref(), Some(&d[..]), "o1/{shift} scalar n={n}");
                     assert_eq!(nx16_decode(&e, None).as_deref(), Some(&d[..]), "o1/{shift} neon n={n}");
                 }
+            }
+        }
+    }
+
+    /// Timing of the rANS Nx16 blocks of a CRAM (BENCH_CRAM), NEON and scalar: cargo test --release bench_blocks
+    /// -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_blocks() {
+        use super::super::io::{Block, Input, RANSPR, ReadCont, read_container, read_sam_header};
+        let Ok(path) = std::env::var("BENCH_CRAM") else { return };
+        let mut inp = Input::new(crate::hts::open_src(&path).unwrap());
+        let mut def = [0u8; 26];
+        assert!(inp.read_exact(&mut def));
+        let mut fc = 0u64;
+        read_sam_header(&mut inp, def[4], def[5], &mut fc).unwrap();
+        let (mut empty, mut eof) = (false, 0);
+        let mut blocks: Vec<Vec<u8>> = Vec::new();
+        while let ReadCont::Ok(c) = read_container(&mut inp, def[4], def[5], &mut empty, &mut eof) {
+            for _ in 0..c.num_blocks {
+                let Some(b) = Block::read(&mut inp, def[4]) else { break };
+                if b.method == RANSPR {
+                    blocks.push(b.data);
+                }
+            }
+        }
+        let mut kinds: Vec<u8> = blocks.iter().map(|b| b[0]).collect();
+        kinds.sort();
+        kinds.dedup();
+        for order in kinds {
+            let sel: Vec<&Vec<u8>> = blocks.iter().filter(|b| b[0] == order).collect();
+            let bytes: usize = sel.iter().map(|b| nx16_decode(b, None).map_or(0, |v| v.len())).sum();
+            for scalar in [false, true] {
+                let t = std::time::Instant::now();
+                for b in &sel {
+                    let v = if scalar { nx16_decode_scalar(b, None) } else { nx16_decode(b, None) };
+                    std::hint::black_box(v);
+                }
+                let e = t.elapsed().as_secs_f64();
+                eprintln!("flags {order:#04x} {}: {} blocks, {:.1} MB in {:.3} s, {:.0} MB/s", if scalar { "scalar" } else { "neon" }, sel.len(), bytes as f64 / 1e6, e, bytes as f64 / 1e6 / e);
             }
         }
     }

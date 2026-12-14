@@ -656,6 +656,43 @@ fn nx16_o1(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
     if n == 4 { o1_states::<4>(inp, cp, &t, out_sz) } else { o1_states::<32>(inp, cp, &t, out_sz) }
 }
 
+/// The order-1 tables with a row per context, as the C's NEON decoder lays them out (sfb[256][4096], fb[256][256]),
+/// kept per thread. Rows of contexts without a table are zero, as in the compact tables: the rows the last block
+/// wrote are cleared when the next one has no table there.
+#[cfg(target_arch = "aarch64")]
+struct FullO1 {
+    sfb: Vec<u8>,
+    fb: Vec<u32>,
+    dirty: [bool; 256],
+}
+
+#[cfg(target_arch = "aarch64")]
+impl FullO1 {
+    fn fill(&mut self, t: &O1Tabs) {
+        if self.sfb.is_empty() {
+            self.sfb = vec![0; 256 * 4096];
+            self.fb = vec![0; 256 * 256];
+        }
+        for i in 0..256 {
+            let row = t.rows[i] as usize;
+            if row != 0 {
+                self.sfb[i * 4096..i * 4096 + t.tot].copy_from_slice(&t.sfb[row * t.tot..(row + 1) * t.tot]);
+                self.fb[i * 256..(i + 1) * 256].copy_from_slice(&t.fb[row * 256..(row + 1) * 256]);
+                self.dirty[i] = true;
+            } else if self.dirty[i] {
+                self.sfb[i * 4096..(i + 1) * 4096].fill(0);
+                self.fb[i * 256..(i + 1) * 256].fill(0);
+                self.dirty[i] = false;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+thread_local! {
+    static FULL_O1: std::cell::RefCell<FullO1> = const { std::cell::RefCell::new(FullO1 { sfb: Vec::new(), fb: Vec::new(), dirty: [false; 256] }) };
+}
+
 struct O1Tabs<'a> {
     rows: [u32; 256],
     sfb: &'a [u8],
@@ -716,10 +753,13 @@ fn o1_states<const N: usize>(inp: &[u8], mut cp: usize, t: &O1Tabs, out_sz: usiz
     let mut k = 0;
     #[cfg(target_arch = "aarch64")]
     if N == 32 && simd() {
-        // SAFETY: out has capacity out_sz >= 32 * isz; o1_x32 writes positions z * isz + k' for the k' it returns.
-        let o = unsafe { std::slice::from_raw_parts_mut(op, N * isz) };
         let rr: &mut [u32; 32] = (&mut r[..]).try_into().unwrap();
-        k = super::rans_neon::o1_x32(inp, &mut cp, rr, o, isz, t.sfb, t.fb, &rs, &rf, t.shift);
+        k = FULL_O1.with(|f| {
+            let mut f = f.borrow_mut();
+            f.fill(t);
+            // SAFETY: out has capacity out_sz >= 32 * isz; the tables are full size.
+            unsafe { super::rans_neon::o1_x32(inp, &mut cp, rr, op, isz, &f.sfb, &f.fb, t.shift) }
+        });
     }
     while k < isz && cp < fast_end {
         for z in 0..N {
