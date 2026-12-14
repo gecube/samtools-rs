@@ -1,7 +1,8 @@
 """Writes THIRD_PARTY_NOTICES.md (the notices of the C files the port derives from) and THIRD_PARTY_LICENSES.txt (the
 licences of the Rust crates compiled into the binary, and of libdeflate inside libdeflate-sys).
 
-Usage: python3 -I scripts/notices.py ORACLE_SRC   (the folder holding htslib-1.25, samtools-1.25, bcftools-1.25,
+Usage: python3 -I scripts/notices.py ORACLE_SRC   (the folder holding htslib-1.25 with its htscodecs, samtools-1.25,
+       bcftools-1.25, minibwa's tree,
        e.g. ../hts-conformance/oracle/src); run from the repository root after `cargo build`.
 """
 import json
@@ -14,7 +15,12 @@ PORTED = {
     "htslib 1.25": ("htslib-1.25", [
         "sam.c", "hts.c", "bgzf.c", "hfile.c", "faidx.c", "header.c", "hts_expr.c", "textutils.c", "kstring.c",
         "htslib/khash.h", "htslib/ksort.h", "vcf.c", "vcfutils.c", "tbx.c", "synced_bcf_reader.c", "regidx.c",
-        "realn.c", "probaln.c", "errmod.c", "kfunc.c"]),
+        "realn.c", "probaln.c", "errmod.c", "kfunc.c", "cram/cram_io.c", "cram/cram_decode.c", "cram/cram_codecs.c",
+        "cram/cram_index.c", "cram/open_trace_file.c"]),
+    "htscodecs (bundled with htslib 1.25)": ("htslib-1.25/htscodecs/htscodecs", [
+        "rANS_static.c", "rANS_static4x16pr.c", "rANS_static32x16pr.c", "rANS_static16_int.h", "rANS_word.h",
+        "rANS_byte.h", "arith_dynamic.c", "c_simple_model.h", "c_range_coder.h", "fqzcomp_qual.c", "tokenise_name3.c",
+        "pack.c", "rle.c", "varint.h", "utils.h"]),
     "samtools 1.25": ("samtools-1.25", [
         "sam_view.c", "bam_sort.c", "bam_cat.c", "bam_reheader.c", "bam_stat.c", "bam_index.c", "bam_quickcheck.c",
         "faidx.c", "sam_utils.c", "sam_opts.c", "bamshuf.c", "bam_mate.c", "bam_markdup.c", "bam_fastq.c",
@@ -26,9 +32,16 @@ PORTED = {
 }
 
 
+# Files whose notice is not a /* */ block with a copyright (htscodecs' public-domain rANS and range coder headers): their
+# first lines, as many as the notice takes.
+HEAD_LINES = {"rANS_word.h": 14, "rANS_byte.h": 14, "c_range_coder.h": 4}
+
+
 def notice(path):
     """The first comment block that carries a copyright: the file's licence notice as it stands."""
     text = open(path, encoding="utf-8", errors="replace").read()
+    if os.path.basename(path) in HEAD_LINES:
+        return "\n".join(text.split("\n")[:HEAD_LINES[os.path.basename(path)]])
     for m in re.finditer(r"/\*.*?\*/", text, re.S):
         if re.search(r"copyright", m.group(0), re.I):
             return m.group(0)
@@ -47,6 +60,9 @@ def notices(src):
            "licences in THIRD_PARTY_LICENSES.txt.", ""]
     for project, (folder, files) in PORTED.items():
         out += [f"## {project}", ""]
+        if project.startswith("htscodecs"):
+            out += ["The CRAM block codecs (`src/cram/rans.rs`, `arith.rs`, `fqzcomp.rs`, `tok3.rs`) are ported from these "
+                    "files.", ""]
         for f in files:
             out += [f"### {f}", "", "```", notice(os.path.join(src, folder, f)), "```", ""]
     out += minibwa_notices(os.path.join(src, MINIBWA))
