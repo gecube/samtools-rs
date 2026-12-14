@@ -18,25 +18,47 @@ const K: [u32; 64] = {
     ]
 };
 
+/// One 64-byte block, the 64 steps written out (the loop with its per-step round selection ran at half the speed).
+#[inline(always)]
 fn block(st: &mut [u32; 4], c: &[u8]) {
     let mut m = [0u32; 16];
     for (i, w) in m.iter_mut().enumerate() {
         *w = u32::from_le_bytes([c[4 * i], c[4 * i + 1], c[4 * i + 2], c[4 * i + 3]]);
     }
     let [mut a, mut b, mut cc, mut d] = *st;
-    for i in 0..64 {
-        let (f, g) = match i / 16 {
-            0 => ((b & cc) | (!b & d), i),
-            1 => ((d & b) | (!d & cc), (5 * i + 1) % 16),
-            2 => (b ^ cc ^ d, (3 * i + 5) % 16),
-            _ => (cc ^ (b | !d), (7 * i) % 16),
+    macro_rules! step {
+        ($f:expr, $a:ident, $b:ident, $c:ident, $d:ident, $i:expr, $g:expr) => {
+            $a = $b.wrapping_add($a.wrapping_add($f($b, $c, $d)).wrapping_add(K[$i]).wrapping_add(m[$g]).rotate_left(S[$i]));
         };
-        let t = d;
-        d = cc;
-        cc = b;
-        b = b.wrapping_add(a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]).rotate_left(S[i]));
-        a = t;
     }
+    let f = |x: u32, y: u32, z: u32| (x & y) | (!x & z);
+    let g = |x: u32, y: u32, z: u32| (z & x) | (!z & y);
+    let h = |x: u32, y: u32, z: u32| x ^ y ^ z;
+    let ii = |x: u32, y: u32, z: u32| y ^ (x | !z);
+    macro_rules! round4 {
+        ($fun:expr, $i:expr, $g0:expr, $g1:expr, $g2:expr, $g3:expr) => {
+            step!($fun, a, b, cc, d, $i, $g0);
+            step!($fun, d, a, b, cc, $i + 1, $g1);
+            step!($fun, cc, d, a, b, $i + 2, $g2);
+            step!($fun, b, cc, d, a, $i + 3, $g3);
+        };
+    }
+    round4!(f, 0, 0, 1, 2, 3);
+    round4!(f, 4, 4, 5, 6, 7);
+    round4!(f, 8, 8, 9, 10, 11);
+    round4!(f, 12, 12, 13, 14, 15);
+    round4!(g, 16, 1, 6, 11, 0);
+    round4!(g, 20, 5, 10, 15, 4);
+    round4!(g, 24, 9, 14, 3, 8);
+    round4!(g, 28, 13, 2, 7, 12);
+    round4!(h, 32, 5, 8, 11, 14);
+    round4!(h, 36, 1, 4, 7, 10);
+    round4!(h, 40, 13, 0, 3, 6);
+    round4!(h, 44, 9, 12, 15, 2);
+    round4!(ii, 48, 0, 7, 14, 5);
+    round4!(ii, 52, 12, 3, 10, 1);
+    round4!(ii, 56, 8, 15, 6, 13);
+    round4!(ii, 60, 4, 11, 2, 9);
     st[0] = st[0].wrapping_add(a);
     st[1] = st[1].wrapping_add(b);
     st[2] = st[2].wrapping_add(cc);
