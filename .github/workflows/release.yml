@@ -1,6 +1,6 @@
 name: Release
 
-# On a tag vX.Y.Z (Cargo.toml's version): build the macOS arm64 program, run the conformance harness (gecube/hts-conformance
+# On a tag vX.Y.Z (Cargo.toml's version): build the macOS arm64 programs, run the conformance harness (gecube/hts-conformance
 # at the commit pinned in CONFORMANCE, every slice and the 1M-read BAMs, then slice 5 again with SAMTOOLS_RS_ACCEL=all),
 # pack it with scripts/package.zsh (which checks the version it reports, its libraries and its minimum macOS), and
 # publish the archive and its SHA-256 as the tag's GitHub release.
@@ -68,9 +68,9 @@ jobs:
         run: |
           v=${GITHUB_REF_NAME#v}
           {
-            print "samtools-rs $v for macOS on Apple silicon: \`bin/samtools\` and \`bin/bcftools\` (one program, two names)."
+            print "samtools-rs $v for macOS on Apple silicon: \`bin/samtools\` and \`bin/bcftools\` (one program, two names), and \`bin/minibwa\` (minibwa r429)."
             print
-            print "Checked by this workflow against samtools/bcftools 1.25 (gecube/hts-conformance $(awk '$1 == "commit" {print $2}' CONFORMANCE), every slice, and slice 5 again with SAMTOOLS_RS_ACCEL=all). Bundling it with GenACGT: docs/GENACGT.md in the archive."
+            print "Checked by this workflow against samtools/bcftools 1.25 and minibwa r429 (gecube/hts-conformance $(awk '$1 == "commit" {print $2}' CONFORMANCE), every slice, and slice 5 again with SAMTOOLS_RS_ACCEL=all). Bundling it with GenACGT: docs/GENACGT.md in the archive."
             print
             print "SHA-256:"
             print
