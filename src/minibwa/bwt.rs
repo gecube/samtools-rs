@@ -461,6 +461,11 @@ impl Bwt {
             bwt.l2[i + 1] = u64::from_le_bytes(hdr[16 + i * 8..24 + i * 8].try_into().unwrap());
         }
         bwt.seq_len = bwt.l2[4];
+        // Not in the C: the rank functions index `data` unchecked from these counts, so a damaged header (counts out
+        // of order, or the primary past the end) is refused here rather than read past the BWT.
+        if bwt.l2.windows(2).any(|w| w[0] > w[1]) || bwt.primary > bwt.seq_len {
+            return None;
+        }
         let dl = data_len(bwt.seq_len) as usize;
         bwt.data = read_u64s(&mut f, dl);
         let mut nb = [0u8; 8];
