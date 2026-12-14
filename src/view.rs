@@ -658,7 +658,8 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 ret = 1;
             } else {
                 if s.is_count {
-                    c.set_required_fields(s.count_rf);
+                    // main_samview: with regions the count needs positions and CIGARs too (the overlap test).
+                    c.set_required_fields(s.count_rf | crate::cram::SAM_POS | crate::cram::SAM_RNAME | crate::cram::SAM_CIGAR);
                 }
                 for reg in regs {
                     let Some(go) = cram_query(c, &mut h, reg) else {
