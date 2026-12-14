@@ -16,10 +16,13 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 | 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter` | 34,365 / 34,371 (6 known: [bcftools#2629](https://github.com/samtools/bcftools/issues/2629), [#2630](https://github.com/samtools/bcftools/issues/2630)) |
 | 5 | bcftools `mpileup`, `call` (GenACGT's arguments: gVCF, ploidy, `-R` panels, `-V indels`), and `mpileup-call` (both in one process) | 820 / 820 |
 | 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `sort`, `collate` \| `fastq`, `fixmate`, `markdup`, bcftools `mpileup` \| `call` | 5,534 / 5,534 |
+| 7 | minibwa r429 (`0.7-r429-dirty`, GenACGT's aligner): `index` (default, `-l`, `-b`), `map` (GenACGT's arguments: `-t`, `-Y`, `-R`, `-H`, `-K`; paired files, one file, stdin) | 75 / 75 |
 
-The build gives two binaries, `samtools` and `bcftools`. BGZF output (BAM, compressed VCF, BCF) is byte for byte
-htslib's: the same libdeflate levels and the same block boundaries. In mpileup and call the floating point is the
-oracle's bit for bit (C's float/double types, its fused multiply-adds where Apple clang put them, libm).
+The build gives three binaries: `samtools` and `bcftools` (one program under two names), and `minibwa`, a port of the
+short-read aligner GenACGT ships, whose index and SAM are the C's byte for byte. BGZF output (BAM, compressed VCF,
+BCF) is byte for byte htslib's: the same libdeflate levels and the same block boundaries. In mpileup and call the
+floating point is the oracle's bit for bit (C's float/double types, its fused multiply-adds where Apple clang put them,
+libm).
 
 `bcftools mpileup-call <mpileup args> -- <call args>` is the port's own: mpileup and call in one process, the output the
 pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`) turns on NEON BAQ and, in `mpileup-call --gvcf`, a fast
@@ -29,16 +32,19 @@ genome, 5 Mb, Apple M4 Pro) that is 1.9 s against bcftools' 5.3 s (2.2 s against
 Releases (macOS on Apple silicon) are on GitHub: `samtools-rs-VERSION-macos-arm64.tar.gz` with its SHA-256, made and
 checked by `.github/workflows/release.yml` (`scripts/package.zsh`). Bundling it with GenACGT: `docs/GENACGT.md`.
 
-Next: minibwa.
+`minibwa map` runs at the C's speed or faster: on a 200 Mb synthetic genome with a million read pairs, at `-t 1` and
+`-t 8` (NOTES.md has the numbers, `minibwa` section). `minibwa index` builds the C's index with libsais (ported) by
+default, and with `-l` by a low-memory builder of its own (the C's is GPL'd), faster than the C's `-l`.
 
 Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge, cat and reheader), SAM text or FASTQ/FASTA, output is
-not CRAM, and BAM indexes are BAI only (no CSI). Speed matches samtools on
-the slice 1–2 commands measured, with the same `-@` (`STATUS.md` in hts-conformance).
+not CRAM, and BAM indexes are BAI only (no CSI). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
+besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
+(`STATUS.md` in hts-conformance).
 
 ## Build
 
 ```sh
-cargo build --release        # target/release/samtools and target/release/bcftools (Rust 2024 edition)
+cargo build --release        # target/release/samtools, bcftools and minibwa (Rust 2024 edition)
 ```
 
 It is not pure Rust. Deflate goes through libdeflate (C, via noodles-bgzf's `libdeflate` feature), as htslib's does.
@@ -80,6 +86,7 @@ twin is [samtools-go](https://github.com/gecube/samtools-go). Nearby projects do
 | Project | What it is | How it differs |
 |---|---|---|
 | [htslib](https://github.com/samtools/htslib), [samtools](https://github.com/samtools/samtools), [bcftools](https://github.com/samtools/bcftools) | the C library and tools | the originals: samtools-rs takes their command-line interface and output as its specification (1.25) |
+| [minibwa](https://github.com/lh3/minibwa) | Heng Li's short-read aligner, bwa-mem's successor, in C | the original of samtools-rs's `minibwa` (r429): its index and SAM are the specification |
 | [noodles](https://github.com/zaeleus/noodles) | Rust libraries for bioinformatics formats (BAM, SAM, BGZF, CSI, VCF, BCF, CRAM, …) | libraries, no samtools/bcftools commands; samtools-rs uses its BAM, SAM, BGZF and CSI crates for part of its input and output |
 | [rust-htslib](https://github.com/rust-bio/rust-htslib) | Rust bindings to the C htslib (through [hts-sys](https://github.com/rust-bio/hts-sys), which builds htslib from source) with a Rust API for BAM and BCF | the code that runs is htslib's C, with its speed and its quirks; samtools' and bcftools' own algorithms (sort, markdup, collate, mpileup, call, …) are not in htslib, so not in it |
 | [rust-bio-tools](https://github.com/rust-bio/rust-bio-tools) | command-line tools on rust-bio and rust-htslib: `vcf-match`, `vcf-to-txt`, `fastq-split`, `bam-depth`, `collapse-reads-to-fragments`, HTML reports | other tools with their own interfaces, not samtools/bcftools commands; its last release is 0.42.2 (April 2024) |
@@ -94,5 +101,6 @@ checked the results myself.
 
 ## License
 
-MIT (`LICENSE`). Most of the logic is ported from htslib and samtools. Those parts keep their original notices
-(`THIRD_PARTY_NOTICES.md`).
+MIT (`LICENSE`). Most of the logic is ported from htslib, samtools and bcftools (MIT/BSD) and minibwa (MIT), and
+minibwa's default index builder from libsais (Apache-2.0, bundled with minibwa). Those parts keep their original
+notices (`THIRD_PARTY_NOTICES.md`).

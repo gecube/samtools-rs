@@ -38,16 +38,45 @@ def notice(path):
 def notices(src):
     out = ["# Third-party notices", "",
            "Most of this port's logic is ported from the C sources of htslib 1.25, samtools 1.25 and bcftools 1.25, "
-           "function by function. The files it derives from are listed below with the notice at the top of each, as "
-           "it stands; the ported parts stay under them. They are under the MIT/Expat licence, except htslib's "
-           "`header.c` (3-clause BSD).", "",
+           "and (the `minibwa` binary) of minibwa r429 with the libsais it bundles, function by function. The files "
+           "it derives from are listed below with the notice at the top of each, as it stands; the ported parts stay "
+           "under them. They are under the MIT/Expat licence, except htslib's `header.c` and its CRAM code (`cram/`, "
+           "3-clause BSD) and the htscodecs library bundled with htslib (3-clause BSD; its rANS state code and range "
+           "coder are public domain), and libsais (Apache-2.0).", "",
            "The Rust crates compiled into the binary, and libdeflate inside libdeflate-sys, are listed with their "
            "licences in THIRD_PARTY_LICENSES.txt.", ""]
     for project, (folder, files) in PORTED.items():
         out += [f"## {project}", ""]
         for f in files:
             out += [f"### {f}", "", "```", notice(os.path.join(src, folder, f)), "```", ""]
+    out += minibwa_notices(os.path.join(src, MINIBWA))
     return "\n".join(out)
+
+
+MINIBWA = "minibwa-18bd00aaa868529c9dc5357a59d767d17d5da44a"
+
+
+def minibwa_notices(d):
+    """The `minibwa` binary: minibwa r429's licence and the notices of its files that carry one, and libsais'."""
+    lic = open(os.path.join(d, "LICENSE.txt")).read().rstrip("\n")
+    libsais = open(os.path.join(d, "libsais.c")).read()
+    libsais = libsais[:libsais.index("--*/") + 4]
+    out = [f"## minibwa r429 (lh3/minibwa {MINIBWA.split('-')[1]})", "",
+           "src/minibwa ports minibwa's C sources (main.c, index.c, map-main.c, map-algo.c, options.c, bwt.c, l2bit.c, "
+           "seed.c,\nlchain.c, align.c, pe.c, cs.c, format.c, bseq.c, kommon.c, kthread.c, ksw2*.c/ksw2.h, s2n-lite.h, "
+           "mbpriv.h,\nminibwa.h, ketopt.h, kseq.h, ksort.h). bwtgen.c and QSufSort.c (GPL-2 and HPND) are not ported: "
+           "`index -l` uses a\nbuilder written for this port; mimalloc and kalloc are not used.", "",
+           "### LICENSE.txt", "", "```", lic, "```", ""]
+    for f in ("kseq.h", "ksort.h"):
+        out += [f"### {f}", "", "```", notice(os.path.join(d, f)), "```", ""]
+    out += ["## libsais (as bundled with minibwa r429)", "",
+            "src/minibwa/libsais.rs ports parts of libsais.c and libsais64.c (the suffix array of an 8-bit text, one "
+            "thread). They\nare under the Apache License, Version 2.0, whose text is in THIRD_PARTY_LICENSES.txt (and "
+            "at\nhttp://www.apache.org/licenses/LICENSE-2.0). The port changes them: it is in Rust, generic over the "
+            "32- and 64-bit\nindex, without the OpenMP, BWT, GSA, LCP and unBWT code, and with only the 6k and 1k "
+            "variants of the 32-bit-symbol\nrecursion (the 1k one standing in for the 4k and 2k ones).", "",
+            "### libsais.c, libsais64.c", "", "```", libsais, "```", ""]
+    return out
 
 
 LICENSE_FILES = re.compile(r"^(LICEN[CS]E|COPYING|UNLICENSE|NOTICE)", re.I)

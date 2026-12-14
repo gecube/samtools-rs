@@ -46,6 +46,24 @@ ported from the C.
 | `cram/tok3.rs` | htscodecs tokenise_name3.c `tok3_decode_names`, `decode_name` |
 | `cram/bz2.rs`, `cram/md5.rs` | bzip2 blocks through the platform libbz2 (`BZ2_bzBuffToBuffDecompress`); MD5 for the slice reference checksums |
 | `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfsort.c, vcfconcat.c (`--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
+| `minibwa/main.rs` | minibwa r429 (lh3/minibwa 18bd00a) main.c: `main`, `usage`, `version` |
+| `minibwa/mapmain.rs` | map-main.c `main_map` (both option passes), `mb_map_file`, `worker_pipeline` (batches and fragments, "/1" "/2" trimming, sub-batches, per-batch insert sizes, output loop), `worker_for_se_batch`, `worker_for_pe`, `mb_insert_hdr`, `set_ins_size`, `yes_or_no`, `usage_map`; map-algo.c `mb_idx_load`; kthread.c `kt_for`/`kt_pipeline` as threads and channels |
+| `minibwa/index.rs` | index.c `main_index`, `mb_bwt_libsais`, `sa_to_bwt` |
+| `minibwa/libsais.rs` | libsais.c/libsais64.c as minibwa bundles them: `libsais` (8-bit text, one thread) through `libsais_main_8u`, and of `libsais_main_32s_recursion` the 6k and 1k variants (the 4k and 2k ones fall back to 1k) |
+| `minibwa/bwtlow.rs` | `index -l`: the port's own blockwise BWT builder (bwtgen.c is GPL-2 and not ported); `mb_bwt_gen_sa`'s samples by LF walks from the block starts |
+| `minibwa/bwt.rs` | bwt.c: `mb_bwt_init_from_raw` (as an encoder fed in order), `mb_bwt_rank11/1a/2a`, `mb_bwt_extend`, `mb_bwt_smem_batch` (its queue and prefetches), `bwt_invPsi`, `mb_bwt_sa_batch`, `mb_bwt_count_kmer`, `mb_bwt_cache`, `mb_bwt_load`, `mb_bwt_save` |
+| `minibwa/l2b.rs` | l2bit.c: `l2b_import`, `l2b_format_seq` (the seeded base for ambiguous ones), `l2b_add_seq`, `l2b_save`, `l2b_load`, `l2b_save_pac`, `l2b_intv2cid`, `l2b_getseq`, `l2b_getambi` |
+| `minibwa/kseq.rs` | kseq.h (kstream, `ks_getuntil2`, `kseq_read`) over zlib's gzread; bseq.c `mb_bseq_read`, `mb_bseq_read_frag`, `kseq2bseq`, `mb_qname_same` |
+| `minibwa/ketopt.rs` | ketopt.h (argument permutation included: it shows in @PG CL) |
+| `minibwa/opt.rs` | options.c (`mb_opt_init`, `mb_opt_preset`, `mb_opt_adap`), minibwa.h flags |
+| `minibwa/seed.rs` | seed.c: `mb_seed_intv_batch`, `mb_seed_sort_dedup`, `mb_anchor`, `process_batch`, `mb_anchor_dedup`, `mb_anchor_sort` |
+| `minibwa/lchain.rs` | lchain.c: `mb_lchain_dp`, `comput_sc`, `mb_chain_backtrack`, `mb_chain_bk_end`, `compact_a` |
+| `minibwa/hit.rs` | map-algo.c: `mb_gen_hit`, `mb_hit_set_coor`, `mb_cal_mblen`, `mb_cal_high_cov`, `mb_split_hit`, `mb_sync_hits`, `mb_set_parent`, `mb_set_sam_pri`, `mb_select_sub`, `mb_hit_sort`, `mb_filter_hits`, `mb_squeeze_a`, `mb_set_mapq`, `mb_set_inv_mapq`, `mb_map_sai` |
+| `minibwa/align.rs` | align.c: `mb_align_skeleton`, `mb_align1`, `mb_align1_inv`, `mb_align_pair`, `mm_test_zdrop`, `mb_fix_cigar`, `mm_update_cigar_eqx`, `mb_update_extra`, `mb_append_cigar`, `mm_fix_bad_ends`, `mm_filter_bad_seeds(_alt)`, `mb_max_stretch`, `mb_update_dp_max` |
+| `minibwa/ksw2.rs`, `minibwa/simd.rs` | ksw2_extz2_sse.c, ksw2_extd2_sse.c, ksw2_ll_sse.c and ksw2.h (`ksw_backtrack`, `ksw_apply_zdrop`, `ksw_gen_nt4_mat`); s2n-lite.h, the C's mapping of the SSE intrinsics to NEON |
+| `minibwa/pe.rs` | pe.c: `mb_pestat`, `mb_pair_hits`, `mb_pair_score`, `mb_matesw`, `mb_matesw_core`, `mb_matesw_align`, `mb_ungap`, `mb_hit_sum_score`, `mb_pair` |
+| `minibwa/format.rs`, `minibwa/cs.rs` | format.c (`mb_fmt_sam_hdr`, `sam_write_rg_line`, `mb_escape`, `mb_fmt_sam`, `write_sam_cigar`); cs.c (`-b cs/ds/MD`) |
+| `minibwa/radix.rs`, `minibwa/util.rs` | ksort.h `KRADIX_SORT_INIT` (not stable: ported as is, since equal keys end in its order); kommon.c tables and `kom_parse_num`, mbpriv.h `mb_log2` and the hashes |
 
 ## Decisions
 - bcftools is the same program: Cargo.toml builds `src/main.rs` twice, as `samtools` and as `bcftools`, and
@@ -116,3 +134,66 @@ ported from the C.
   minhash or template-coordinate, merge `-R/-L/-b/-h/-r`, cat's CRAM options, reheader `-c`, faidx `-o` with regions
   and FASTQ mode, and the view filters outside the contract (`-L`, `-r/-R`, `-d/-D`, `-s`, `-P`, `-p`, `-U`, `-M`,
   `-X`); they exit 1 with a message.
+
+### minibwa (slice 7)
+
+- A third binary, `minibwa` (src/minibwa/main.rs), with its own module tree: it shares no code with samtools/bcftools.
+  It is minibwa r429 (lh3/minibwa 18bd00a), the build GenACGT ships (`make omp=0`, mimalloc, so no kalloc). `minibwa
+  version` and `map --version` print `0.7-r429-dirty (samtools-rs <version>)`; @PG VN stays `0.7-r429-dirty`.
+- Floating point is the C's bit for bit: Apple clang fused some multiply-adds into FMAs on arm64 (in mb_log2, the
+  chaining gap cost, `mb_opt_adap`, the mapping qualities, the pair score, the insert-size statistics, the long-read
+  DP rescoring; found in the oracle's disassembly), and the aarch64 build of the port fuses exactly those (`fmadd`,
+  `fmsub` in util.rs). The C built for x86-64 (`-msse4.2`) fuses none, and neither does the port there. log, exp, pow,
+  erfc are libm's, as in the C.
+- ksw2's kernels are written once against a 128-bit vector trait (simd.rs) with the SSE intrinsics' semantics: NEON on
+  aarch64 (as s2n-lite.h maps them), SSE4.1 on x86-64 after runtime detection, and a scalar version of the same lanes
+  as the fallback. They compute every 16-byte block the C computes, those outside the band included (their values feed
+  the band's edges), on the C's buffer layout. A test checks the scalar lanes against NEON on random alignments; the
+  x86-64 code type-checks (no x86-64 Mac at hand to run it).
+- The SMEM search (`mb_bwt_smem_batch`), the batched suffix-array lookup and the FM-index rank keep the C's prefetches
+  (`prfm` on aarch64, `_mm_prefetch` on x86-64). The radix sorts are ksort.h's, as is (they are not stable, and equal
+  keys end in their order).
+- Threads: a reader thread cuts the batches exactly as the C (`-K`; insert sizes are estimated per batch), the mapping
+  runs on `-t` threads over the C's sub-batches and then over the pairs, and a writer thread formats and writes; up to
+  three batches are in flight, as in kt_pipeline. Within a batch the threads only change who maps which read, not any
+  read's result, so the output is the same for every `-t` (the @PG CL aside). Scratch buffers (DP matrices, anchors,
+  chains) are kept per thread across reads. The system allocator is used: in a `sample` profile of `map -t 8` on a
+  200 Mb genome, malloc and free took about 1% of the samples, too little to pay for a new crate (mimalloc). The
+  writer flushes every megabyte of SAM and at most three batches are in flight (fewer for `-t` 1 and 2), which keeps
+  the port's peak memory at the C's.
+- `index`, default: libsais ported (Apache-2.0, bundled with minibwa; its notice is in THIRD_PARTY_NOTICES.md), one
+  thread, the 32-bit index while the doubled genome fits as in the C and 64-bit past it. An SA-IS written for the port
+  first was correct but 2.3 times slower than libsais.
+- `index -l`: bwtgen.c is GPL-2 and is not ported. bwtlow.rs builds the same BWT in blocks from the text's end: each
+  block's suffixes are ranked among the indexed part's by backward search, sorted among themselves by suffix-sorting
+  one string (W[m] = 3*X[m] + 2*[X[m..]U > U] + 1, then 3*U[0] + 2: the flag decides ties past the block end, and the
+  terminator falls between the flags), and merged into the BWT. Blocks are `-b` long but at least 1/64 of the text, so
+  the merges stay few; two BWT buffers are reused. The sampled suffix array then comes from LF walks started at the
+  rows of the block starts (tracked through the merges), interleaved and on `-t` threads (default 4); the C walks once
+  over the whole text. Peak memory is the C's -l's order (the BWT twice at the last merge, or the BWT and the samples).
+- The C's bwtgen fails on tiny texts, after writing its input .pac as the .l2b: a crash (SIGSEGV) on an empty genome
+  and on one of 9 bases, exit 1 when the first block (`-b` as an unsigned int, capped by the text length; 0 for no cap)
+  is under 16 bases. The port does the same. It does not mirror bwtgen's other crashes on tiny inputs with tiny `-b`
+  (for example `-b 16` on 17 or 25 bases): there it writes the right index.
+- Refused (`minibwa map: option not supported by this port`, exit 1): `--meth`, `-f` (PAF), `--chain-only`; `index
+  --meth`; the subcommands `mem`, `fa2bit`, `genraw`, `raw2bwt`, `genbwt`, `gensa`, `getref`, `bench`, `fastmap`.
+  Ported though GenACGT does not use them: `-x` presets, `--hic`, `-5`, `-P`, `-u`, `-y`, `-b cs|ds|MD`, `--eqx`,
+  `--outn`, `--outs`, `--xa`, `-I`, `-O`, `-E`, `-k`, `-c`, `-g`, `-w`, `-W`, `-l`, `-m`, `-p`, `-N`, `-A`, `-B`, `-U`,
+  `-s`, `--rescue`, `--pe`, `--long`, `--adap`, `-o`; `--mmap` reads the index into memory (same output);
+  `--kalloc` without `=yes|no` crashes as in the C; the `--dbg-*` options are accepted and print nothing.
+- Error paths as the C's: a missing index aborts (SIGABRT) after "[E::main_map] failed to load the index. ABORT!"; a
+  bad `-R` exits 1 before any output; an unreadable read file leaves the header and exits 0; three consecutive reads
+  of one name abort.
+- Where the C is undefined the port picks: a gzip stream that gzread reports corrupt ends the input there (the C goes on
+  with a negative buffer end); a read byte >= 128 is copied as is when reverse-complemented (the C reads before
+  kom_comp_table).
+- Speed (Apple M4 Pro, macOS, the C oracle and the port run alternately, medians; wall s / CPU s / peak RSS MB):
+
+  | run | C minibwa | port |
+  |---|---|---|
+  | `index`, 200 Mb synthetic genome (3 runs) | 11.85 / 11.49 / 2290 | 11.20 / 10.97 / 2292 |
+  | `index -l`, same genome (2 runs) | 116.3 / 115.6 / 560 | 99.8 / 103.1 / 518 |
+  | `map -t 1 -Y -R`, corpus pe150 (100k pairs, 2.4 Mb genome; 5 runs) | 1.47 / 1.46 / 175 | 1.42 / 1.41 / 188 |
+  | `map -t 8 -Y -R`, corpus pe150 (5 runs) | 0.35 / 1.49 / 182 | 0.34 / 1.50 / 191 |
+  | `map -t 8 -Y -R`, 1M pairs of 150 bp on the 200 Mb genome (5 runs) | 4.39 / 30.64 / 1666 | 4.22 / 29.72 / 1516 |
+  | `map -t 1 -Y -R`, same reads (3 runs) | 29.86 / 29.76 / 1086 | 29.39 / 29.29 / 1073 |

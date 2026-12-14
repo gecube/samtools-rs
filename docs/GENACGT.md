@@ -1,9 +1,9 @@
 # samtools-rs in GenACGT
 
-samtools-rs is a Rust port of samtools and bcftools 1.25. It keeps their command-line interface, and on the commands
-and arguments it covers its output is theirs byte for byte. This note is for bundling it with
-[GenACGT](https://github.com/Okungurov/GenACGT) next to the stock tools: what is covered, how to use it for the
-whole-genome gVCF step, what it gains there, and how to check it.
+samtools-rs is a Rust port of samtools and bcftools 1.25, and of minibwa r429, the aligner GenACGT ships. It keeps
+their command-line interface, and on the commands and arguments it covers its output is theirs byte for byte. This
+note is for bundling it with [GenACGT](https://github.com/Okungurov/GenACGT) next to the stock tools: what is covered,
+how to use it for the whole-genome gVCF step and for alignment, what it gains there, and how to check it.
 
 ## What a release holds
 
@@ -12,8 +12,9 @@ whole-genome gVCF step, what it gains there, and how to check it.
 | File | What |
 |---|---|
 | `bin/samtools`, `bin/bcftools` | one program under two names; it chooses by the name it is run as (argv[0]), so keep these two names, in a folder of their own |
+| `bin/minibwa` | minibwa r429 (`index`, `map`), a program of its own |
 | `LICENSE` | MIT |
-| `THIRD_PARTY_NOTICES.md` | the htslib/samtools/bcftools code the port derives from (MIT/BSD), file by file |
+| `THIRD_PARTY_NOTICES.md` | the htslib/samtools/bcftools and minibwa code the port derives from (MIT/BSD), file by file, and libsais (Apache-2.0) |
 | `THIRD_PARTY_LICENSES.txt` | the Rust crates compiled in, and libdeflate, with their licence texts (MIT, Apache-2.0, Zlib, Unlicense) |
 | `CONFORMANCE` | the hts-conformance commit it passed, and the counts |
 | `docs/GENACGT.md` | this note |
@@ -21,7 +22,9 @@ whole-genome gVCF step, what it gains there, and how to check it.
 The program links only macOS's own libraries (`/usr/lib/libz.1.dylib`, `/usr/lib/libSystem.B.dylib`; libdeflate 1.27
 is built in), its minimum macOS is 26.0, and it is arm64. The release workflow checks all three before it publishes.
 `samtools --version` and `bcftools --version` name the port and its version on the first line
-(`bcftools 1.25 (samtools-rs VERSION)`), so GenACGT's Tools window can tell it from the stock tools.
+(`bcftools 1.25 (samtools-rs VERSION)`), so GenACGT's Tools window can tell it from the stock tools; `minibwa version`
+prints `0.7-r429-dirty (samtools-rs VERSION)` (the stock one prints `0.7-r429-dirty`), while the SAM's @PG keeps
+`VN:0.7-r429-dirty`.
 
 ## How it is checked
 
@@ -33,6 +36,11 @@ female sample, chrM at 600x; a bgzipped reference too). Slices 1-5 pass on macOS
 misbehaviours of samtools/bcftools themselves (filed upstream). BGZF output (BAM, compressed VCF, BCF) is byte for
 byte htslib's: the same libdeflate levels and the same block boundaries.
 
+minibwa (slice 7) is checked against minibwa r429 built as GenACGT builds it (`make omp=0`): `index` with the default
+builder, `-l` and `-l -b 200k`, and `map` with no options and with GenACGT's (`-t 4 -Y -R ... -H file|string`, `-K 50m`,
+`-K 2m`), on paired files, single-end and long reads, interleaved stdin and malformed read files: 75 of 75. The
+index's bytes and the SAM's are compared (the @PG line included); `[M::...]` progress lines on stderr are not.
+
 ## What GenACGT calls, and what is covered
 
 | Covered (GenACGT's arguments) | Not covered |
@@ -40,6 +48,7 @@ byte htslib's: the same libdeflate levels and the same block boundaries.
 | samtools `view`, `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import` | samtools `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit), samtools `coverage` |
 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter`, `mpileup`, `call` | bcftools `consensus`, `convert` |
 | BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup), SAM, FASTQ, FASTA, VCF, BCF | CRAM output; CRAM into merge, cat, reheader |
+| minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
 guess. So it does not replace the stock tools: use it where it is checked and where it pays, and keep samtools and
@@ -95,15 +104,47 @@ about 3-4 minutes. That is an estimate from synthetic data: real reads have more
 takes fewer positions (about 95-99.6% of SNP sites on the synthetic and 1000 Genomes test data), while BAQ, which
 NEON speeds up, weighs more on real data.
 
+## minibwa
+
+`bin/minibwa` takes GenACGT's calls unchanged:
+
+```
+minibwa index [-l] REF.fa REF.fa
+minibwa map -t N -Y [-K 50m] -R '@RG\tID:...\tSM:...' [-H kitcard.txt] REF.fa R1.fq.gz R2.fq.gz > out.sam
+```
+
+(one read file, or `-` for interleaved reads on stdin, as well). The index it writes (`.l2b`, `.mbw`) is the C's byte
+for byte, with or without `-l`, so either program can map with an index the other built; the SAM is the C's byte for
+byte for every `-t` (only the @PG CL line differs when `-t` does, as in the C).
+
+It is about as fast as the C, not faster: the work is the same FM-index search and SIMD alignment, ported as they are.
+Measured with synthetic data on an Apple M4 Pro (the C and the port run alternately, medians; wall / CPU / peak memory):
+
+| | minibwa r429 | samtools-rs |
+|---|---|---|
+| `index`, 200 Mb genome | 11.9 s / 11.5 s / 2.3 GB | 11.2 s / 11.0 s / 2.3 GB |
+| `index -l`, 200 Mb genome | 116 s / 116 s / 560 MB | 100 s / 103 s / 518 MB |
+| `map -t 8 -Y -R`, 1M pairs of 150 bp on that genome | 4.39 s / 30.6 s / 1.67 GB | 4.22 s / 29.7 s / 1.52 GB |
+| `map -t 1 -Y -R`, same reads | 29.9 s / 29.8 s / 1.09 GB | 29.4 s / 29.3 s / 1.07 GB |
+
+Options outside GenACGT's are ported too (presets, scoring, pairing, `-b cs|ds|MD`, ...) but checked only on the
+synthetic sets; `map --meth`, `-f` (PAF), `--chain-only`, `index --meth` and the subcommands other than `index`, `map`
+and `version` are refused.
+
 ## Checking it in GenACGT
 
 The gVCF made with the port must equal the one made with bcftools: run `tools/validate/hg002_chr20.sh` (or one export)
 with the port off and on and compare the pieces (`bcftools view` of each, or the files' bytes, which are equal too).
 Any difference is a bug in the port: please send the command and the input region.
 
+For minibwa: map one kit with the stock minibwa and with the port, same arguments, and compare the SAM files (`cmp`);
+the index files can be compared the same way.
+
 ## Limits of this release
 
-- macOS on Apple silicon only.
+- macOS on Apple silicon only. (minibwa's x86-64 SSE4.1 code compiles but has not been run.)
+- minibwa `index -l` on a genome of under 8 bases or of exactly 9 fails as the C's does (exit 1 or a crash), after
+  writing the .l2b.
 - CRAM is read, not written; merge, cat and reheader take BAM only. CRAM decoding is single-threaded (`-@` does not
   split it). The reference is never fetched over the network: `-T`/`-f`, then REF_CACHE and local REF_PATH
   directories by the @SQ M5, then the @SQ UR file.

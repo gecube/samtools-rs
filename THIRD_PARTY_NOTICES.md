@@ -1,6 +1,6 @@
 # Third-party notices
 
-Most of this port's logic is ported from the C sources of htslib 1.25, samtools 1.25 and bcftools 1.25, function by function. The files it derives from are listed below with the notice at the top of each, as it stands; the ported parts stay under them. They are under the MIT/Expat licence, except htslib's `header.c` and its CRAM code (`cram/`, 3-clause BSD) and the htscodecs library bundled with htslib (3-clause BSD; its rANS state code and range coder are public domain).
+Most of this port's logic is ported from the C sources of htslib 1.25, samtools 1.25 and bcftools 1.25, and (the `minibwa` binary) of minibwa r429 with the libsais it bundles, function by function. The files it derives from are listed below with the notice at the top of each, as it stands; the ported parts stay under them. They are under the MIT/Expat licence, except htslib's `header.c` and its CRAM code (`cram/`, 3-clause BSD) and the htscodecs library bundled with htslib (3-clause BSD; its rANS state code and range coder are public domain), and libsais (Apache-2.0).
 
 The Rust crates compiled into the binary, and libdeflate inside libdeflate-sys, are listed with their licences in THIRD_PARTY_LICENSES.txt.
 
@@ -2313,4 +2313,146 @@ THE SOFTWARE.  */
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
 */
+```
+
+## minibwa r429 (lh3/minibwa 18bd00aaa868529c9dc5357a59d767d17d5da44a)
+
+src/minibwa ports minibwa's C sources (main.c, index.c, map-main.c, map-algo.c, options.c, bwt.c, l2bit.c, seed.c,
+lchain.c, align.c, pe.c, cs.c, format.c, bseq.c, kommon.c, kthread.c, ksw2*.c/ksw2.h, s2n-lite.h, mbpriv.h,
+minibwa.h, ketopt.h, kseq.h, ksort.h). bwtgen.c and QSufSort.c (GPL-2 and HPND) are not ported: `index -l` uses a
+builder written for this port; mimalloc and kalloc are not used.
+
+### LICENSE.txt
+
+```
+The MIT License
+
+Copyright (c) 2025-     Dana-Farber Cancer Institute
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+THIRD-PARTY SOFTWARE NOTICES
+
+This project includes the source code from the following projects:
+
+ * libsais: Apache 2 License. Copyright (c) 2021-2025 Ilya Grebnov <ilya.grebnov@gmail.com>
+ * mimalloc: MIT License. Copyright (c) 2018-2026 Microsoft Corporation, Daan Leijen
+
+It is optionally built on the following projects (disabled with "make gpl=0"):
+
+ * QSufSort: HPND License. Copyright (c) 1999 N. Jesper Larsson
+ * bwtgen: GPL 2 License. Copyright (c) 2004 Wong Chi Kwong
+```
+
+### kseq.h
+
+```
+/* The MIT License
+
+   Copyright (c) 2008, 2009, 2011 Attractive Chaos <attractor@live.co.uk>
+
+   Permission is hereby granted, free of charge, to any person obtaining
+   a copy of this software and associated documentation files (the
+   "Software"), to deal in the Software without restriction, including
+   without limitation the rights to use, copy, modify, merge, publish,
+   distribute, sublicense, and/or sell copies of the Software, and to
+   permit persons to whom the Software is furnished to do so, subject to
+   the following conditions:
+
+   The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+*/
+```
+
+### ksort.h
+
+```
+/* The MIT License
+
+   Copyright (c) 2008, 2011 Attractive Chaos <attractor@live.co.uk>
+
+   Permission is hereby granted, free of charge, to any person obtaining
+   a copy of this software and associated documentation files (the
+   "Software"), to deal in the Software without restriction, including
+   without limitation the rights to use, copy, modify, merge, publish,
+   distribute, sublicense, and/or sell copies of the Software, and to
+   permit persons to whom the Software is furnished to do so, subject to
+   the following conditions:
+
+   The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+*/
+```
+
+## libsais (as bundled with minibwa r429)
+
+src/minibwa/libsais.rs ports parts of libsais.c and libsais64.c (the suffix array of an 8-bit text, one thread). They
+are under the Apache License, Version 2.0, whose text is in THIRD_PARTY_LICENSES.txt (and at
+http://www.apache.org/licenses/LICENSE-2.0). The port changes them: it is in Rust, generic over the 32- and 64-bit
+index, without the OpenMP, BWT, GSA, LCP and unBWT code, and with only the 6k and 1k variants of the 32-bit-symbol
+recursion (the 1k one standing in for the 4k and 2k ones).
+
+### libsais.c, libsais64.c
+
+```
+/*--
+
+This file is a part of libsais, a library for linear time suffix array,
+longest common prefix array and burrows wheeler transform construction.
+
+   Copyright (c) 2021-2025 Ilya Grebnov <ilya.grebnov@gmail.com>
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+Please see the file LICENSE for full copyright information.
+
+--*/
 ```
