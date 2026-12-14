@@ -89,12 +89,15 @@ struct Job {
     rf: u32,
     range_refid: i32,
     bams: Packed,
+    /// Convert the records here (bulk_cram_to_bam), or only check that they convert.
+    bulk: bool,
 }
 
 /// A decoded slice with its records as BAM (s->bl), or a failure (j->exit_code).
 struct Done {
     s: Slice,
     bams: Packed,
+    rf: u32,
     ok: bool,
 }
 
@@ -103,9 +106,10 @@ thread_local! {
     static TMP: std::cell::RefCell<Record> = std::cell::RefCell::new(Record::default());
 }
 
-/// cram_decode_slice_thread: cram_decode_slice, then bulk_cram_to_bam.
+/// cram_decode_slice_thread: cram_decode_slice, then bulk_cram_to_bam. With a single decoding thread the records are
+/// only checked here and converted as they are read, on the reading thread, which has the time.
 fn decode_job(j: Job) -> Done {
-    let Job { env, comp, ref_seq_start, mut s, rf, range_refid, mut bams } = j;
+    let Job { env, comp, ref_seq_start, mut s, rf, range_refid, mut bams, bulk } = j;
     let mut unsorted = false;
     let mut c_unsorted = false;
     let mut ctx = Ctx {
@@ -120,11 +124,15 @@ fn decode_job(j: Job) -> Done {
         ignore_md5: false,
     };
     let mut ci = ContInfo { comp: &comp, ref_seq_start, unsorted: &mut c_unsorted };
-    let ok = s.decode(&mut ctx, &mut ci).is_ok()
-        && TMP.with(|t| s.bulk_to_bam(rf, &env.prefix, &env.rg_names, &mut bams, &mut t.borrow_mut()).is_ok());
-    // Only a range query reads the records' positions again (cram_get_seq).
-    s.release_buffers(range_refid == -2);
-    Done { s, bams, ok }
+    let mut ok = s.decode(&mut ctx, &mut ci).is_ok();
+    if bulk {
+        ok = ok && TMP.with(|t| s.bulk_to_bam(rf, &env.prefix, &env.rg_names, &mut bams, &mut t.borrow_mut()).is_ok());
+        // Only a range query reads the records' positions again (cram_get_seq).
+        s.release_buffers(range_refid == -2);
+    } else {
+        ok = ok && TMP.with(|t| s.check_bam(rf, &env.prefix, &env.rg_names, &mut t.borrow_mut()).is_ok());
+    }
+    Done { s, bams, rf, ok }
 }
 
 /// The threaded reader's state (fd->pool, fd->rqueue, fd->ctr_mt, fd->job_pending, fd->bl).
@@ -132,6 +140,10 @@ struct Mt {
     pool: Pool<Job, Done>,
     /// The results queue's size: nthreads*2 (hts_set_threads) or the pool size*1.3+1 (a shared pool).
     qsize: usize,
+    /// Records converted on the decoding threads (more than one of them).
+    bulk: bool,
+    /// The required fields the current slice was decoded with.
+    rf: u32,
     /// The container of each job in flight, in dispatch order.
     inflight: VecDeque<CRef>,
     ctr: Option<CRef>,
@@ -268,6 +280,8 @@ impl CramReader {
         self.mt = Some(Box::new(Mt {
             pool: Pool::new(n, decode_job),
             qsize,
+            bulk: n > 1,
+            rf: 0,
             inflight: VecDeque::new(),
             ctr: None,
             ctr_mt: None,
@@ -690,8 +704,8 @@ impl CramReader {
                 break;
             }
             let comp = c.comp.clone().unwrap();
-            let bams = m.free.pop().unwrap_or_default();
-            m.pool.dispatch(Job { env, comp, ref_seq_start: c.c.ref_seq_start, s: sl, rf, range_refid, bams });
+            let bams = if m.bulk { m.free.pop().unwrap_or_default() } else { Packed::default() };
+            m.pool.dispatch(Job { env, comp, ref_seq_start: c.c.ref_seq_start, s: sl, rf, range_refid, bams, bulk: m.bulk });
             m.inflight.push_back(c);
             // Read on while the results queue holds no more than qsize.
             if m.pool.n_output() > m.qsize {
@@ -717,6 +731,7 @@ impl CramReader {
         c.curr_slice.set(d.s.slice_num);
         m.ctr = Some(c);
         m.bams = d.bams;
+        m.rf = d.rf;
         let mut sl = d.s;
         sl.curr_rec = 0;
         self.slice = Some(sl);
@@ -770,16 +785,25 @@ impl CramReader {
     pub fn read(&mut self, b: &mut Record) -> Result<bool, ReadErr> {
         match self.get_seq() {
             Ok(Some(i)) => {
-                if let Some(m) = &self.mt {
-                    // cram_get_bam_seq with s->bl: the record converted on the decoding thread.
-                    m.bams.get(i, b);
-                    return Ok(true);
+                let s = self.slice.as_ref().unwrap();
+                match &self.mt {
+                    // cram_get_bam_seq with s->bl: the record converted on a decoding thread.
+                    Some(m) if m.bulk => {
+                        m.bams.get(i, b);
+                        Ok(true)
+                    }
+                    // Checked on the decoding thread, so it cannot fail here.
+                    Some(m) => match s.to_bam(i, m.rf, &self.prefix, &self.rg_names, b) {
+                        Ok(()) => Ok(true),
+                        Err(()) => Err(ReadErr::Invalid),
+                    },
+                    None => {
+                        if s.to_bam(i, self.required_fields, &self.prefix, &self.rg_names, b).is_err() {
+                            return if self.eof != 0 { Ok(false) } else { Err(ReadErr::Invalid) };
+                        }
+                        Ok(true)
+                    }
                 }
-                let s = self.slice.as_mut().unwrap();
-                if s.to_bam(i, self.required_fields, &self.prefix, &self.rg_names, b).is_err() {
-                    return if self.eof != 0 { Ok(false) } else { Err(ReadErr::Invalid) };
-                }
-                Ok(true)
             }
             Ok(None) => {
                 if self.eof != 0 {

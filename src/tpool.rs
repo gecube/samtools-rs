@@ -109,11 +109,6 @@ impl<J: Send + 'static, R: Send + 'static> Pool<J, R> {
         self.next_in == self.next_out
     }
 
-    /// Whether the next result (in dispatch order) is already done.
-    pub fn next_ready(&self) -> bool {
-        self.next_out < self.next_in && self.sh.lock().output.contains_key(&self.next_out)
-    }
-
     /// hts_tpool_next_result_wait: the next result in dispatch order; None when nothing is in flight.
     pub fn next_result_wait(&mut self) -> Option<R> {
         if self.next_out == self.next_in {

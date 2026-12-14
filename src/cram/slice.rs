@@ -426,7 +426,7 @@ pub struct Packed {
 }
 
 #[derive(Clone, Copy)]
-struct Core {
+pub struct Core {
     tid: i32,
     pos: i64,
     bin: u16,
@@ -471,20 +471,48 @@ impl Packed {
     pub fn get(&self, i: usize, b: &mut Record) {
         let c = &self.cores[i];
         let start = if i == 0 { 0 } else { self.cores[i - 1].end };
-        b.tid = c.tid;
-        b.pos = c.pos;
-        b.bin = c.bin;
-        b.qual = c.qual;
-        b.l_qname = c.l_qname;
-        b.l_extranul = c.l_extranul;
-        b.flag = c.flag;
-        b.n_cigar = c.n_cigar;
-        b.l_qseq = c.l_qseq;
-        b.mtid = c.mtid;
-        b.mpos = c.mpos;
-        b.isize = c.isize;
+        c.set(b);
         b.data.clear();
         b.data.extend_from_slice(&self.data[start..c.end]);
+    }
+}
+
+impl Core {
+    fn set(&self, b: &mut Record) {
+        b.tid = self.tid;
+        b.pos = self.pos;
+        b.bin = self.bin;
+        b.qual = self.qual;
+        b.l_qname = self.l_qname;
+        b.l_extranul = self.l_extranul;
+        b.flag = self.flag;
+        b.n_cigar = self.n_cigar;
+        b.l_qseq = self.l_qseq;
+        b.mtid = self.mtid;
+        b.mpos = self.mpos;
+        b.isize = self.isize;
+    }
+}
+
+/// What bam_prep found: the name's length and padding, the reference length, the sequence and the RG tag's size.
+struct Prep {
+    nl: usize,
+    nuls: usize,
+    rlen: i64,
+    seq_o: usize,
+    l_seq: usize,
+    rg_len: usize,
+}
+
+/// seq_nt16 of each pair of bases, two to a byte, into `out` (zeroed; bases missing from `seq` stay 0).
+fn pack_seq(seq: &[u8], out: &mut [u8]) {
+    let nt = |c: u8| crate::samin::nt16(c);
+    let mut pairs = seq.chunks_exact(2);
+    for (o, p) in out.iter_mut().zip(&mut pairs) {
+        *o = (nt(p[0]) << 4) | nt(p[1]);
+    }
+    if let [c] = pairs.remainder() {
+        out[seq.len() / 2] = nt(*c) << 4;
     }
 }
 
@@ -1945,8 +1973,27 @@ impl Slice {
         out.cores.reserve(self.crecs.len());
         let mut bad = false;
         for i in 0..self.crecs.len() {
-            bad |= self.to_bam(i, rf, prefix, rg_names, tmp).is_err();
-            out.push(tmp);
+            let start = out.data.len();
+            match self.to_bam_data(i, rf, prefix, rg_names, &mut out.data) {
+                Ok((mut core, false)) => {
+                    core.end = out.data.len();
+                    out.cores.push(core);
+                }
+                Ok((core, true)) => {
+                    // bam_tag2cigar on the whole record, rarely needed: through a scratch record.
+                    core.set(tmp);
+                    tmp.data.clear();
+                    tmp.data.extend_from_slice(&out.data[start..]);
+                    bad |= tmp.tag2cigar_pub() < 0;
+                    out.data.truncate(start);
+                    out.push(tmp);
+                }
+                Err(()) => {
+                    bad = true;
+                    out.data.truncate(start);
+                    out.push(&Record::default());
+                }
+            }
         }
         if bad { Err(()) } else { Ok(()) }
     }
@@ -1965,11 +2012,24 @@ impl Slice {
         self.refv = None;
     }
 
-    /// cram_to_bam
+    /// cram_to_bam into a record.
     pub fn to_bam(&self, rec: usize, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], b: &mut Record) -> Result<(), ()> {
+        let mut data = std::mem::take(&mut b.data);
+        data.clear();
+        let r = self.to_bam_data(rec, rf, prefix, rg_names, &mut data);
+        b.data = data;
+        let (core, has_cg) = r?;
+        core.set(b);
+        if has_cg && b.tag2cigar_pub() < 0 {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// The checks and the name of cram_to_bam and bam_set1, with their messages: Err where they fail.
+    fn bam_prep(&self, rec: usize, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], nbuf: &mut [u8; 254 + 64]) -> Result<Prep, ()> {
         let cr = self.crecs[rec];
         // The name, in a buffer as cram_to_bam's name_a (BAM_MAX_QNAME_LEN + 64 bytes).
-        let mut nbuf = [0u8; 254 + 64];
         let mut nl = 0usize;
         let mut put = |b: &[u8], nl: &mut usize| {
             nbuf[*nl..*nl + b.len()].copy_from_slice(b);
@@ -2013,17 +2073,15 @@ impl Slice {
         if nl == 0 {
             put(b"*", &mut nl);
         }
-        let name = &nbuf[..nl];
         if cr.rg < -1 || cr.rg >= rg_names.len() as i32 {
             return Err(());
         }
         let rg_len = if cr.rg != -1 { rg_names[cr.rg as usize].len() + 4 } else { 0 };
         let (seq_o, l_seq) = if rf & (SAM_SEQ | SAM_QUAL) != 0 { (cr.seq as usize, cr.len.max(0) as usize) } else { (0, 0) };
-        let have_qual = rf & SAM_QUAL != 0;
         // bam_set1
         let cig = &self.cigar[cr.cigar as usize..cr.cigar as usize + cr.ncigar.max(0) as usize];
         let flag = cr.flags as u16;
-        let l_qname = name.len();
+        let l_qname = nl;
         let nuls = 4 - l_qname % 4;
         let (mut rlen, mut qlen) = (0i64, 0i64);
         if flag & BAM_FUNMAP == 0 {
@@ -2044,7 +2102,6 @@ impl Slice {
             eprintln!("[E::bam_set1] Query name too long");
             return Err(());
         }
-        let pos = cr.apos - 1;
         if flag & BAM_FUNMAP == 0 && l_seq > 0 && cig.is_empty() {
             eprintln!("[E::bam_set1] Mapped query must have a CIGAR");
             return Err(());
@@ -2053,56 +2110,82 @@ impl Slice {
             eprintln!("[E::bam_set1] CIGAR and query sequence are of different length");
             return Err(());
         }
-        b.data.clear();
-        b.data.reserve(l_qname + nuls + cig.len() * 4 + l_seq.div_ceil(2) + l_seq + cr.aux_size as usize + rg_len);
-        // strncpy: a NUL inside the name pads the rest with NULs
-        let z = name.iter().position(|&c| c == 0).unwrap_or(l_qname);
-        b.data.extend_from_slice(&name[..z]);
-        b.data.resize(l_qname + nuls, 0);
-        for &c in cig {
-            b.data.extend_from_slice(&c.to_le_bytes());
+        Ok(Prep { nl, nuls, rlen, seq_o, l_seq, rg_len })
+    }
+
+    /// Whether every record converts (bulk_cram_to_bam's outcome, each failure printed), without keeping them: the
+    /// threaded reader with one thread converts each record when it is read, and checks here on the decoding thread
+    /// so that a slice fails as a whole, as in htslib.
+    pub fn check_bam(&self, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], tmp: &mut Record) -> Result<(), ()> {
+        let mut bad = false;
+        let mut nbuf = [0u8; 254 + 64];
+        for i in 0..self.crecs.len() {
+            bad |= if self.crecs[i].has_cg != 0 {
+                self.to_bam(i, rf, prefix, rg_names, tmp).is_err()
+            } else {
+                self.bam_prep(i, rf, prefix, rg_names, &mut nbuf).is_err()
+            };
         }
-        let seq = &self.seqs[seq_o.min(self.seqs.len())..(seq_o + l_seq).min(self.seqs.len())];
-        let nt = |c: u8| crate::samin::nt16(c);
-        let mut i = 0;
-        while i + 1 < l_seq {
-            b.data.push((nt(seq[i]) << 4) | nt(seq[i + 1]));
-            i += 2;
-        }
-        if i < l_seq {
-            b.data.push(nt(seq[i]) << 4);
+        if bad { Err(()) } else { Ok(()) }
+    }
+
+    /// cram_to_bam (with bam_set1): the record's data appended to `out`, its core fields returned, and whether its
+    /// CG tag is to be moved into the CIGAR (bam_tag2cigar, done by the caller on the whole record).
+    fn to_bam_data(&self, rec: usize, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], out: &mut Vec<u8>) -> Result<(Core, bool), ()> {
+        let mut nbuf = [0u8; 254 + 64];
+        let pr = self.bam_prep(rec, rf, prefix, rg_names, &mut nbuf)?;
+        let cr = self.crecs[rec];
+        let name = &nbuf[..pr.nl];
+        let (seq_o, l_seq, l_qname, nuls, rlen, rg_len) = (pr.seq_o, pr.l_seq, pr.nl, pr.nuls, pr.rlen, pr.rg_len);
+        let have_qual = rf & SAM_QUAL != 0;
+        let cig = &self.cigar[cr.cigar as usize..cr.cigar as usize + cr.ncigar.max(0) as usize];
+        let flag = cr.flags as u16;
+        let pos = cr.apos - 1;
+        let base = out.len();
+        let n_seq = l_seq.div_ceil(2);
+        let aux = if cr.aux_size != 0 { &self.aux[cr.aux as usize..cr.aux as usize + cr.aux_size as usize] } else { &[][..] };
+        out.resize(base + l_qname + nuls + cig.len() * 4 + n_seq, 0);
+        {
+            let d = &mut out[base..];
+            // strncpy: a NUL inside the name pads the rest with NULs (they are zero already)
+            let z = name.iter().position(|&c| c == 0).unwrap_or(l_qname);
+            d[..z].copy_from_slice(&name[..z]);
+            let mut o = l_qname + nuls;
+            for &c in cig {
+                d[o..o + 4].copy_from_slice(&c.to_le_bytes());
+                o += 4;
+            }
+            let seq = &self.seqs[seq_o.min(self.seqs.len())..(seq_o + l_seq).min(self.seqs.len())];
+            pack_seq(seq, &mut d[o..o + n_seq]);
         }
         if have_qual {
             let qo = cr.qual as usize;
-            b.data.extend_from_slice(&self.quals[qo..qo + l_seq]);
+            out.extend_from_slice(&self.quals[qo..qo + l_seq]);
         } else {
-            b.data.extend(std::iter::repeat_n(0xffu8, l_seq));
+            out.resize(out.len() + l_seq, 0xff);
         }
-        b.tid = cr.ref_id;
-        b.pos = pos;
-        b.bin = reg2bin(pos, pos + rlen, 14, 5) as u16;
-        b.qual = cr.mqual as u8;
-        b.l_extranul = (nuls - 1) as u8;
-        b.flag = flag;
-        b.l_qname = (l_qname + nuls) as u16;
-        b.n_cigar = cig.len() as u32;
-        b.l_qseq = l_seq as i32;
-        b.mtid = cr.mate_ref_id;
-        b.mpos = cr.mate_pos - 1;
-        b.isize = cr.tlen;
-        if cr.aux_size != 0 {
-            let a = cr.aux as usize;
-            b.data.extend_from_slice(&self.aux[a..a + cr.aux_size as usize]);
-        }
+        out.extend_from_slice(aux);
         if rg_len > 0 {
-            b.data.extend_from_slice(b"RGZ");
-            b.data.extend_from_slice(&rg_names[cr.rg as usize]);
-            b.data.push(0);
+            out.extend_from_slice(b"RGZ");
+            out.extend_from_slice(&rg_names[cr.rg as usize]);
+            out.push(0);
         }
-        if cr.has_cg != 0 && b.tag2cigar_pub() < 0 {
-            return Err(());
-        }
-        Ok(())
+        let core = Core {
+            tid: cr.ref_id,
+            pos,
+            bin: reg2bin(pos, pos + rlen, 14, 5) as u16,
+            qual: cr.mqual as u8,
+            l_qname: (l_qname + nuls) as u16,
+            l_extranul: (nuls - 1) as u8,
+            flag,
+            n_cigar: cig.len() as u32,
+            l_qseq: l_seq as i32,
+            mtid: cr.mate_ref_id,
+            mpos: cr.mate_pos - 1,
+            isize: cr.tlen,
+            end: 0,
+        };
+        Ok((core, cr.has_cg != 0))
     }
 }
 
