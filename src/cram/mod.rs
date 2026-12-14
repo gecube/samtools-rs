@@ -17,6 +17,8 @@ pub mod index;
 pub mod io;
 pub mod md5;
 pub mod rans;
+#[cfg(target_arch = "aarch64")]
+pub mod rans_neon;
 pub mod refs;
 pub mod slice;
 pub mod tok3;

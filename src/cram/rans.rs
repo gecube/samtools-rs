@@ -42,6 +42,31 @@ pub fn var_get_u32(b: &[u8]) -> (u32, usize) {
     (j, i)
 }
 
+thread_local! {
+    /// Tests set it to run the scalar 32-way decoders where the NEON ones would run.
+    static SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the 32-way decoders take the NEON code (htscodecs' rans_dec_func on arm64).
+#[inline]
+fn simd() -> bool {
+    cfg!(target_arch = "aarch64") && !SCALAR.with(|c| c.get())
+}
+
+/// `f` run with the scalar 32-way decoders, for checking the NEON ones against them.
+#[cfg(test)]
+pub fn with_scalar<T>(f: impl FnOnce() -> T) -> T {
+    SCALAR.with(|c| c.set(true));
+    let r = f();
+    SCALAR.with(|c| c.set(false));
+    r
+}
+
+#[cfg(test)]
+pub fn nx16_decode_scalar(inp: &[u8], known: Option<usize>) -> Option<Vec<u8>> {
+    with_scalar(|| nx16_decode(inp, known))
+}
+
 const TF_SHIFT: u32 = 12;
 const TOTFREQ: u32 = 1 << TF_SHIFT;
 const RANS_BYTE_L: u32 = 1 << 23;
@@ -486,7 +511,32 @@ fn nx16_o0(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
     if inp.len() - cp < n * 4 {
         return None;
     }
+    #[cfg(target_arch = "aarch64")]
+    if n == 32 && simd() {
+        return o0_neon(inp, cp, &s3, out_sz);
+    }
     if n == 4 { Some(o0_states::<4>(inp, cp, &s3, out_sz)?) } else { Some(o0_states::<32>(inp, cp, &s3, out_sz)?) }
+}
+
+/// rans_uncompress_O0_32x16_neon
+#[cfg(target_arch = "aarch64")]
+fn o0_neon(inp: &[u8], mut cp: usize, s3: &[u64], out_sz: usize) -> Option<Vec<u8>> {
+    let mut r = [0u32; 32];
+    for s in r.iter_mut() {
+        *s = le32(inp, cp);
+        cp += 4;
+        if *s < RANS_WORD_L {
+            return None;
+        }
+    }
+    // The C's s3 entries: freq << 20 (a frequency of 4096 wrapped to 0, as masked above), bias << 8, symbol.
+    let mut t = [0u32; 4096];
+    for (d, &v) in t.iter_mut().zip(s3) {
+        *d = (((v >> 32) as u32 & 0xfff) << 20) | (((v >> 8) as u32 & 0xfff) << 8) | (v as u32 & 0xff);
+    }
+    let mut out = vec![0u8; out_sz];
+    super::rans_neon::o0_x32(inp, cp, &t, &mut r, &mut out);
+    Some(out)
 }
 
 fn o0_states<const N: usize>(inp: &[u8], mut cp: usize, s3: &[u64], out_sz: usize) -> Option<Vec<u8>> {
@@ -664,6 +714,13 @@ fn o1_states<const N: usize>(inp: &[u8], mut cp: usize, t: &O1Tabs, out_sz: usiz
     }
     let mask = (t.tot - 1) as u32;
     let mut k = 0;
+    #[cfg(target_arch = "aarch64")]
+    if N == 32 && simd() {
+        // SAFETY: out has capacity out_sz >= 32 * isz; o1_x32 writes positions z * isz + k' for the k' it returns.
+        let o = unsafe { std::slice::from_raw_parts_mut(op, N * isz) };
+        let rr: &mut [u32; 32] = (&mut r[..]).try_into().unwrap();
+        k = super::rans_neon::o1_x32(inp, &mut cp, rr, o, isz, t.sfb, t.fb, &rs, &rf, t.shift);
+    }
     while k < isz && cp < fast_end {
         for z in 0..N {
             let m = r[z] & mask;
