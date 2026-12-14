@@ -44,7 +44,7 @@ cargo build --release        # target/release/samtools and target/release/bcftoo
 It is not pure Rust. Deflate goes through libdeflate (C, via noodles-bgzf's `libdeflate` feature), as htslib's does.
 `%g`, `strtod` and `regcomp`/`regexec` come from the platform's libc, so that output and `-e` expressions match
 samtools on the same platform. Plain gzip (text input, the .crai) and CRAM's bzip2 blocks use the platform's zlib and
-libbz2, as htslib links them.
+libbz2, as htslib links them (on Debian or Ubuntu: `zlib1g-dev` and `libbz2-dev`; macOS has both).
 
 ## CI
 
