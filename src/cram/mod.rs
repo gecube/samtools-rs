@@ -20,7 +20,7 @@ use crate::hts::Src;
 use io::{Block, COMPRESSION_HEADER, Container, Input, ReadCont, read_container};
 use slice::{CompHdr, ContInfo, Ctx, Slice};
 
-pub use slice::{ALL_FIELDS, SAM_AUX, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_RNAME, SAM_RNEXT, SAM_SEQ};
+pub use slice::{ALL_FIELDS, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_RNAME, SAM_RNEXT, SAM_SEQ};
 
 /// cram_range: refid -2 none, -1 unmapped.
 #[derive(Clone, Copy)]
@@ -171,10 +171,6 @@ impl CramReader {
         if self.range.refid != -2 {
             self.required_fields |= SAM_POS;
         }
-    }
-
-    pub fn eof(&self) -> i32 {
-        self.eof
     }
 
     fn read_cont(&mut self) -> Option<Cont> {
@@ -350,10 +346,8 @@ impl CramReader {
         loop {
             let have = matches!(&self.slice, Some(s) if s.curr_rec < s.max_rec) && self.ctr.is_some();
             if !have {
+                // fd->eof is what cram_next_slice and cram_read_container left: 1 at the end, 0 on a failure.
                 if !self.next_slice()? {
-                    if self.slice.is_none() {
-                        self.eof = 1;
-                    }
                     return Ok(None);
                 }
                 continue;

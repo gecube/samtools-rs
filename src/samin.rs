@@ -43,12 +43,8 @@ pub enum OpenErr {
 }
 
 impl AlnIn {
-    /// sam_open + format detection. `threads` for BGZF decompression of BAM.
-    pub fn open(path: &str, threads: usize) -> Result<AlnIn, OpenErr> {
-        Self::open_ref(path, threads, None)
-    }
-
-    /// sam_open_format with a "reference=" option (--reference): the reference a CRAM decodes against.
+    /// sam_open_format (with a "reference=" option, --reference, for CRAM) and format detection. `threads` for
+    /// BGZF decompression of BAM.
     pub fn open_ref(path: &str, threads: usize, reference: Option<&str>) -> Result<AlnIn, OpenErr> {
         let (kind, compressed, src) = open_detect(path).map_err(OpenErr::Io)?;
         match kind {

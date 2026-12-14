@@ -16,7 +16,6 @@ pub const ARITH: u8 = 6;
 pub const FQZ: u8 = 7;
 pub const TOK3: u8 = 8;
 
-pub const FILE_HEADER: u8 = 0;
 pub const COMPRESSION_HEADER: u8 = 1;
 pub const MAPPED_SLICE: u8 = 2;
 pub const UNMAPPED_SLICE: u8 = 3;
@@ -316,24 +315,6 @@ impl Block {
         })
     }
 
-    /// An empty block (cram_new_block).
-    pub fn empty() -> Block {
-        Block {
-            method: RAW,
-            orig_method: RAW,
-            content_type: 0,
-            content_id: 0,
-            comp_size: 0,
-            uncomp_size: 0,
-            crc32: 0,
-            crc_head: None,
-            data: Vec::new(),
-            idx: 0,
-            byte: 0,
-            bit: 7,
-        }
-    }
-
     /// cram_uncompress_block
     pub fn uncompress(&mut self) -> Result<(), ()> {
         if let Some(h) = self.crc_head.take() {
@@ -424,6 +405,7 @@ pub struct Container {
     pub ref_seq_id: i32,
     pub ref_seq_start: i64,
     pub ref_seq_span: i64,
+    #[allow(dead_code)]
     pub record_counter: i64,
     pub num_records: i32,
     pub num_blocks: i32,

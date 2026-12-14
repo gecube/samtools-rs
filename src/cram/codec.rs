@@ -4,7 +4,6 @@
 
 use super::io::{Block, TOK3, itf8_get, ltf8_get};
 
-pub const E_NULL: i32 = 0;
 pub const E_EXTERNAL: i32 = 1;
 pub const E_HUFFMAN: i32 = 3;
 pub const E_BYTE_ARRAY_LEN: i32 = 4;
@@ -24,7 +23,7 @@ pub enum Ty {
 }
 
 #[derive(Clone, Copy)]
-struct HCode {
+pub struct HCode {
     symbol: i64,
     len: i32,
     code: i32,
@@ -33,12 +32,12 @@ struct HCode {
 
 pub enum Codec {
     External { id: i32, ty: Ty },
-    Huffman { codes: Vec<HCode>, ty: Ty },
-    Beta { offset: i32, nbits: i32, ty: Ty },
+    Huffman { codes: Vec<HCode> },
+    Beta { offset: i32, nbits: i32 },
     Subexp { offset: i32, k: i32 },
     Gamma { offset: i32 },
     ByteArrayLen { len: Box<Codec>, val: Box<Codec> },
-    ByteArrayStop { stop: u8, id: i32, ty: Ty },
+    ByteArrayStop { stop: u8, id: i32 },
 }
 
 /// The blocks of a slice, for the decoders: [0] is the CORE block, external ones looked up by content id
@@ -241,7 +240,7 @@ pub fn decoder_init(encoding: i32, data: &[u8], ty: Ty, major: u8) -> Option<Cod
                 eprintln!("[E::cram_byte_array_stop_decode_init] Malformed byte_array_stop header stream");
                 return None;
             }
-            Some(Codec::ByteArrayStop { stop, id, ty })
+            Some(Codec::ByteArrayStop { stop, id })
         }
         E_BETA => {
             if !matches!(ty, Ty::Int | Ty::Long | Ty::Byte | Ty::ByteArray) {
@@ -258,7 +257,7 @@ pub fn decoder_init(encoding: i32, data: &[u8], ty: Ty, major: u8) -> Option<Cod
                 eprintln!("[E::cram_beta_decode_init] Malformed beta header stream");
                 return None;
             }
-            Some(Codec::Beta { offset, nbits, ty })
+            Some(Codec::Beta { offset, nbits })
         }
         E_SUBEXP => {
             if ty != Ty::Int {
@@ -351,7 +350,7 @@ fn huffman_init(data: &[u8], ty: Ty) -> Option<Codec> {
         return malformed();
     }
     if ncodes == 0 {
-        return Some(Codec::Huffman { codes, ty });
+        return Some(Codec::Huffman { codes });
     }
     let mut max_len = 0;
     for c in codes.iter_mut() {
@@ -397,7 +396,7 @@ fn huffman_init(data: &[u8], ty: Ty) -> Option<Codec> {
         }
         c.p = j;
     }
-    Some(Codec::Huffman { codes, ty })
+    Some(Codec::Huffman { codes })
 }
 
 // ------------------------------------------------------------------------------------------------ decoding
@@ -473,7 +472,7 @@ impl Codec {
                 }
                 Ok(Self::huff_one(codes, &mut bs.b[0])? as i32)
             }
-            Codec::Beta { offset, nbits, .. } => {
+            Codec::Beta { offset, nbits } => {
                 if *nbits != 0 {
                     let b = &mut bs.b[0];
                     if not_enough_bits(b, *nbits as u64) {
@@ -562,7 +561,7 @@ impl Codec {
                 }
                 Ok(n)
             }
-            Codec::Beta { offset, nbits, .. } => {
+            Codec::Beta { offset, nbits } => {
                 let b = &mut bs.b[0];
                 if *nbits != 0 {
                     if not_enough_bits(b, *nbits as u64 * n as u64) {

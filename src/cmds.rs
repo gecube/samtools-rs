@@ -293,7 +293,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
-    let mut rd = match rd0 {
+    let rd = match rd0 {
         Rd::Bam(r) => r,
         Rd::Cram(mut c) => {
             // Not BAM: straight to slow_idxstats on the open file.

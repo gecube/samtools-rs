@@ -102,10 +102,15 @@ fn put_fixed(out: &mut Vec<u8>, mut i: u32, l: u32) {
 }
 
 /// append_uint32_var: decimal without leading zeros, and nothing at all for 0.
-fn put_var(out: &mut Vec<u8>, i: u32) {
-    if i != 0 {
-        out.extend_from_slice(i.to_string().as_bytes());
+fn put_var(out: &mut Vec<u8>, mut i: u32) {
+    let mut d = [0u8; 10];
+    let mut p = 10;
+    while i != 0 {
+        p -= 1;
+        d[p] = b'0' + (i % 10) as u8;
+        i /= 10;
     }
+    out.extend_from_slice(&d[p..]);
 }
 
 /// decode_name: one name appended to out (NUL-terminated); Ok(len incl. NUL), Ok(0) at the end, Err on failure.

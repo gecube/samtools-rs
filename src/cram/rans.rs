@@ -472,11 +472,25 @@ fn nx16_o0(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
     normalise_shift(&mut f, fsum, TOTFREQ);
     let mut slots = vec![Slot::default(); TOTFREQ as usize];
     build_slots(&f, TF_SHIFT, &mut slots)?;
-    let mut cp = fsz;
+    // The 32-way decoder packs each slot as freq<<20 | bias<<8 | sym (rans_F_to_s3): a frequency of 4096 (a
+    // one-symbol alphabet) wraps to 0 there.
+    let s3: Vec<u64> = slots
+        .iter()
+        .enumerate()
+        .map(|(m, sl)| {
+            let fq = if n == 32 { sl.freq as u64 & 0xfff } else { sl.freq as u64 };
+            (fq << 32) | (((m as u64).wrapping_sub(sl.start as u64) & 0xffff) << 8) | sl.sym as u64
+        })
+        .collect();
+    let cp = fsz;
     if inp.len() - cp < n * 4 {
         return None;
     }
-    let mut r = vec![0u32; n];
+    if n == 4 { Some(o0_states::<4>(inp, cp, &s3, out_sz)?) } else { Some(o0_states::<32>(inp, cp, &s3, out_sz)?) }
+}
+
+fn o0_states<const N: usize>(inp: &[u8], mut cp: usize, s3: &[u64], out_sz: usize) -> Option<Vec<u8>> {
+    let mut r = [0u32; N];
     for s in r.iter_mut() {
         *s = le32(inp, cp);
         cp += 4;
@@ -485,18 +499,29 @@ fn nx16_o0(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
         }
     }
     let mask = TOTFREQ - 1;
-    let mut out = vec![0u8; out_sz];
-    let mut z = 0usize;
-    for o in out.iter_mut() {
-        let m = r[z] & mask;
-        let s = slots[m as usize];
-        *o = s.sym;
-        r[z] = s.freq as u32 * (r[z] >> TF_SHIFT) + m - s.start as u32;
-        renorm16(&mut r[z], inp, &mut cp);
-        z += 1;
-        if z == n {
-            z = 0;
+    // Written byte by byte from the start, as the C fills its malloc'd buffer (no zeroing first).
+    let mut out: Vec<u8> = Vec::with_capacity(out_sz);
+    let fast_end = inp.len().saturating_sub(2 * N);
+    let mut i = 0usize;
+    while i + N <= out_sz {
+        let fast = cp < fast_end;
+        for z in 0..N {
+            let sv = s3[(r[z] & mask) as usize];
+            out.push(sv as u8);
+            r[z] = ((sv >> 32) as u32).wrapping_mul(r[z] >> TF_SHIFT).wrapping_add(((sv >> 8) & 0xffff) as u32);
+            if fast {
+                renorm16_fast(&mut r[z], inp, &mut cp);
+            } else {
+                renorm16(&mut r[z], inp, &mut cp);
+            }
         }
+        i += N;
+    }
+    for z in 0..out_sz - i {
+        let sv = s3[(r[z] & mask) as usize];
+        out.push(sv as u8);
+        r[z] = ((sv >> 32) as u32).wrapping_mul(r[z] >> TF_SHIFT).wrapping_add(((sv >> 8) & 0xffff) as u32);
+        renorm16(&mut r[z], inp, &mut cp);
     }
     Some(out)
 }
@@ -534,7 +559,12 @@ fn nx16_o1(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
     if tp >= tab.len() {
         return None;
     }
-    let mut tabs: Vec<Option<Vec<Slot>>> = vec![None; 256];
+    // sfb[row][slot] = symbol, fb[row][sym] = freq<<16 | start, one row per context with a table; row 0 is all
+    // zeros for the contexts without one (the C reads zeroed memory there).
+    let mut rows = [0u32; 256];
+    let mut sfb = vec![0u8; tot];
+    let mut fb = vec![0u32; 256];
+    let mut slots = vec![Slot::default(); tot];
     for i in 0..256 {
         if f0[i] == 0 {
             continue;
@@ -546,9 +576,19 @@ fn nx16_o1(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
             continue;
         }
         normalise_shift(&mut f, t, tot as u32);
-        let mut slots = vec![Slot::default(); tot];
         build_slots(&f, shift, &mut slots)?;
-        tabs[i] = Some(slots);
+        let row = sfb.len() / tot;
+        rows[i] = row as u32;
+        sfb.extend(slots.iter().map(|sl| sl.sym));
+        let mut x = 0u32;
+        let base = fb.len();
+        fb.resize(base + 256, 0);
+        for (j, &fj) in f.iter().enumerate() {
+            if fj != 0 {
+                fb[base + j] = (fj << 16) | x;
+                x += fj;
+            }
+        }
     }
     cp = match tab_end {
         Some(e) => e,
@@ -557,7 +597,42 @@ fn nx16_o1(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
     if inp.len() < cp + n * 4 {
         return None;
     }
-    let mut r = vec![0u32; n];
+    let t = O1Tabs { rows, sfb: &sfb, fb: &fb, shift, tot };
+    if n == 4 { o1_states::<4>(inp, cp, &t, out_sz) } else { o1_states::<32>(inp, cp, &t, out_sz) }
+}
+
+struct O1Tabs<'a> {
+    rows: [u32; 256],
+    sfb: &'a [u8],
+    fb: &'a [u32],
+    shift: u32,
+    tot: usize,
+}
+
+/// One order-1 decoding step of a state: its symbol, the state advanced, the context updated.
+#[inline(always)]
+fn o1_step(t: &O1Tabs, r: &mut u32, l: &mut u8) -> u8 {
+    let mask = (t.tot - 1) as u32;
+    let m = *r & mask;
+    let row = t.rows[*l as usize] as usize;
+    let c = t.sfb[row * t.tot + m as usize];
+    let v = t.fb[row * 256 + c as usize];
+    *r = (v >> 16) * (*r >> t.shift) + m - (v & 0xffff);
+    *l = c;
+    c
+}
+
+/// RansDecRenorm, branchless, for when at least 2 bytes are known to remain.
+#[inline(always)]
+fn renorm16_fast(x: &mut u32, b: &[u8], p: &mut usize) {
+    let y = b[*p] as u32 | (b[*p + 1] as u32) << 8;
+    let lt = *x < RANS_WORD_L;
+    *x = if lt { (*x << 16) | y } else { *x };
+    *p += 2 * lt as usize;
+}
+
+fn o1_states<const N: usize>(inp: &[u8], mut cp: usize, t: &O1Tabs, out_sz: usize) -> Option<Vec<u8>> {
+    let mut r = [0u32; N];
     for s in r.iter_mut() {
         *s = le32(inp, cp);
         cp += 4;
@@ -565,33 +640,78 @@ fn nx16_o1(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
             return None;
         }
     }
-    // A context without a table (never seen as one by the encoder): the C reads zeroed memory.
-    let empty = vec![Slot::default(); tot];
-    let mask = (tot - 1) as u32;
-    let mut out = vec![0u8; out_sz];
-    let isz = out_sz / n;
-    let mut l = vec![0u8; n];
-    for k in 0..isz {
-        for z in 0..n {
-            let t = tabs[l[z] as usize].as_deref().unwrap_or(&empty);
+    // Every byte is written once (N segments, then the remainder) before the length is set: the C mallocs it
+    // without zeroing, and zeroing megabytes per block showed in profiles.
+    let mut out: Vec<u8> = Vec::with_capacity(out_sz);
+    let op = out.as_mut_ptr();
+    let isz = out_sz / N;
+    let mut l = [0u8; N];
+    // While 2N bytes remain, a round of N renormalisations cannot run off the end.
+    let fast_end = inp.len().saturating_sub(2 * N);
+    // Per state: its context's offsets into sfb and fb.
+    let mut ls = [0usize; N];
+    let mut lf = [0usize; N];
+    let rs: Vec<usize> = t.rows.iter().map(|&w| w as usize * t.tot).collect();
+    let rf: Vec<usize> = t.rows.iter().map(|&w| w as usize * 256).collect();
+    for z in 0..N {
+        ls[z] = rs[0];
+        lf[z] = rf[0];
+    }
+    let mask = (t.tot - 1) as u32;
+    let mut k = 0;
+    while k < isz && cp < fast_end {
+        for z in 0..N {
             let m = r[z] & mask;
-            let s = t[m as usize];
-            out[z * isz + k] = s.sym;
-            r[z] = s.freq as u32 * (r[z] >> shift) + m - s.start as u32;
-            l[z] = s.sym;
-            renorm16(&mut r[z], inp, &mut cp);
+            // SAFETY: ls[z] is the start of a row of sfb (tot bytes) and m < tot; lf[z] the start of a row of fb
+            // (256 entries) and c < 256; rs/rf have 256 entries; z * isz + k < N * isz <= out_sz. The round began
+            // with cp < inp.len() - 2N and each of its N renormalisations takes at most 2 bytes, so cp + 1 is in
+            // bounds.
+            unsafe {
+                let c = *t.sfb.get_unchecked(ls[z] + m as usize);
+                let v = *t.fb.get_unchecked(lf[z] + c as usize);
+                r[z] = (v >> 16) * (r[z] >> t.shift) + m - (v & 0xffff);
+                op.add(z * isz + k).write(c);
+                ls[z] = *rs.get_unchecked(c as usize);
+                lf[z] = *rf.get_unchecked(c as usize);
+                let y = *inp.get_unchecked(cp) as u32 | (*inp.get_unchecked(cp + 1) as u32) << 8;
+                let lt = r[z] < RANS_WORD_L;
+                r[z] = if lt { (r[z] << 16) | y } else { r[z] };
+                cp += 2 * lt as usize;
+            }
+        }
+        k += 1;
+    }
+    for z in 0..N {
+        // back to symbols for the careful loop
+        l[z] = 0;
+    }
+    // SAFETY (below): positions z * isz + k' for k' < k are written; z * isz + k < N * isz <= out_sz, and
+    // N * isz + j < out_sz.
+    if k < isz {
+        // Recover each state's last symbol (its context) from what it wrote.
+        for z in 0..N {
+            l[z] = if k > 0 { unsafe { *op.add(z * isz + k - 1) } } else { 0 };
         }
     }
-    let last = n - 1;
-    for o in out.iter_mut().skip(n * isz) {
-        let t = tabs[l[last] as usize].as_deref().unwrap_or(&empty);
-        let m = r[last] & mask;
-        let s = t[m as usize];
-        *o = s.sym;
-        r[last] = s.freq as u32 * (r[last] >> shift) + m - s.start as u32;
-        l[last] = s.sym;
+    while k < isz {
+        for z in 0..N {
+            let c = o1_step(t, &mut r[z], &mut l[z]);
+            unsafe { op.add(z * isz + k).write(c) };
+            renorm16(&mut r[z], inp, &mut cp);
+        }
+        k += 1;
+    }
+    if isz > 0 {
+        l[N - 1] = unsafe { *op.add(N * isz - 1) };
+    }
+    let last = N - 1;
+    for i in N * isz..out_sz {
+        let c = o1_step(t, &mut r[last], &mut l[last]);
+        unsafe { op.add(i).write(c) };
         renorm16(&mut r[last], inp, &mut cp);
     }
+    // SAFETY: all out_sz bytes have been written.
+    unsafe { out.set_len(out_sz) };
     Some(out)
 }
 
@@ -665,27 +785,32 @@ fn rle_decode(lit: &[u8], run: &[u8], syms: &[u8], out_len: usize) -> Option<Vec
     for &s in syms {
         saved[s as usize] = true;
     }
-    let mut out = Vec::with_capacity(out_len);
+    let mut out: Vec<u8> = Vec::with_capacity(out_len);
+    let op = out.as_mut_ptr();
+    let mut o = 0usize;
     let mut rp = 0usize;
     for &b in lit {
-        if out.len() >= out_len {
+        if o >= out_len {
             return None;
         }
         if saved[b as usize] {
             let (rlen, n) = var_get_u32(&run[rp.min(run.len())..]);
             rp += n;
-            if rlen > 0 {
-                if out.len() + rlen as usize >= out_len {
-                    return None;
-                }
-                out.extend(std::iter::repeat_n(b, rlen as usize + 1));
-            } else {
-                out.push(b);
+            let rl = rlen as usize;
+            if o + rl >= out_len {
+                return None;
             }
+            // SAFETY: o + rl < out_len, the capacity.
+            unsafe { std::ptr::write_bytes(op.add(o), b, rl + 1) };
+            o += rl + 1;
         } else {
-            out.push(b);
+            // SAFETY: o < out_len, the capacity.
+            unsafe { op.add(o).write(b) };
+            o += 1;
         }
     }
+    // SAFETY: bytes 0..o have been written.
+    unsafe { out.set_len(o) };
     Some(out)
 }
 

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::codec::{Blocks, Codec, E_BYTE_ARRAY_LEN, E_BYTE_ARRAY_STOP, E_EXTERNAL, Ty, decoder_init};
+use super::codec::{Blocks, Codec, E_BYTE_ARRAY_LEN, E_BYTE_ARRAY_STOP, Ty, decoder_init};
 use super::io::{Block, CORE, EXTERNAL, Input, MAPPED_SLICE, UNMAPPED_SLICE, itf8_get, ltf8_get};
 use super::refs::Refs;
 use crate::bam::{BAM_FPAIRED, BAM_FREAD1, BAM_FREVERSE, BAM_FUNMAP, Record, reg2bin};
@@ -120,7 +120,10 @@ pub struct CompHdr {
     /// TD: the tag lists, each a run of 3-byte keys
     tl: Vec<Vec<u8>>,
     codecs: Vec<Option<Codec>>,
-    tags: HashMap<i32, Codec>,
+    /// tag_encoding_map: (key, codec); a key given twice keeps its last codec, as map_find finds it first.
+    tags: Vec<(i32, Codec)>,
+    /// For each TL entry, the index in `tags` of each of its keys (None: no codec for it).
+    tl_codec: Vec<Vec<Option<usize>>>,
 }
 
 fn ds_of(key: &[u8]) -> Option<(usize, Ty)> {
@@ -173,7 +176,8 @@ pub fn decode_comp_hdr(b: &mut Block, major: u8) -> Option<CompHdr> {
         sub: [*b"CGTN", *b"AGTN", *b"ACTN", *b"ACGN", *b"ACGT"],
         tl: Vec::new(),
         codecs: (0..DS_END).map(|_| None).collect(),
-        tags: HashMap::new(),
+        tags: Vec::new(),
+        tl_codec: Vec::new(),
     };
     let errc = std::cell::Cell::new(false);
     let mut cp = 0usize;
@@ -314,16 +318,26 @@ pub fn decode_comp_hdr(b: &mut Block, major: u8) -> Option<CompHdr> {
         }
         let c = decoder_init(encoding, &d[cp..cp + size as usize], Ty::ByteArrayBlock, major)?;
         cp += size as usize;
-        h.tags.insert(key, c);
+        match h.tags.iter_mut().find(|(k, _)| *k == key) {
+            Some(e) => e.1 = c,
+            None => h.tags.push((key, c)),
+        }
     }
     if errc.get() || cp - start != map_size as usize {
         return None;
     }
+    let ix: HashMap<i32, usize> = h.tags.iter().enumerate().map(|(i, (k, _))| (*k, i)).collect();
+    h.tl_codec = h
+        .tl
+        .iter()
+        .map(|tn| tn.chunks(3).filter(|k| k.len() == 3).map(|k| ix.get(&((k[0] as i32) << 16 | (k[1] as i32) << 8 | k[2] as i32)).copied()).collect())
+        .collect();
     Some(h)
 }
 
 /// cram_block_slice_hdr
 pub struct SliceHdr {
+    #[allow(dead_code)]
     pub content_type: u8,
     pub ref_seq_id: i32,
     pub ref_seq_start: i64,
@@ -678,7 +692,7 @@ fn dependent_data_series(rf: u32, hdr: &CompHdr, s: &mut Slice) -> Result<(), ()
             }
         }
         if rf & SAM_AUX != 0 || s.data_series & CRAM_AUX != 0 {
-            for c in hdr.tags.values() {
+            for (_, c) in hdr.tags.iter() {
                 for id in ids(c) {
                     mark(id, &mut used, &mut s.blocks, &mut core_used)?;
                 }
@@ -699,7 +713,7 @@ fn dependent_data_series(rf: u32, hdr: &CompHdr, s: &mut Slice) -> Result<(), ()
                 }
             }
         }
-        for c in hdr.tags.values() {
+        for (_, c) in hdr.tags.iter() {
             for id in ids(c) {
                 if id == -1 || is_used(id, &used, &s.blocks) {
                     s.data_series |= CRAM_AUX;
@@ -765,6 +779,15 @@ impl Slice {
         let ch = c.comp;
         dependent_data_series(ctx.required_fields, ch, self)?;
         let ds = self.data_series;
+        // cram_decode_estimate_sizes: room for the qualities (and bases) of the slice up front.
+        if ds & CRAM_RL != 0
+            && let Some(Codec::External { id, .. }) = ch.codecs[DS_QS].as_ref()
+            && let Some(bi) = self.blocks.by_id(*id)
+        {
+            let q = self.blocks.b[bi].uncomp_size.max(0) as usize;
+            self.seqs.reserve(q + 1);
+            self.quals.reserve(q + 1);
+        }
         let nrg = ctx.rg_names.len();
         let unknown_rg: i32 = if nrg > 0 && ctx.rg_names[nrg - 1] == b"UNKNOWN" { nrg as i32 - 1 } else { -1 };
         if self.blocks.b[0].content_type != CORE {
@@ -1115,8 +1138,7 @@ impl Slice {
             if k[0] == b'C' && k[1] == b'G' {
                 cr.has_cg = 1;
             }
-            let id = (k[0] as i32) << 16 | (k[1] as i32) << 8 | k[2] as i32;
-            let m = ch.tags.get(&id).ok_or(())?;
+            let m = &ch.tags[ch.tl_codec[tl as usize][t].ok_or(())?].1;
             self.aux.extend_from_slice(k);
             let mut out_sz = 1;
             if m.kind() == E_BYTE_ARRAY_LEN || m.kind() == E_BYTE_ARRAY_STOP {
@@ -1252,9 +1274,9 @@ impl Slice {
                                     beyond!();
                                 }
                                 if cr.len != 0 {
-                                    let src = refv.as_ref().unwrap().slice(ref_pos - ref_start + 1, rlen).to_vec();
+                                    let src = refv.as_ref().unwrap().slice(ref_pos - ref_start + 1, rlen);
                                     let o = seq_o + seq_pos as usize - 1;
-                                    self.seqs[o..o + src.len()].copy_from_slice(&src);
+                                    self.seqs[o..o + src.len()].copy_from_slice(src);
                                     let extra = (pos - seq_pos) as i64 - rlen;
                                     if extra > 0 {
                                         for b in &mut self.seqs[o + rlen as usize..o + rlen as usize + extra as usize] {
@@ -1293,9 +1315,9 @@ impl Slice {
                                 }
                             }
                             if cr.len != 0 {
-                                let src = refv.as_ref().unwrap().slice(rk, frag).to_vec();
+                                let src = refv.as_ref().unwrap().slice(rk, frag);
                                 let o = seq_o + seq_pos as usize - 1;
-                                self.seqs[o..o + src.len()].copy_from_slice(&src);
+                                self.seqs[o..o + src.len()].copy_from_slice(src);
                             }
                         }
                     }
@@ -1392,8 +1414,8 @@ impl Slice {
                                 if ref_pos + dl <= rlen_ref {
                                     if decode_md {
                                         self.aux.push(b'^');
-                                        let s = refv.as_ref().unwrap().slice(ref_pos - ref_start + 1, dl).to_vec();
-                                        self.aux.extend_from_slice(&s);
+                                        let s = refv.as_ref().unwrap().slice(ref_pos - ref_start + 1, dl);
+                                        self.aux.extend_from_slice(s);
                                         md_dist = 0;
                                     }
                                     nm = nm.wrapping_add(i32v as u32);
@@ -1402,8 +1424,8 @@ impl Slice {
                                     if rlen_ref >= ref_pos {
                                         if decode_md {
                                             self.aux.push(b'^');
-                                            let s = refv.as_ref().unwrap().slice(ref_pos - ref_start + 1, rlen_ref - ref_pos).to_vec();
-                                            self.aux.extend_from_slice(&s);
+                                            let s = refv.as_ref().unwrap().slice(ref_pos - ref_start + 1, rlen_ref - ref_pos);
+                                            self.aux.extend_from_slice(s);
                                             put_uint(&mut self.aux, 0);
                                         }
                                         dlen = (i32v as i64 - (rlen_ref - ref_pos)) as u32;
@@ -1594,9 +1616,9 @@ impl Slice {
                                 beyond!();
                             }
                             if (seq_pos - 1) as i64 + rlen < cr.len as i64 {
-                                let src = refv.as_ref().unwrap().slice(ref_pos - ref_start + 1, rlen).to_vec();
+                                let src = refv.as_ref().unwrap().slice(ref_pos - ref_start + 1, rlen);
                                 let o = seq_o + seq_pos as usize - 1;
-                                self.seqs[o..o + src.len()].copy_from_slice(&src);
+                                self.seqs[o..o + src.len()].copy_from_slice(src);
                             }
                             if left - rlen > 0 {
                                 let o = seq_o + seq_pos as usize - 1 + rlen as usize;
@@ -1637,9 +1659,9 @@ impl Slice {
                                     }
                                 }
                             }
-                            let src = refv.as_ref().unwrap().slice(j, remainder).to_vec();
+                            let src = refv.as_ref().unwrap().slice(j, remainder);
                             let o = seq_o + seq_pos as usize - 1;
-                            self.seqs[o..o + src.len()].copy_from_slice(&src);
+                            self.seqs[o..o + src.len()].copy_from_slice(src);
                         }
                         ref_pos += left;
                     }
@@ -1838,31 +1860,52 @@ impl Slice {
     /// cram_to_bam
     pub fn to_bam(&mut self, rec: usize, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], b: &mut Record) -> Result<(), ()> {
         let cr = self.crecs[rec];
-        let mut name: Vec<u8>;
+        // The name, in a buffer as cram_to_bam's name_a (BAM_MAX_QNAME_LEN + 64 bytes).
+        let mut nbuf = [0u8; 254 + 64];
+        let mut nl = 0usize;
+        let mut put = |b: &[u8], nl: &mut usize| {
+            nbuf[*nl..*nl + b.len()].copy_from_slice(b);
+            *nl += b.len();
+        };
         if rf & SAM_QNAME != 0 {
             if cr.name_len != 0 {
-                name = self.names[cr.name as usize..cr.name as usize + cr.name_len as usize].to_vec();
+                put(&self.names[cr.name as usize..cr.name as usize + cr.name_len as usize], &mut nl);
             } else if cr.mate_line >= 0 && (cr.mate_line as usize) < self.max_rec && self.crecs[cr.mate_line as usize].name_len > 0 {
                 let m = &self.crecs[cr.mate_line as usize];
                 if m.name_len > 254 {
                     eprintln!("[E::cram_to_bam] Mate name too long");
                     return Err(());
                 }
-                name = self.names[m.name as usize..m.name as usize + m.name_len as usize].to_vec();
+                put(&self.names[m.name as usize..m.name as usize + m.name_len as usize], &mut nl);
             } else {
                 let pl = prefix.len().min(254 - 21);
-                name = prefix[..pl].to_vec();
-                name.push(b':');
+                put(&prefix[..pl], &mut nl);
+                put(b":", &mut nl);
                 let n = if cr.mate_line >= 0 && (cr.mate_line as usize) < rec {
                     self.hdr.record_counter + cr.mate_line as i64 + 1
                 } else {
                     self.hdr.record_counter + rec as i64 + 1
                 };
-                name.extend_from_slice((n as u64).to_string().as_bytes());
+                let mut db = [0u8; 20];
+                let mut p = 20;
+                let mut v = n as u64;
+                loop {
+                    p -= 1;
+                    db[p] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                put(&db[p..], &mut nl);
             }
         } else {
-            name = b"?".to_vec();
+            put(b"?", &mut nl);
         }
+        if nl == 0 {
+            put(b"*", &mut nl);
+        }
+        let name = &nbuf[..nl];
         if cr.rg < -1 || cr.rg >= rg_names.len() as i32 {
             return Err(());
         }
@@ -1872,9 +1915,6 @@ impl Slice {
         // bam_set1
         let cig = &self.cigar[cr.cigar as usize..cr.cigar as usize + cr.ncigar.max(0) as usize];
         let flag = cr.flags as u16;
-        if name.is_empty() {
-            name = b"*".to_vec();
-        }
         let l_qname = name.len();
         let nuls = 4 - l_qname % 4;
         let (mut rlen, mut qlen) = (0i64, 0i64);
@@ -1966,9 +2006,4 @@ fn aux_ele_size(t: u8) -> i32 {
         b'd' => 8,
         _ => 1,
     }
-}
-
-#[allow(dead_code)]
-fn unused(_: i32) -> i32 {
-    E_EXTERNAL
 }
