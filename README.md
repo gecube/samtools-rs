@@ -15,6 +15,7 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 | 3 | `collate`, `fixmate`, `markdup`, `fastq`/`fasta`, `import` | 25,770 / 25,779 (9 known: [samtools#2447](https://github.com/samtools/samtools/issues/2447)) |
 | 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter` | 34,365 / 34,371 (6 known: [bcftools#2629](https://github.com/samtools/bcftools/issues/2629), [#2630](https://github.com/samtools/bcftools/issues/2630)) |
 | 5 | bcftools `mpileup`, `call` (GenACGT's arguments: gVCF, ploidy, `-R` panels, `-V indels`), and `mpileup-call` (both in one process) | 820 / 820 |
+| 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `collate` \| `fastq`, bcftools `mpileup` \| `call` | 4,800 / 4,800 |
 
 The build gives two binaries, `samtools` and `bcftools`. BGZF output (BAM, compressed VCF, BCF) is byte for byte
 htslib's: the same libdeflate levels and the same block boundaries. In mpileup and call the floating point is the
@@ -28,9 +29,10 @@ genome, 5 Mb, Apple M4 Pro) that is 1.9 s against bcftools' 5.3 s (2.2 s against
 Releases (macOS on Apple silicon) are on GitHub: `samtools-rs-VERSION-macos-arm64.tar.gz` with its SHA-256, made and
 checked by `.github/workflows/release.yml` (`scripts/package.zsh`). Bundling it with GenACGT: `docs/GENACGT.md`.
 
-Next: CRAM and minibwa.
+Next: minibwa.
 
-Limits for now: input is BAM, SAM text or FASTQ/FASTA (no CRAM), and indexes are BAI only (no CSI). Speed matches samtools on
+Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge, cat and reheader), SAM text or FASTQ/FASTA, output is
+not CRAM, and BAM indexes are BAI only (no CSI). Speed matches samtools on
 the slice 1–2 commands measured, with the same `-@` (`STATUS.md` in hts-conformance).
 
 ## Build
@@ -41,7 +43,8 @@ cargo build --release        # target/release/samtools and target/release/bcftoo
 
 It is not pure Rust. Deflate goes through libdeflate (C, via noodles-bgzf's `libdeflate` feature), as htslib's does.
 `%g`, `strtod` and `regcomp`/`regexec` come from the platform's libc, so that output and `-e` expressions match
-samtools on the same platform.
+samtools on the same platform. Plain gzip (text input, the .crai) and CRAM's bzip2 blocks use the platform's zlib and
+libbz2, as htslib links them.
 
 ## CI
 
