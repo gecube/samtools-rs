@@ -67,6 +67,8 @@ struct Entry {
     pos: i64,
     dup_checked: bool,
     read_group: usize,
+    /// sort-markdup's parallel runs: a read of the run's own part (written and counted), not of its halo or tail.
+    own: bool,
 }
 
 /// klist with kmempool: node indices, freed nodes reused LIFO; a node's data stays as it was until reused.
@@ -116,7 +118,7 @@ impl KList {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Stats {
+pub struct Stats {
     reading: i64,
     writing: i64,
     excluded: i64,
@@ -129,6 +131,23 @@ struct Stats {
     single_optical: i64,
     np_duplicate: i64,
     np_opt_duplicate: i64,
+}
+
+impl Stats {
+    pub fn add(&mut self, o: &Stats) {
+        self.reading += o.reading;
+        self.writing += o.writing;
+        self.excluded += o.excluded;
+        self.duplicate += o.duplicate;
+        self.single += o.single;
+        self.pair += o.pair;
+        self.single_dup += o.single_dup;
+        self.examined += o.examined;
+        self.optical += o.optical;
+        self.single_optical += o.single_optical;
+        self.np_duplicate += o.np_duplicate;
+        self.np_opt_duplicate += o.np_opt_duplicate;
+    }
 }
 
 struct DupMap {
@@ -1113,6 +1132,15 @@ fn usage() -> i32 {
 pub trait MdIn {
     fn read_header(&mut self) -> Result<Header, ()>;
     fn read(&mut self, h: &Header, b: &mut Record) -> Result<bool, crate::bam::ReadErr>;
+    /// sort-markdup's parallel form: sort's input partitioned by genomic bucket, when sort made it (else the
+    /// records come through read()).
+    fn take_part(&mut self) -> Option<Box<crate::sortmd::Part>> {
+        None
+    }
+    /// Threads the output's compression may use besides -@ (sort-markdup's parallel form: sort's -@).
+    fn extra_threads(&self) -> usize {
+        0
+    }
 }
 
 impl MdIn for AlnIn {
@@ -1131,6 +1159,10 @@ pub trait MdOut {
     fn write(&mut self, h: &Header, b: &Record) -> Result<(), ()>;
     fn is_bgzf(&self) -> bool {
         true
+    }
+    /// The BAM writer of sort-markdup, which takes records already encoded (write_raw).
+    fn raw(&mut self) -> Option<&mut crate::sortmd::IdxBamOut> {
+        None
     }
 }
 
@@ -1168,6 +1200,189 @@ impl MdOut for AnyOut {
             AnyOut::Aln(o) => o.write(h, b),
             AnyOut::Idx(o) => o.write(b),
         }
+    }
+    fn raw(&mut self) -> Option<&mut crate::sortmd::IdxBamOut> {
+        match self {
+            AnyOut::Idx(o) => Some(o),
+            AnyOut::Aln(_) => None,
+        }
+    }
+}
+
+/// One bucket's markdup in sort-markdup's parallel form: its records encoded as written, their index entries
+/// (tid, beg, end, mapped, length), and what it adds to the stats.
+pub struct RangeOut {
+    pub bam: Vec<u8>,
+    pub idx: Vec<(i32, i64, i64, bool, u32)>,
+    pub stats: Vec<Stats>,
+    pub warn_bc: i64,
+    pub warn_opt: i64,
+}
+
+/// markdup's settings for runs over parts of the input (sort-markdup's parallel form).
+pub struct ParMd<'a> {
+    p: &'a Param,
+    rg_ids: &'a HashMap<Vec<u8>, usize>,
+    num_groups: usize,
+}
+
+// SAFETY: par_ok() admits no regex (Param's only non-Sync parts, rgx and bc_rgx, are None), and nothing else in
+// Param is mutated or shared mutably.
+unsafe impl Sync for ParMd<'_> {}
+unsafe impl Send for ParMd<'_> {}
+
+/// Whether a duplicate decision can be made from the reads around it alone: no -S (a supplementary's mate state goes
+/// through a file to the end), no -t/-d (chains of optical checks), no barcodes (warnings printed in read order).
+fn par_ok(p: &Param) -> bool {
+    !p.supp && !p.tag && p.opt_dist == 0 && p.barcode.is_none() && p.bc_rgx.is_none() && p.rgx.is_none() && !p.check_chain && !p.move_umi
+}
+
+/// The farthest a read's duplicate-key coordinates (unclipped start or end) and markdup's scope position are from its
+/// POS (0-based); reads whose keys can be equal are at most twice this apart.
+pub fn key_reach(b: &Record) -> i64 {
+    if b.n_cigar == 0 {
+        return 2;
+    }
+    let s = (unclipped_start(b) - b.pos).abs();
+    let e = (unclipped_end(b) - b.pos).abs();
+    s.max(e) + 1
+}
+
+impl ParMd<'_> {
+    pub fn num_stats(&self) -> usize {
+        self.num_groups + 1
+    }
+
+    /// markdup over `recs` (sorted), as the whole stream's run would decide for recs[own]: the reads before own
+    /// (halo) and after it (tail) are run too, but only own reads are written and counted.
+    pub fn run(&self, recs: Vec<Record>, own: std::ops::Range<usize>) -> Result<RangeOut, ()> {
+        let p = self.p;
+        let mut st = State {
+            p,
+            kl: KList::new(),
+            pair_hash: HashMap::new(),
+            single_hash: HashMap::new(),
+            dup_hash: HashMap::new(),
+            stats: vec![Stats::default(); self.num_groups + 1],
+            warn_bc: 0,
+            warn_opt: 0,
+        };
+        let mut out = RangeOut { bam: Vec::new(), idx: Vec::new(), stats: Vec::new(), warn_bc: 0, warn_opt: 0 };
+        let mut saved = st.stats.clone();
+        let mut in_read = st.kl.pushp();
+        let mut prev_tid: i32;
+        let mut prev_coord: i64;
+        let exclude: u16 = FSECONDARY | FSUPP | FUNMAP | if p.include_fails { 0 } else { FQCFAIL };
+        let write_rec = |st: &mut State, node: usize, out: &mut RangeOut| -> Result<(), ()> {
+            let rg = st.kl.nodes[node].read_group;
+            if p.dc && st.kl.nodes[node].b.flag & FDUP == 0 {
+                let dc = st.kl.nodes[node].dc as i64;
+                let _ = st.kl.nodes[node].b.aux_update_int(*b"dc", dc);
+            }
+            let b = &st.kl.nodes[node].b;
+            let at = out.bam.len();
+            if b.write_bam(&mut out.bam).is_err() {
+                eprintln!("samtools markdup: error, writing output failed on final write.\n");
+                return Err(());
+            }
+            out.idx.push((b.tid, b.pos, b.endpos(), b.flag & FUNMAP == 0, (out.bam.len() - at) as u32));
+            st.stats[rg].writing += 1;
+            Ok(())
+        };
+        for (i, rec) in recs.into_iter().enumerate() {
+            let own_read = own.contains(&i);
+            st.kl.nodes[in_read].b = rec;
+            let (tid, pos) = (st.kl.nodes[in_read].b.tid, st.kl.nodes[in_read].b.pos);
+            prev_coord = pos;
+            prev_tid = tid;
+            {
+                let e = &mut st.kl.nodes[in_read];
+                e.pos = pos;
+                e.pair_key.single = 1;
+                e.single_key.single = 0;
+                e.duplicate = None;
+                e.original = None;
+                e.dup_checked = false;
+                e.read_group = 0;
+                e.dc = 1;
+                e.own = own_read;
+            }
+            if p.read_groups
+                && let Some(s) = st.kl.nodes[in_read].b.aux_find(*b"RG")
+                && let Some(rg) = st.kl.nodes[in_read].b.aux_z(s)
+                && let Some(&g) = self.rg_ids.get(rg)
+            {
+                st.kl.nodes[in_read].read_group = g;
+            }
+            let rg = st.kl.nodes[in_read].read_group;
+            if own_read {
+                st.stats[rg].reading += 1;
+            }
+            if p.clear && st.kl.nodes[in_read].b.flag & FDUP != 0 {
+                let b = &mut st.kl.nodes[in_read].b;
+                b.flag ^= FDUP;
+                if let Some(s) = b.aux_find(*b"dt") {
+                    b.aux_del(s);
+                }
+                if let Some(s) = b.aux_find(*b"do") {
+                    b.aux_del(s);
+                }
+            }
+            if st.kl.nodes[in_read].b.flag & exclude == 0 {
+                if own_read {
+                    st.stats[rg].examined += 1;
+                    st.test_for_duplication(in_read)?;
+                } else {
+                    saved.copy_from_slice(&st.stats);
+                    let (wb, wo) = (st.warn_bc, st.warn_opt);
+                    let r = st.test_for_duplication(in_read);
+                    st.stats.copy_from_slice(&saved);
+                    (st.warn_bc, st.warn_opt) = (wb, wo);
+                    r?;
+                }
+            } else if own_read {
+                st.stats[rg].excluded += 1;
+            }
+            loop {
+                let rq = st.kl.head;
+                if rq == st.kl.tail {
+                    break;
+                }
+                let e = &st.kl.nodes[rq];
+                if e.pos + p.max_length as i64 > prev_coord && e.b.tid == prev_tid && (prev_tid != -1 || prev_coord != -1) {
+                    break;
+                }
+                if st.kl.nodes[rq].own && (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) {
+                    write_rec(&mut st, rq, &mut out)?;
+                }
+                if st.kl.nodes[rq].pair_key.single == 0 {
+                    let k = hkey(&st.kl.nodes[rq].pair_key);
+                    st.pair_hash.remove(&k);
+                }
+                if st.kl.nodes[rq].single_key.single == 1 {
+                    let k = hkey(&st.kl.nodes[rq].single_key);
+                    st.single_hash.remove(&k);
+                }
+                st.kl.shift();
+            }
+            in_read = st.kl.pushp();
+            st.kl.nodes[in_read].b = Record::default();
+            st.kl.nodes[in_read].own = false;
+        }
+        loop {
+            let rq = st.kl.head;
+            if rq == st.kl.tail {
+                break;
+            }
+            if st.kl.nodes[rq].own && (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) {
+                write_rec(&mut st, rq, &mut out)?;
+            }
+            st.kl.shift();
+        }
+        out.stats = st.stats;
+        out.warn_bc = st.warn_bc;
+        out.warn_opt = st.warn_opt;
+        Ok(out)
     }
 }
 
@@ -1370,6 +1585,7 @@ pub fn markdup_run<I: MdIn>(args: &[Vec<u8>], cl: Vec<u8>, fused: Option<I>) -> 
     let fn_in = s(&p.operands[0]);
     let fn_out = s(&p.operands[1]);
     let is_fused = fused.is_some();
+    let extra = fused.as_ref().map(|f| f.extra_threads()).unwrap_or(0);
     let mut rd: Result<I, AlnIn> = match fused {
         Some(f) => Ok(f),
         None => match AlnIn::open_ref(&fn_in, nthreads, reference.as_deref()) {
@@ -1396,7 +1612,7 @@ pub fn markdup_run<I: MdIn>(args: &[Vec<u8>], cl: Vec<u8>, fused: Option<I>) -> 
     };
     let opened = if fused_bai {
         let (file, idx) = split_idx(&fn_out);
-        crate::sortmd::IdxBamOut::open(file, level, nthreads, param.write_index.then(|| idx.unwrap().to_string())).map(AnyOut::Idx)
+        crate::sortmd::IdxBamOut::open(file, level, nthreads + extra, param.write_index.then(|| idx.unwrap().to_string())).map(AnyOut::Idx)
     } else {
         AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo).map(AnyOut::Aln)
     };
@@ -1650,6 +1866,18 @@ fn mark_duplicates<I: MdIn, O: MdOut>(param: &mut Param, rd: &mut I, out: &mut O
     if param.check_chain && !(param.tag || param.opt_dist != 0) {
         param.check_chain = false;
     }
+    if par_ok(param) && out.raw().is_some()
+        && let Some(part) = rd.take_part()
+    {
+        let pm = ParMd { p: param, rg_ids: &rg_ids, num_groups };
+        let o = out.raw().unwrap();
+        let (r, stats, warn_bc, warn_opt) = crate::sortmd::run_parallel(*part, &pm, o, _threads);
+        if r.is_err() {
+            return 1;
+        }
+        report(param, &stats, num_groups, &rg_names, warn_bc, warn_opt);
+        return 0;
+    }
     let p: &Param = param;
     let mut st = State {
         p,
@@ -1884,17 +2112,23 @@ fn mark_duplicates<I: MdIn, O: MdOut>(param: &mut Param, rd: &mut I, out: &mut O
             }
         }
     }
-    if st.warn_opt != 0 {
-        eprintln!("samtools markdup: warning, number of failed attempts to get coordinates from read names = {}\n", st.warn_opt);
+    report(p, &st.stats, num_groups, &rg_names, st.warn_bc, st.warn_opt);
+    0
+}
+
+/// The warning counts and the stats (-s, -f, --json) at the end of bam_mark_duplicates.
+fn report(p: &Param, stats: &[Stats], num_groups: usize, rg_names: &[Vec<u8>], warn_bc: i64, warn_opt: i64) {
+    if warn_opt != 0 {
+        eprintln!("samtools markdup: warning, number of failed attempts to get coordinates from read names = {}\n", warn_opt);
     }
-    if st.warn_bc != 0 {
-        eprintln!("samtools markdup: warning, number of failed attempts to get barcodes = {}\n", st.warn_bc);
+    if warn_bc != 0 {
+        eprintln!("samtools markdup: warning, number of failed attempts to get barcodes = {}\n", warn_bc);
     }
     if p.do_stats {
         let mut text = Vec::new();
-        let mut total = st.stats[0];
+        let mut total = stats[0];
         if p.read_groups {
-            for s in &st.stats[1..=num_groups] {
+            for s in &stats[1..=num_groups] {
                 total.reading += s.reading;
                 total.writing += s.writing;
                 total.excluded += s.excluded;
@@ -1913,12 +2147,12 @@ fn mark_duplicates<I: MdIn, O: MdOut>(param: &mut Param, rd: &mut I, out: &mut O
             write_stats(&mut text, Some(("COMMAND: ", &p.arg_list)), &total);
             text.push(b'\n');
             if p.read_groups {
-                if st.stats[0].reading != 0 {
-                    write_stats(&mut text, Some(("READ GROUP: ", b"ungrouped")), &st.stats[0]);
+                if stats[0].reading != 0 {
+                    write_stats(&mut text, Some(("READ GROUP: ", b"ungrouped")), &stats[0]);
                     text.push(b'\n');
                 }
                 for i in 0..num_groups {
-                    write_stats(&mut text, Some(("READ GROUP: ", &rg_names[i])), &st.stats[i + 1]);
+                    write_stats(&mut text, Some(("READ GROUP: ", &rg_names[i])), &stats[i + 1]);
                     text.push(b'\n');
                 }
             }
@@ -1931,14 +2165,14 @@ fn mark_duplicates<I: MdIn, O: MdOut>(param: &mut Param, rd: &mut I, out: &mut O
             write_json_stats(&mut text, s4, None, &total, if p.read_groups { ",\n" } else { "\n" });
             if p.read_groups {
                 text.extend_from_slice(format!("{s4}\"READ GROUPS\": [\n").as_bytes());
-                if st.stats[0].reading != 0 {
+                if stats[0].reading != 0 {
                     text.extend_from_slice(format!("{s8}{{\n").as_bytes());
-                    write_json_stats(&mut text, s12, Some(b"ungrouped"), &st.stats[0], "\n");
+                    write_json_stats(&mut text, s12, Some(b"ungrouped"), &stats[0], "\n");
                     text.extend_from_slice(format!("{s8}}},\n").as_bytes());
                 }
                 for i in 0..num_groups {
                     text.extend_from_slice(format!("{s8}{{\n").as_bytes());
-                    write_json_stats(&mut text, s12, Some(&rg_names[i]), &st.stats[i + 1], "\n");
+                    write_json_stats(&mut text, s12, Some(&rg_names[i]), &stats[i + 1], "\n");
                     if i + 1 < num_groups {
                         text.extend_from_slice(format!("{s8}}},\n").as_bytes());
                     } else {
@@ -1963,5 +2197,4 @@ fn mark_duplicates<I: MdIn, O: MdOut>(param: &mut Param, rd: &mut I, out: &mut O
             let _ = std::io::stderr().write_all(&text);
         }
     }
-    0
 }

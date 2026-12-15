@@ -262,6 +262,13 @@ pub trait RecSink {
     fn header(&mut self, h: &Header) -> Result<(), ()>;
     fn write(&mut self, b: &Record) -> Result<(), ()>;
     fn close(self: Box<Self>) -> Result<(), ()>;
+    /// Whether the receiver takes sort's input partitioned by bucket (sortmd's parallel form) instead of records.
+    fn partition(&self) -> bool {
+        false
+    }
+    fn part(&mut self, _p: Box<crate::sortmd::Part>) -> Result<(), ()> {
+        Err(())
+    }
 }
 
 enum Sink {
@@ -550,6 +557,32 @@ pub fn sort_run(args: &[Vec<u8>], cl: &[u8], mut fused: Option<Box<dyn RecSink>>
         }
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as u32;
         prefix.push_str(&format!("samtools.{}.{}.tmp", std::process::id(), t % 10000));
+    }
+    if order == Order::Coordinate && fused.as_ref().is_some_and(|f| f.partition()) {
+        let part = match crate::sortmd::partition(&mut |b: &mut Record| rd.read(&h, b), &h, max_mem, n_threads, &prefix) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("samtools sort: {e}");
+                return 1;
+            }
+        };
+        if set_sort_order(&mut h, order).is_err() {
+            eprintln!("samtools sort: failed to change sort order header");
+            return 1;
+        }
+        if !(part.c_files == 0 && part.c_blocks < 2) && crate::hts::log_enabled(2) {
+            eprintln!("[bam_sort_core] merging from {} files and {} in-memory blocks...", part.c_files, part.c_blocks);
+        }
+        let mut f = fused.take().unwrap();
+        if !no_pg && h.add_pg_line(Some(cl)).is_err() {
+            eprintln!("samtools sort: failed to add PG line to the header");
+            return 1;
+        }
+        if f.header(&h).is_err() || f.part(part).is_err() {
+            eprintln!("samtools sort: failed to write header to \"{fnout}\"");
+            return 1;
+        }
+        return if f.close().is_ok() { 0 } else { 1 };
     }
     let threads_io = if n_threads > 1 { n_threads } else { 0 };
     let mut tmp = TmpFiles { files: Vec::new(), counter: 0 };
