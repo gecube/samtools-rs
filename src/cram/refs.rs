@@ -72,7 +72,7 @@ impl Refs {
     /// cram_get_ref(fd, id, 1, 0): the whole sequence (None with htslib's warnings when it cannot be had).
     pub fn get(&self, id: i32) -> Option<Arc<Vec<u8>>> {
         if id < 0 || id as usize >= self.names.len() {
-            eprintln!("[E::cram_get_ref] No reference found for id {id}");
+            hts_err!("[E::cram_get_ref] No reference found for id {id}");
             return None;
         }
         self.lock().get(&self.names, id)
@@ -93,7 +93,7 @@ impl Inner {
     fn load_fai(&mut self, names: &[Vec<u8>], path: &str, is_err: bool) -> Result<(), ()> {
         let fa_path = path.strip_suffix(".fai").filter(|_| path.len() > 4).unwrap_or(path);
         let Some(r) = fai_load(fa_path) else {
-            eprintln!("[E::refs_load_fai] Failed to open reference file '{fa_path}'");
+            hts_err!("[E::refs_load_fai] Failed to open reference file '{fa_path}'");
             if is_err {
                 eprintln!("{fa_path}.fai: No such file or directory");
             }
@@ -145,7 +145,7 @@ impl Inner {
         let Some(ur) = self.ur[id].clone() else { return Err(()) };
         let ur = String::from_utf8_lossy(&ur).into_owned();
         if ur.contains("://") && !ur.starts_with("file:") {
-            eprintln!("[E::cram_populate_ref] UR tags pointing to remote files are not supported");
+            hts_err!("[E::cram_populate_ref] UR tags pointing to remote files are not supported");
             return Err(());
         }
         let f = ur.strip_prefix("file:").unwrap_or(&ur).to_string();
@@ -164,11 +164,11 @@ impl Inner {
         if matches!(self.slots[u], Slot::Unknown) {
             let name = String::from_utf8_lossy(&names[u]).into_owned();
             if self.ref_fn.is_some() {
-                eprintln!("[W::cram_get_ref] Reference file given, but ref '{name}' not present");
+                hts_warn!("[W::cram_get_ref] Reference file given, but ref '{name}' not present");
             }
             if self.populate(names, u).is_err() {
-                eprintln!("[W::cram_get_ref] Failed to populate reference \"{name}\"");
-                eprintln!("[W::cram_get_ref] See https://www.htslib.org/doc/reference_seqs.html for further suggestions");
+                hts_warn!("[W::cram_get_ref] Failed to populate reference \"{name}\"");
+                hts_warn!("[W::cram_get_ref] See https://www.htslib.org/doc/reference_seqs.html for further suggestions");
                 return None;
             }
         }

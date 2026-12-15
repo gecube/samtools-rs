@@ -686,7 +686,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
             "no-version" => a.record_cmd_line = false,
             "regions-overlap" => {}
             "W" => return Err("Error: --write-index is not supported by this port\n".into()),
-            "verbosity" => {}
+            "verbosity" => super::cmd::apply_verbosity(&v)?,
             _ => return usage(),
         }
     }

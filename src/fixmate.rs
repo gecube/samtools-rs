@@ -444,6 +444,10 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
                     reference = Some(r);
                 }
             }
+            2008 if !crate::hts::parse_verbosity(&a) => {
+                usage();
+                return 1;
+            }
             2007 | 2008 | 2001 | 2004 => {}
             _ => {
                 usage();

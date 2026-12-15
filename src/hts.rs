@@ -15,22 +15,37 @@ pub const BGZF_EOF: [u8; 28] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// htslib's hts_verbose: hts_log_warning prints at 3 (HTS_LOG_WARNING, the default) and above; quickcheck sets 0.
+/// htslib's hts_verbose: 3 (HTS_LOG_WARNING) by default, set by `--verbosity` (sam_global_opt) and by quickcheck (0).
 static HTS_VERBOSE: AtomicI32 = AtomicI32::new(3);
 
 pub fn set_log_level(level: i32) {
     HTS_VERBOSE.store(level, Ordering::Relaxed);
 }
 
-/// hts_get_log_level.
-pub fn log_level() -> i32 {
-    HTS_VERBOSE.load(Ordering::Relaxed)
+/// hts_log's `severity <= hts_verbose`, and `hts_get_log_level() >= n`: the level is an enum (unsigned), so a
+/// negative `--verbosity` lets everything through. 1 error, 2 samtools' notes, 3 warning, 4 info.
+pub fn log_enabled(severity: i32) -> bool {
+    let v = HTS_VERBOSE.load(Ordering::Relaxed);
+    v < 0 || severity <= v
 }
 
 /// hts_log_warning: "[W::FUNC] MSG" on stderr, at the default log level.
 pub fn hts_log_warning(func: &str, msg: &str) {
-    if HTS_VERBOSE.load(Ordering::Relaxed) >= 3 {
-        eprintln!("[W::{func}] {msg}");
+    hts_warn!("[W::{func}] {msg}");
+}
+
+/// parse_sam_global_opt's `--verbosity` (parse_int_value into hts_verbose): false, after "Invalid verbosity value.",
+/// for anything but a whole int (strtol: leading space and a sign allowed, nothing after).
+pub fn parse_verbosity(a: &[u8]) -> bool {
+    match crate::getopt::parse_int(a).and_then(|v| i32::try_from(v).ok()) {
+        Some(v) => {
+            set_log_level(v);
+            true
+        }
+        None => {
+            eprintln!("Invalid verbosity value.");
+            false
+        }
     }
 }
 
@@ -168,6 +183,25 @@ impl Src {
             SrcKind::File(f) => check_eof_file(f),
             SrcKind::Stdin(s) => check_eof_file(&s.get_ref().0),
         }
+    }
+
+    /// The last `n` bytes of the stream, read with pread (the offset stays): cram_check_EOF's seek to the end, on
+    /// stdin too when a regular file is redirected to it. Err(2) when it cannot seek (a pipe), Err(-1) when shorter.
+    pub fn tail(&self, n: usize) -> Result<Vec<u8>, i32> {
+        let f: &File = match &self.kind {
+            SrcKind::File(f) => f,
+            SrcKind::Stdin(s) => &s.get_ref().0,
+        };
+        let md = f.metadata().map_err(|_| -1)?;
+        if !md.is_file() {
+            return Err(2);
+        }
+        if md.len() < n as u64 {
+            return Err(-1);
+        }
+        let mut b = vec![0u8; n];
+        f.read_exact_at(&mut b, md.len() - n as u64).map_err(|_| -1)?;
+        Ok(b)
     }
 }
 

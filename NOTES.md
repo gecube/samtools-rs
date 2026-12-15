@@ -159,8 +159,31 @@ bytes the contract compares is ported from the C.
   concat. bcftools' synced reader (view, query, filter, call) checks first, as bcf_sr_add_reader does. CRAM: the
   reader's Drop is hts_close's `[W::hts_close] ... probably truncated` when the last cram_read_container met the end
   without the EOF container (eof 2), from a pipe too; with `-@` htslib 1.25 has set eof to 1 by then (htslib#2238), so
-  nothing unless not even the first container could be read, and next_slice_mt does the same. `--verbosity` is still
-  ignored.
+  nothing unless not even the first container could be read, and next_slice_mt does the same.
+- `--verbosity N` sets hts_verbose as sam_global_opt does, in every command whose option table has it (view, sort,
+  merge, cat, faidx, flagstat, idxstats, collate, fixmate, fastq, import, markdup; not index, reheader or quickcheck,
+  which refuse it like the C: index's and quickcheck's getopt never reach parse_sam_global_opt). htslib's messages go
+  through `hts_err!` / `hts_warn!` / `hts_info!` (hts.rs `log_enabled`): `[E::]` at 1 and above, `[W::]` at 3 (the
+  default), `[I::]` at 4, sort's "[bam_sort_core] merging" note at 2; a negative level lets everything through, as
+  hts_log compares it as an (unsigned) enum. The `[I::]` lines the port's paths meet are hts_idx_check_local's "Using
+  alignment file" (sam_index_load without a named index, BAM, BGZF SAM and CRAM, stdin too) and fai_load3's "Build FASTA
+  index". Not a whole int: "Invalid verbosity value." and the usage (faidx: `[faidx] Invalid option "X"`).
+  quickcheck sets hts_verbose 0 itself (3 from `-vvvv`). Messages samtools prints itself (perror, fprintf with a
+  `[W::...]` prefix such as finish_rg_pg's) are not gated, as in the C. Left out: htslib's `[D::]`/`[T::]` debug lines
+  (bgzf's inflate failures) and cram_populate_ref's `[I::]` lines, which print a pointer. bcftools takes `--verbosity`
+  (view, query, filter, index, sort, call, mpileup) as apply_verbosity does: a negative or non-numeric value is an
+  error, and only a level above 3 is applied, so it cannot quieten htslib; concat's `-v`/`--verbose`/`--verbosity` is
+  its own verbose flag, 0 or 1 only. At bcftools levels above 3, the `[I::hts_idx_check_local]` lines of the VCF/BCF
+  index lookups (synced reader, index -n/-s, sort, call) are not printed yet; mpileup's BAM index lookup prints its own.
+- idxstats and quickcheck read stdin (`-`). idxstats finds no index for it (idx_find_and_load's error, then "reverting
+  to slow method"), and reads on from where the header ended; a file is reopened (for the decoding threads), stdin
+  cannot be. An unsorted BAM there ends with "failed to process" after "file is not position sorted", as
+  slow_idxstats' failure does in the C. quickcheck opens each input once (textin::open_detect), so stdin's format, header and EOF block come from
+  one stream: the EOF block is checked when a regular file is redirected to stdin (a pread on fd 0; for CRAM too,
+  `Src::tail`), and a pipe "cannot be checked ... as it is not seekable". `-vv`/`-vvv` print quickcheck's steps
+  ("verbosity set to", "checking", "opened", "is sequence data", "has N targets", the EOF verdict), as the C. An empty
+  input (nothing at all, not even a BGZF EOF block) is htslib's empty format: the header read fails before any BGZF
+  read, so view/flagstat/idxstats on an empty pipe no longer warn that the EOF marker is absent.
 - SIMD: htscodecs' NEON rANS decoders for 32 states (order 0, and order 1's vector loop at shifts 10 and 12) are
   ported through `std::arch` with the C's shuffles and its table layout (a row per context, kept per thread), and
   picked on arm64 as `rans_dec_func` picks them; like the C, the order-0 one reads zeros past a cut input. Elsewhere

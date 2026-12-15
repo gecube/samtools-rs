@@ -50,7 +50,7 @@ impl FqOut {
             while i + 3 <= tag.len() + 1 {
                 let c = |k: usize| tag.get(k).copied().unwrap_or(0);
                 if c(i) == b',' || c(i + 1) == b',' || !(c(i + 2) == b',' || c(i + 2) == 0) {
-                    eprintln!("[W::fastq_state_set] Bad tag format '{}'; skipping option", String::from_utf8_lossy(&tag[i..(i + 3).min(tag.len())]));
+                    hts_warn!("[W::fastq_state_set] Bad tag format '{}'; skipping option", String::from_utf8_lossy(&tag[i..(i + 3).min(tag.len())]));
                     break;
                 }
                 set.insert(c(i) as u16 * 256 + c(i + 1) as u16);
@@ -87,7 +87,7 @@ impl FqOut {
             }
         }
         if err {
-            eprintln!("[W::fastq_state_set] Bad UMI tag list '{}'", String::from_utf8_lossy(bc));
+            hts_warn!("[W::fastq_state_set] Bad UMI tag list '{}'", String::from_utf8_lossy(bc));
         }
     }
 
@@ -181,7 +181,7 @@ impl FqOut {
                     let vlen = i - (o + 1);
                     let first = b.data.get(o + 1).copied().unwrap_or(0);
                     if b.data[o] != b'Z' || !first.is_ascii_alphabetic() {
-                        eprintln!("[W::fastq_format1] BC tag starts with non-sequence base; using '0'");
+                        hts_warn!("[W::fastq_format1] BC tag starts with non-sequence base; using '0'");
                         // str->l -= strlen(bc) - 2 (strlen from the type byte), then the last byte becomes '0'; an
                         // empty value makes that "+= 1", taking in the NUL ksprintf left.
                         let strlen_bc = 1 + vlen;
@@ -470,6 +470,10 @@ fn parse_opts(args: &[Vec<u8>]) -> Result<Opts, i32> {
                     o.reference = Some(r);
                 }
             }
+            2008 if !crate::hts::parse_verbosity(&a) => {
+                usage(&cmd);
+                return Err(1);
+            }
             2001 | 2003 | 2004 | 2007 | 2008 => {}
             _ => {
                 usage(&cmd);
@@ -693,7 +697,7 @@ fn aux_update_str(b: &mut Record, tag: [u8; 2], val: &[u8]) -> Result<(), ()> {
     match b.aux_get(tag) {
         Ok(Some(s)) => {
             if b.data[s] != b'Z' {
-                eprintln!("[E::bam_aux_update_str] Called bam_aux_update_str for type '{}' instead of 'Z'", b.data[s] as char);
+                hts_err!("[E::bam_aux_update_str] Called bam_aux_update_str for type '{}' instead of 'Z'", b.data[s] as char);
                 return Err(());
             }
             let e = b.data[s + 1..].iter().position(|&c| c == 0).map_or(b.data.len(), |x| s + 1 + x + 1);

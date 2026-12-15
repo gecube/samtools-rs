@@ -395,13 +395,14 @@ impl Index {
 
     /// sam_index_load: load_for, with htslib's error when no index file is found (idx_find_and_load).
     pub fn load_for_logged(path: &str) -> Option<Index> {
+        hts_info!("[I::hts_idx_check_local] Using alignment file '{path}'");
         let mut cands = vec![format!("{path}.bai"), format!("{path}.csi")];
         if let Some(stem) = path.rsplit_once('.').map(|(a, _)| a).filter(|a| !a.contains('/') || path.rfind('/') < path.rfind('.')) {
             cands.push(format!("{stem}.bai"));
             cands.push(format!("{stem}.csi"));
         }
         if path == "-" || !cands.iter().any(|c| std::path::Path::new(c).exists()) {
-            eprintln!("[E::idx_find_and_load] Could not retrieve index file for '{path}'");
+            hts_err!("[E::idx_find_and_load] Could not retrieve index file for '{path}'");
             return None;
         }
         Self::load_for(path)

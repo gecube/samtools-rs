@@ -135,7 +135,7 @@ impl Filter {
         let mut res = Val::default();
         let mut ctx = Ctx { h, b };
         if self.eval(&mut ctx, &mut res).is_err() {
-            eprintln!("[E::sam_passes_filter] Couldn't process filter expression");
+            hts_err!("[E::sam_passes_filter] Couldn't process filter expression");
             return Err(());
         }
         Ok(res.is_true != 0)
@@ -162,7 +162,7 @@ impl Filter {
     fn expression(&mut self, ctx: &mut Ctx, str: usize, end: &mut usize, res: &mut Val) -> Result<(), ()> {
         self.depth += 1;
         if self.depth > 100 {
-            eprintln!("[E::expression] Expression depth too high");
+            hts_err!("[E::expression] Expression depth too high");
             res.undef();
             return Err(());
         }
@@ -876,7 +876,7 @@ fn sym_lookup(f: &Filter, ctx: &mut Ctx, str: usize, end: &mut usize, res: &mut 
                     return Ok(());
                 }
             }
-            eprintln!("[E::bam_sym_lookup] Unrecognised flag string");
+            hts_err!("[E::bam_sym_lookup] Unrecognised flag string");
             return Err(());
         }
         b'h' if m(b"hclen") => {
@@ -1053,7 +1053,7 @@ fn sym_lookup(f: &Filter, ctx: &mut Ctx, str: usize, end: &mut usize, res: &mut 
                         b'f' => res.d = f32::from_le_bytes([v[0], v[1], v[2], v[3]]) as f64,
                         b'd' => res.d = f64::from_le_bytes(v[..8].try_into().unwrap()),
                         _ => {
-                            eprintln!("[E::bam_sym_lookup] Aux type '{} not yet supported by filters", t as char);
+                            hts_err!("[E::bam_sym_lookup] Aux type '{} not yet supported by filters", t as char);
                             return Err(());
                         }
                     }

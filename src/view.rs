@@ -302,6 +302,10 @@ impl Rd {
 /// carries what failed: 0 open, 1 header, 2 reference.
 pub fn open_bam_or_cram(path: &str, threads: usize, reference: Option<&str>) -> Result<(Rd, Header), (i32, String)> {
     let (kind, compressed, src) = crate::textin::open_detect(path).map_err(|e| (0, e.to_string()))?;
+    // An empty input is htslib's empty_format: sam_hdr_read fails before any BGZF read (no truncation warning).
+    if kind == crate::textin::Kind::Empty && !compressed {
+        return Err((1, String::new()));
+    }
     if kind == crate::textin::Kind::Sam {
         let mut s = crate::samin::SamIn::with_threads(src, compressed, threads).map_err(|e| (0, e.to_string()))?;
         let h = s.read_header().map_err(|_| (1, String::new()))?;
@@ -550,6 +554,11 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             c if c == longopt(b'?') => {
                 eprintln!("Usage: samtools view [options] <in.bam>|<in.sam>|<in.cram> [region ...]");
                 return 0;
+            }
+            1004 => {
+                if !crate::hts::parse_verbosity(&a) {
+                    return usage_err();
+                }
             }
             _ => {
                 eprintln!("samtools view: option not supported by this port");

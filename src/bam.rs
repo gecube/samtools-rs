@@ -139,7 +139,7 @@ impl Header {
                 break;
             }
             if last == b'\n' && c != b'@' {
-                eprintln!("[E::sam_hdr_sanitise] Malformed SAM header");
+                hts_err!("[E::sam_hdr_sanitise] Malformed SAM header");
                 return false;
             }
             last = c;
@@ -483,7 +483,7 @@ impl Record {
             }
             self.bin = reg2bin(self.pos, self.pos + rlen, 14, 5) as u16;
             if t2c == 0 && self.l_qseq > 0 && self.flag & BAM_FUNMAP == 0 && qlen != self.l_qseq as i64 {
-                eprintln!(
+                hts_err!(
                     "[E::bam_read1] CIGAR and query sequence lengths differ for {}",
                     String::from_utf8_lossy(&self.data[..self.qname_len()])
                 );
@@ -578,7 +578,7 @@ impl Record {
         match self.aux_get(tag) {
             Ok(Some(s)) => {
                 if self.data[s] != b'Z' {
-                    eprintln!("[E::bam_aux_update_str] Called bam_aux_update_str for type '{}' instead of 'Z'", self.data[s] as char);
+                    hts_err!("[E::bam_aux_update_str] Called bam_aux_update_str for type '{}' instead of 'Z'", self.data[s] as char);
                     return Err(());
                 }
                 let e = self.data[s + 1..].iter().position(|&c| c == 0).map_or(self.data.len(), |x| s + 2 + x);
@@ -696,7 +696,7 @@ impl Record {
         self.data = nd;
         self.n_cigar = cg_len;
         if self.l_qseq != 0 && self.n_cigar != 0 && self.cigar2qlen() != self.l_qseq as i64 {
-            eprintln!("[E::bam_tag2cigar] CIGAR and query sequence are of different length");
+            hts_err!("[E::bam_tag2cigar] CIGAR and query sequence are of different length");
             return -1;
         }
         1
@@ -706,11 +706,11 @@ impl Record {
     pub fn write_bam(&self, out: &mut Vec<u8>) -> Result<(), ()> {
         let lq = self.l_qname as usize - self.l_extranul as usize;
         if lq > 255 {
-            eprintln!("[E::bam_write1] QNAME is longer than 254 characters");
+            hts_err!("[E::bam_write1] QNAME is longer than 254 characters");
             return Err(());
         }
         if self.pos > i32::MAX as i64 || self.mpos > i32::MAX as i64 || self.isize < i32::MIN as i64 || self.isize > i32::MAX as i64 {
-            eprintln!("[E::bam_write1] Positional data is too large for BAM format");
+            hts_err!("[E::bam_write1] Positional data is too large for BAM format");
             return Err(());
         }
         let long_cigar = self.n_cigar > 0xffff;
@@ -735,7 +735,7 @@ impl Record {
         } else {
             let cigreflen = self.cigar2rlen();
             if cigreflen >= 1 << 28 {
-                eprintln!("[E::bam_write1] Record with too many CIGAR ops cannot be written in BAM");
+                hts_err!("[E::bam_write1] Record with too many CIGAR ops cannot be written in BAM");
                 return Err(());
             }
             let cen = cst + self.n_cigar as usize * 4;

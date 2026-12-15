@@ -119,7 +119,7 @@ pub fn parse_region_with(s: &[u8], name2id: &mut dyn FnMut(&[u8]) -> i32) -> Opt
         let tid = name2id(body);
         if tid >= 0 {
             if name2id(&s[..colon]) >= 0 {
-                eprintln!("[E::hts_parse_region] Range is ambiguous");
+                hts_err!("[E::hts_parse_region] Range is ambiguous");
                 return None;
             }
             return Some((tid, 0, HTS_POS_MAX));
@@ -137,7 +137,7 @@ pub fn parse_region_with(s: &[u8], name2id: &mut dyn FnMut(&[u8]) -> i32) -> Opt
     let mut end;
     if beg < 0 {
         if beg != -1 && hyc == Some(b'-') && !after.is_empty() {
-            eprintln!("[E::hts_parse_region] Coordinates must be > 0");
+            hts_err!("[E::hts_parse_region] Coordinates must be > 0");
             return None;
         }
         if hyc.is_some_and(|c| c.is_ascii_digit()) || hyc.is_none() || hyc == Some(b',') {

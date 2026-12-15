@@ -258,7 +258,7 @@ pub fn decode_comp_hdr(b: &mut Block, major: u8) -> Option<CompHdr> {
                 }
             }
             _ => {
-                eprintln!("[W::cram_decode_compression_header] Unrecognised preservation map key {}{}", k[0] as char, k[1] as char);
+                hts_warn!("[W::cram_decode_compression_header] Unrecognised preservation map key {}{}", k[0] as char, k[1] as char);
                 cp += 1;
             }
         }
@@ -287,13 +287,13 @@ pub fn decode_comp_hdr(b: &mut Block, major: u8) -> Option<CompHdr> {
         match ds_of(&key) {
             Some((ds, ty)) => {
                 if h.codecs[ds].is_some() {
-                    eprintln!("[W::cram_decode_compression_header] Codec for key {}{} defined more than once", key[0] as char, key[1] as char);
+                    hts_warn!("[W::cram_decode_compression_header] Codec for key {}{} defined more than once", key[0] as char, key[1] as char);
                 }
                 h.codecs[ds] = Some(decoder_init(encoding, &d[cp..cp + size as usize], ty, major)?);
             }
             None => {
                 if &key != b"TM" && &key != b"TV" {
-                    eprintln!("[W::cram_decode_compression_header] Unrecognised key: {}{}", key[0] as char, key[1] as char);
+                    hts_warn!("[W::cram_decode_compression_header] Unrecognised key: {}{}", key[0] as char, key[1] as char);
                 }
             }
         }
@@ -382,7 +382,7 @@ fn decode_slice_hdr(b: &mut Block, major: u8) -> Option<SliceHdr> {
         h.ref_seq_start = g(&mut cp) as i64;
         h.ref_seq_span = g(&mut cp) as i64;
         if h.ref_seq_start < 0 || h.ref_seq_span < 0 {
-            eprintln!("[E::cram_decode_slice_header] Negative values not permitted for header sequence start or span fields");
+            hts_err!("[E::cram_decode_slice_header] Negative values not permitted for header sequence start or span fields");
             return None;
         }
     }
@@ -591,12 +591,12 @@ pub struct Slice {
 pub fn read_slice(inp: &mut Input, major: u8, decode_md: i32) -> Option<Slice> {
     let mut hb = Block::read(inp, major)?;
     if hb.content_type != MAPPED_SLICE && hb.content_type != UNMAPPED_SLICE {
-        eprintln!("[E::cram_read_slice] Unexpected block of type {}", content_type_name(hb.content_type));
+        hts_err!("[E::cram_read_slice] Unexpected block of type {}", content_type_name(hb.content_type));
         return None;
     }
     let hdr = decode_slice_hdr(&mut hb, major)?;
     if hdr.num_blocks < 1 {
-        eprintln!("[E::cram_read_slice] Slice does not include any data blocks");
+        hts_err!("[E::cram_read_slice] Slice does not include any data blocks");
         return None;
     }
     let mut blocks = Vec::with_capacity(hdr.num_blocks as usize);
@@ -906,7 +906,7 @@ impl Slice {
                 self.ref_start = self.hdr.ref_seq_start;
                 self.ref_end = self.hdr.ref_seq_start + self.hdr.ref_seq_span - 1;
                 if self.hdr.ref_seq_span > b.uncomp_size as i64 {
-                    eprintln!("[E::cram_decode_slice] Embedded reference is too small at #{}:{}-{}", ref_id, self.ref_start, self.ref_end);
+                    hts_err!("[E::cram_decode_slice] Embedded reference is too small at #{}:{}-{}", ref_id, self.ref_start, self.ref_end);
                     return Err(());
                 }
             } else if !ch.no_ref {
@@ -919,7 +919,7 @@ impl Slice {
                 self.ref_start = self.hdr.ref_seq_start;
                 self.ref_end = self.hdr.ref_seq_start + self.hdr.ref_seq_span - 1;
                 if self.ref_start < 0 {
-                    eprintln!("[W::cram_decode_slice] Slice starts before base 1 at #{}:{}-{}", ref_id, self.hdr.ref_seq_start, self.hdr.ref_seq_start + self.hdr.ref_seq_span - 1);
+                    hts_warn!("[W::cram_decode_slice] Slice starts before base 1 at #{}:{}-{}", ref_id, self.hdr.ref_seq_start, self.hdr.ref_seq_start + self.hdr.ref_seq_span - 1);
                     self.ref_start = 0;
                 }
                 if rf & SAM_SEQ != 0 && (ref_id as usize) < ctx.refs.nref() {
@@ -932,7 +932,7 @@ impl Slice {
         }
         if rf & SAM_SEQ != 0 && self.refv.is_none() && self.hdr.ref_seq_id >= 0 && !ch.no_ref {
             let name = ctx.refs.name(ref_id).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| "unknown".into());
-            eprintln!(
+            hts_err!(
                 "[E::cram_decode_slice] Unable to fetch reference {}:{}-{}",
                 name,
                 self.hdr.ref_seq_start,
@@ -946,13 +946,13 @@ impl Slice {
                 let start = if self.hdr.ref_seq_start >= self.ref_start {
                     self.hdr.ref_seq_start - self.ref_start
                 } else {
-                    eprintln!("[W::cram_decode_slice] Slice starts before base 1 at #{}:{}-{}", ref_id, self.ref_start, self.ref_end);
+                    hts_warn!("[W::cram_decode_slice] Slice starts before base 1 at #{}:{}-{}", ref_id, self.ref_start, self.ref_end);
                     0
                 };
                 let mut len = if self.hdr.ref_seq_span <= self.ref_end - self.ref_start + 1 {
                     self.hdr.ref_seq_span
                 } else {
-                    eprintln!("[W::cram_decode_slice] Slice ends beyond reference end at #{}:{}-{}", ref_id, self.ref_start, self.ref_end);
+                    hts_warn!("[W::cram_decode_slice] Slice ends beyond reference end at #{}:{}-{}", ref_id, self.ref_start, self.ref_end);
                     self.ref_end - self.ref_start + 1
                 };
                 if start + len > self.ref_end - self.ref_start + 1 {
@@ -968,10 +968,10 @@ impl Slice {
             if !ch.no_ref && ((self.refv.is_none() && self.hdr.ref_base_id < 0) || digest != Some(self.hdr.md5)) {
                 let rname = ctx.ref_names.get(ref_id as usize).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| "?".into());
                 let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                eprintln!("[E::cram_decode_slice] MD5 checksum reference mismatch at {}:{}-{}", rname, self.ref_start, self.ref_end);
-                eprintln!("[E::cram_decode_slice] CRAM  : {}", hex(&self.hdr.md5));
-                eprintln!("[E::cram_decode_slice] Ref   : {}", hex(&digest.unwrap_or([0; 16])));
-                eprintln!("[E::cram_decode_slice] Please check the reference given is correct");
+                hts_err!("[E::cram_decode_slice] MD5 checksum reference mismatch at {}:{}-{}", rname, self.ref_start, self.ref_end);
+                hts_err!("[E::cram_decode_slice] CRAM  : {}", hex(&self.hdr.md5));
+                hts_err!("[E::cram_decode_slice] Ref   : {}", hex(&digest.unwrap_or([0; 16])));
+                hts_err!("[E::cram_decode_slice] Please check the reference given is correct");
                 return Err(());
             }
         }
@@ -1005,7 +1005,7 @@ impl Slice {
                 if ds & CRAM_RI != 0 {
                     cr.ref_id = cdc(DS_RI)?.dec_int(&mut self.blocks)?;
                     if cr.ref_id < -1 || cr.ref_id >= ctx.ref_lens.len() as i32 {
-                        eprintln!("[E::cram_decode_slice] Requested unknown reference ID {}", cr.ref_id);
+                        hts_err!("[E::cram_decode_slice] Requested unknown reference ID {}", cr.ref_id);
                         return Err(());
                     }
                     if rf & (SAM_SEQ | SAM_TLEN) != 0 && cr.ref_id >= 0 && cr.ref_id != last_ref_id {
@@ -1031,13 +1031,13 @@ impl Slice {
                 cr.ref_id = ref_id;
             }
             if cr.ref_id < -1 || cr.ref_id >= ctx.ref_lens.len() as i32 {
-                eprintln!("[E::cram_decode_slice] Requested unknown reference ID {}", cr.ref_id);
+                hts_err!("[E::cram_decode_slice] Requested unknown reference ID {}", cr.ref_id);
                 return Err(());
             }
             if ds & CRAM_RL != 0 {
                 cr.len = cdc(DS_RL)?.dec_int(&mut self.blocks)?;
                 if cr.len < 0 {
-                    eprintln!("[E::cram_decode_slice] Read has negative length");
+                    hts_err!("[E::cram_decode_slice] Read has negative length");
                     return Err(());
                 }
             }
@@ -1072,7 +1072,7 @@ impl Slice {
                 if ds & CRAM_RN != 0 {
                     let n = cdc(DS_RN)?.dec_block(&mut self.blocks, &mut self.names, 1)?;
                     if n > 254 {
-                        eprintln!("[E::cram_decode_slice] Read name too long");
+                        hts_err!("[E::cram_decode_slice] Read name too long");
                         return Err(());
                     }
                     cr.name_len = n;
@@ -1089,7 +1089,7 @@ impl Slice {
                     if ds & CRAM_RN != 0 {
                         let n = cdc(DS_RN)?.dec_block(&mut self.blocks, &mut self.names, 1)?;
                         if n > 254 {
-                            eprintln!("[E::cram_decode_slice] Read name too long");
+                            hts_err!("[E::cram_decode_slice] Read name too long");
                             return Err(());
                         }
                         cr.name_len = n;
@@ -1098,7 +1098,7 @@ impl Slice {
                 if ds & CRAM_NS != 0 {
                     cr.mate_ref_id = cdc(DS_NS)?.dec_int(&mut self.blocks)?;
                     if cr.mate_ref_id < -1 || cr.mate_ref_id >= ctx.ref_lens.len() as i32 {
-                        eprintln!("[E::cram_decode_slice] Requested unknown mate reference ID {}", cr.mate_ref_id);
+                        hts_err!("[E::cram_decode_slice] Requested unknown mate reference ID {}", cr.mate_ref_id);
                         return Err(());
                     }
                 }
@@ -1159,7 +1159,7 @@ impl Slice {
             }
             if bf & BAM_FUNMAP as i32 == 0 {
                 if ds & CRAM_AP != 0 && cr.apos <= 0 {
-                    eprintln!("[E::cram_decode_slice] Read has alignment position {} but no unmapped flag", cr.apos);
+                    hts_err!("[E::cram_decode_slice] Read has alignment position {} but no unmapped flag", cr.apos);
                     return Err(());
                 }
                 if ds & (CRAM_SEQ | CRAM_MQ) != 0 {
@@ -1257,7 +1257,7 @@ impl Slice {
                 }
             }
             if self.aux.len() > 1 << 31 {
-                eprintln!("[E::cram_decode_aux] CRAM->BAM aux block size overflow");
+                hts_err!("[E::cram_decode_aux] CRAM->BAM aux block size overflow");
                 return Err(());
             }
         }
@@ -1326,7 +1326,7 @@ impl Slice {
         }
         macro_rules! beyond {
             () => {{
-                eprintln!("[E::cram_decode_seq] CRAM CIGAR extends beyond slice reference extents");
+                hts_err!("[E::cram_decode_seq] CRAM CIGAR extends beyond slice reference extents");
                 return Err(());
             }};
         }
@@ -1362,13 +1362,13 @@ impl Slice {
                 let mut pos = cdc(DS_FP)?.dec_int(&mut self.blocks)?;
                 pos = pos.wrapping_add(prev_pos);
                 if pos <= 0 {
-                    eprintln!("[E::cram_decode_seq] Feature position {pos} before start of read");
+                    hts_err!("[E::cram_decode_seq] Feature position {pos} before start of read");
                     return Err(());
                 }
                 if cr.len != 0 && pos > cr.len {
                     let valid_end = if matches!(op, b'N' | b'P' | b'H' | b'D') { cr.len + 1 } else { cr.len };
                     if pos > valid_end {
-                        eprintln!("[E::cram_decode_seq] Feature position {pos} after end of read");
+                        hts_err!("[E::cram_decode_seq] Feature position {pos} after end of read");
                         return Err(());
                     }
                 }
@@ -1707,7 +1707,7 @@ impl Slice {
                         }
                     }
                     _ => {
-                        eprintln!("[E::cram_decode_seq] Unknown feature code '{}'", op as char);
+                        hts_err!("[E::cram_decode_seq] Unknown feature code '{}'", op as char);
                         return Err(());
                     }
                 }
@@ -1939,7 +1939,7 @@ impl Slice {
                         c[rec].flags |= BAM_FMREVERSE;
                     }
                 } else {
-                    eprintln!("[E::cram_decode_slice_xref] Mate line out of bounds: {} vs [0, {}]", c[rec].mate_line, n as i64 - 1);
+                    hts_err!("[E::cram_decode_slice_xref] Mate line out of bounds: {} vs [0, {}]", c[rec].mate_line, n as i64 - 1);
                 }
             } else {
                 if c[rec].mate_flags & CRAM_M_REVERSE != 0 {
@@ -2041,7 +2041,7 @@ impl Slice {
             } else if cr.mate_line >= 0 && (cr.mate_line as usize) < self.max_rec && self.crecs[cr.mate_line as usize].name_len > 0 {
                 let m = &self.crecs[cr.mate_line as usize];
                 if m.name_len > 254 {
-                    eprintln!("[E::cram_to_bam] Mate name too long");
+                    hts_err!("[E::cram_to_bam] Mate name too long");
                     return Err(());
                 }
                 put(&self.names[m.name as usize..m.name as usize + m.name_len as usize], &mut nl);
@@ -2099,15 +2099,15 @@ impl Slice {
             rlen = 1;
         }
         if l_qname > 254 {
-            eprintln!("[E::bam_set1] Query name too long");
+            hts_err!("[E::bam_set1] Query name too long");
             return Err(());
         }
         if flag & BAM_FUNMAP == 0 && l_seq > 0 && cig.is_empty() {
-            eprintln!("[E::bam_set1] Mapped query must have a CIGAR");
+            hts_err!("[E::bam_set1] Mapped query must have a CIGAR");
             return Err(());
         }
         if flag & BAM_FUNMAP == 0 && l_seq > 0 && l_seq as i64 != qlen {
-            eprintln!("[E::bam_set1] CIGAR and query sequence are of different length");
+            hts_err!("[E::bam_set1] CIGAR and query sequence are of different length");
             return Err(());
         }
         Ok(Prep { nl, nuls, rlen, seq_o, l_seq, rg_len })

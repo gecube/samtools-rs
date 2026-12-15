@@ -72,7 +72,7 @@ impl FastqIn {
             while i + 3 <= tag.len() + 1 {
                 let c = |k: usize| tag.get(k).copied().unwrap_or(0);
                 if c(i) == b',' || c(i + 1) == b',' || !(c(i + 2) == b',' || c(i + 2) == 0) {
-                    eprintln!("[W::fastq_state_set] Bad tag format '{}'; skipping option", String::from_utf8_lossy(&tag[i..(i + 3).min(tag.len())]));
+                    hts_warn!("[W::fastq_state_set] Bad tag format '{}'; skipping option", String::from_utf8_lossy(&tag[i..(i + 3).min(tag.len())]));
                     break;
                 }
                 set.insert(c(i) as u16 * 256 + c(i + 1) as u16);
@@ -104,7 +104,7 @@ impl FastqIn {
             }
         }
         if err {
-            eprintln!("[W::fastq_state_set] Bad UMI tag list '{}'", String::from_utf8_lossy(list));
+            hts_warn!("[W::fastq_state_set] Bad UMI tag list '{}'", String::from_utf8_lossy(list));
         }
     }
 
@@ -243,7 +243,7 @@ impl FastqIn {
                 let (so, eo) = (m[1].0 as usize, m[1].1 as usize);
                 let ulen = eo - so;
                 if ulen > 255 {
-                    eprintln!("[E::fastq_parse1] SAM read name is too long");
+                    hts_err!("[E::fastq_parse1] SAM read name is too long");
                     return Err(FqErr::Bad);
                 }
                 for &c in &full[so..eo] {
@@ -265,7 +265,7 @@ impl FastqIn {
         let lqn = if name.is_empty() { 1 } else { name.len() };
         let qn: Vec<u8> = if name.is_empty() { b"*".to_vec() } else { name };
         if lqn > 254 {
-            eprintln!("[E::bam_set1] Query name too long");
+            hts_err!("[E::bam_set1] Query name too long");
             return Err(FqErr::Bad);
         }
         let nuls = 4 - lqn % 4;
@@ -446,6 +446,7 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             },
+            2008 if !crate::hts::parse_verbosity(&a) => return usage(1),
             2001 | 2002 | 2004 | 2005 | 2007 | 2008 => {}
             _ => return usage(1),
         }

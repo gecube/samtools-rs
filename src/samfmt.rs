@@ -86,7 +86,7 @@ pub fn format1(h: &Header, b: &Record, out: &mut Vec<u8>) -> Result<(), ()> {
         match format_aux1(d, s, end, out) {
             Some(n) => s = n,
             None => {
-                eprintln!(
+                hts_err!(
                     "[E::sam_format1] Corrupted aux data for read {} flag {}",
                     String::from_utf8_lossy(&d[..b.qname_len()]),
                     b.flag

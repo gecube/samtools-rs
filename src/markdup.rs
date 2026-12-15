@@ -1233,6 +1233,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
                     reference = Some(r);
                 }
             }
+            2008 if !crate::hts::parse_verbosity(&a) => return usage(),
             2001 | 2004 | 2008 => {}
             _ => return usage(),
         }

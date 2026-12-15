@@ -42,19 +42,19 @@ impl Fai {
     fn insert(&mut self, name: &[u8], len: u64, line_len: u64, line_blen: u64, seq_offset: u64, qual_offset: u64) -> Result<(), ()> {
         let max = HTS_POS_MAX as u64;
         if line_len > max || line_blen > max {
-            eprintln!("[E::fai_insert_index] Malformed line: length out of bounds");
+            hts_err!("[E::fai_insert_index] Malformed line: length out of bounds");
             return Err(());
         }
         if line_len < line_blen {
-            eprintln!("[E::fai_insert_index] Malformed line: width ({line_len}) less than base count ({line_blen})");
+            hts_err!("[E::fai_insert_index] Malformed line: width ({line_len}) less than base count ({line_blen})");
             return Err(());
         }
         if line_len - line_blen > u32::MAX as u64 {
-            eprintln!("[E::fai_insert_index] Malformed line: difference between width and base count too large");
+            hts_err!("[E::fai_insert_index] Malformed line: difference between width and base count too large");
             return Err(());
         }
         if self.hash.contains_key(name) {
-            eprintln!(
+            hts_warn!(
                 "[W::fai_insert_index] Ignoring duplicate sequence \"{}\" at byte offset {seq_offset}",
                 String::from_utf8_lossy(name)
             );
@@ -126,7 +126,7 @@ fn build_core(d: &[u8]) -> Result<Fai, ()> {
     let (mut seq_offset, mut qual_offset, mut seq_len, mut qual_len) = (0u64, 0u64, 0u64, 0u64);
     let (mut char_len, mut cl, mut line_len, mut ll) = (0u64, 0u64, 0u64, 0u64);
     let fail = |m: String| -> Result<Fai, ()> {
-        eprintln!("[E::fai_build_core] {m}");
+        hts_err!("[E::fai_build_core] {m}");
         Err(())
     };
     loop {
@@ -367,7 +367,7 @@ fn gzi_bytes(offs: &[(u64, u64)]) -> Vec<u8> {
 /// fai_build3: writes the .fai (and .gzi for BGZF input), with htslib's messages.
 fn build3(path: &str, fnfai: Option<&str>, fngzi: Option<&str>) -> Result<(), ()> {
     if let Err(e) = std::fs::File::open(path) {
-        eprintln!("[E::fai_build3_core] Failed to open the file {path} : {}", strerror_of(&e));
+        hts_err!("[E::fai_build3_core] Failed to open the file {path} : {}", strerror_of(&e));
         return Err(());
     }
     let (data, offs, eof_absent) = match load_bytes(path) {
@@ -375,9 +375,9 @@ fn build3(path: &str, fnfai: Option<&str>, fngzi: Option<&str>) -> Result<(), ()
         Err(e) => {
             if e.starts_with("Cannot index files compressed with gzip") {
                 // fai_build_core cannot read a gzip stream through the BGZF block index it builds
-                eprintln!("[E::fai_build_core] File truncated at line 1");
+                hts_err!("[E::fai_build_core] File truncated at line 1");
             }
-            eprintln!("[E::fai_build3_core] {e}");
+            hts_err!("[E::fai_build3_core] {e}");
             return Err(());
         }
     };
@@ -392,12 +392,12 @@ fn build3(path: &str, fnfai: Option<&str>, fngzi: Option<&str>) -> Result<(), ()
     if let Some(offs) = &offs
         && let Err(e) = std::fs::write(&gzi_path, gzi_bytes(offs))
     {
-        eprintln!("[E::bgzf_index_dump] Error opening {gzi_path} : {}", strerror_of(&e));
-        eprintln!("[E::fai_build3_core] Failed to make bgzf index {gzi_path}");
+        hts_err!("[E::bgzf_index_dump] Error opening {gzi_path} : {}", strerror_of(&e));
+        hts_err!("[E::fai_build3_core] Failed to make bgzf index {gzi_path}");
         return Err(());
     }
     if let Err(e) = std::fs::write(&fai_path, fai.save()) {
-        eprintln!("[E::fai_build3_core] Failed to open FASTA index {fai_path} : {}", strerror_of(&e));
+        hts_err!("[E::fai_build3_core] Failed to open FASTA index {fai_path} : {}", strerror_of(&e));
         return Err(());
     }
     Ok(())
@@ -433,7 +433,7 @@ fn fai_read(data: &[u8], fname: &str) -> Result<Fai, ()> {
             n += 1;
         }
         if n != 4 {
-            eprintln!("[E::fai_read] Could not understand FASTA index {fname} line {lnum}");
+            hts_err!("[E::fai_read] Could not understand FASTA index {fname} line {lnum}");
             return Err(());
         }
         let [len, seq_offset, line_blen, line_len] = vals;
@@ -475,6 +475,7 @@ pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
         lo("fai-idx", Required, 1001),
         lo("gzi-idx", Required, 1002),
         lo("threads", Required, b'@' as i32),
+        lo("verbosity", Required, 1003),
     ];
     let usage = |to_err: bool| {
         let m = "Usage: samtools faidx <file.fa|file.fa.gz> [<reg> [...]]";
@@ -543,6 +544,12 @@ pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
             },
             1001 => fai_name = Some(s),
             1002 => gzi_name = Some(s),
+            1003 => {
+                if !crate::hts::parse_verbosity(&a) {
+                    eprintln!("[faidx] Invalid option \"{s}\"");
+                    return 1;
+                }
+            }
             _ => {
                 eprintln!("samtools faidx: option not supported by this port");
                 return 1;
@@ -584,8 +591,11 @@ pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
     };
     let need_build = !std::path::Path::new(&fai_path).exists()
         || (comp == Compression::Bgzf && !std::path::Path::new(&gzi_path).exists());
-    if need_build && build3(&fasta, Some(&fai_path), Some(&gzi_path)).is_err() {
-        return load_fail();
+    if need_build {
+        hts_info!("[I::fai_load3_core] Build FASTA index");
+        if build3(&fasta, Some(&fai_path), Some(&gzi_path)).is_err() {
+            return load_fail();
+        }
     }
     let Ok(fai_data) = std::fs::read(&fai_path) else { return load_fail() };
     let Ok(fai) = fai_read(&fai_data, &fai_path) else { return load_fail() };
@@ -664,7 +674,7 @@ pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
 fn get_val(fai: &Fai, s: &[u8]) -> Result<(Ent, i64, i64), i64> {
     let mut lookup = |n: &[u8]| fai.hash.get(n).map(|e| e.id as i32).unwrap_or(-1);
     let Some((id, mut beg, mut end)) = parse_region_with(s, &mut lookup) else {
-        eprintln!("[W::fai_get_val] Reference {} not found in FASTA file, returning empty sequence", String::from_utf8_lossy(s));
+        hts_warn!("[W::fai_get_val] Reference {} not found in FASTA file, returning empty sequence", String::from_utf8_lossy(s));
         return Err(-2);
     };
     let e = fai.hash[&fai.names[id as usize]].clone();
@@ -822,13 +832,13 @@ fn gzi_load(name: &str) -> Result<Vec<(u64, u64)>, ()> {
     let d = match std::fs::read(name) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("[E::bgzf_index_load] Error opening {name} : {}", strerror_of(&e));
+            hts_err!("[E::bgzf_index_load] Error opening {name} : {}", strerror_of(&e));
             return Err(());
         }
     };
     let u64_at = |i: usize| d.get(i..i + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
     let bad = || {
-        eprintln!("[E::bgzf_index_load] Error reading {name} : {}", strerror_of(&std::io::Error::from_raw_os_error(0)));
+        hts_err!("[E::bgzf_index_load] Error reading {name} : {}", strerror_of(&std::io::Error::from_raw_os_error(0)));
     };
     let Some(n) = u64_at(0) else {
         bad();
@@ -866,14 +876,14 @@ pub fn fai_load(path: &str) -> Option<Reference> {
             let comp = match detect_path(path) {
                 Ok((_, c)) => c,
                 Err(_) => {
-                    eprintln!("[E::fai_load3_core] Failed to open FASTA file {path}");
+                    hts_err!("[E::fai_load3_core] Failed to open FASTA file {path}");
                     return None;
                 }
             };
             if comp == Compression::Bgzf {
                 if let Err(e) = std::fs::File::open(&fngzi) {
                     if e.kind() != NotFound {
-                        eprintln!("[E::fai_load3_core] Failed to open FASTA index {fngzi}: {}", strerror_of(&e));
+                        hts_err!("[E::fai_load3_core] Failed to open FASTA index {fngzi}: {}", strerror_of(&e));
                         return None;
                     }
                     need_build = true;
@@ -882,28 +892,31 @@ pub fn fai_load(path: &str) -> Option<Reference> {
         }
         Err(e) => {
             if e.kind() != NotFound {
-                eprintln!("[E::fai_load3_core] Failed to open FASTA index {fnfai}: {}", strerror_of(&e));
+                hts_err!("[E::fai_load3_core] Failed to open FASTA index {fnfai}: {}", strerror_of(&e));
                 return None;
             }
             need_build = true;
         }
     }
-    if need_build && build3(path, Some(&fnfai), Some(&fngzi)).is_err() {
-        return None;
+    if need_build {
+        hts_info!("[I::fai_load3_core] Build FASTA index");
+        if build3(path, Some(&fnfai), Some(&fngzi)).is_err() {
+            return None;
+        }
     }
     let fai_data = match std::fs::read(&fnfai) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("[E::fai_load3_core] Failed to open FASTA index {fnfai}: {}", strerror_of(&e));
+            hts_err!("[E::fai_load3_core] Failed to open FASTA index {fnfai}: {}", strerror_of(&e));
             return None;
         }
     };
     let Ok(fai) = fai_read(&fai_data, &fnfai) else {
-        eprintln!("[E::fai_load3_core] Failed to read FASTA index {fnfai}");
+        hts_err!("[E::fai_load3_core] Failed to read FASTA index {fnfai}");
         return None;
     };
     let fail_open = || {
-        eprintln!("[E::fai_load3_core] Failed to open FASTA file {path}");
+        hts_err!("[E::fai_load3_core] Failed to open FASTA file {path}");
         None
     };
     let Ok((_, comp)) = detect_path(path) else { return fail_open() };
@@ -912,7 +925,7 @@ pub fn fai_load(path: &str) -> Option<Reference> {
         Compression::None => Source::File(file),
         Compression::Bgzf | Compression::Gzip => {
             let Ok(idx) = gzi_load(&fngzi) else {
-                eprintln!("[E::fai_load3_core] Failed to load .gzi index: {fngzi}");
+                hts_err!("[E::fai_load3_core] Failed to load .gzi index: {fngzi}");
                 return None;
             };
             if comp == Compression::Gzip {
@@ -934,7 +947,7 @@ impl Reference {
     /// faidx_fetch_seq(fai, name, 0, INT_MAX, &len): the whole sequence, or None (with htslib's message).
     pub fn fetch_seq(&self, name: &[u8]) -> Option<Vec<u8>> {
         let Some(v) = self.fai.hash.get(name) else {
-            eprintln!("[E::faidx_adjust_position] The sequence \"{}\" was not found", String::from_utf8_lossy(name));
+            hts_err!("[E::faidx_adjust_position] The sequence \"{}\" was not found", String::from_utf8_lossy(name));
             return None;
         };
         // faidx_adjust_position(0, INT_MAX): from 0 to the end (INT_MAX past it)
@@ -942,7 +955,7 @@ impl Reference {
         let end = if len <= i32::MAX as i64 { len - 1 } else { i32::MAX as i64 };
         let beg = 0;
         if v.line_blen == 0 {
-            eprintln!("[E::fai_retrieve] Invalid line length in index: {}", v.line_blen);
+            hts_err!("[E::fai_retrieve] Invalid line length in index: {}", v.line_blen);
             return None;
         }
         let seek_ok = match &self.data {
@@ -951,7 +964,7 @@ impl Reference {
             _ => true,
         };
         if !seek_ok {
-            eprintln!("[E::fai_retrieve] Failed to retrieve block. (Seeking in a compressed, .gzi unindexed, file?)");
+            hts_err!("[E::fai_retrieve] Failed to retrieve block. (Seeking in a compressed, .gzi unindexed, file?)");
             return None;
         }
         retrieve(&self.data, v, v.seq_offset, beg, end + 1).ok()
@@ -960,7 +973,7 @@ impl Reference {
 
 fn retrieve(data: &Source, v: &Ent, offset: u64, beg: i64, end: i64) -> Result<Vec<u8>, ()> {
     if v.line_blen == 0 {
-        eprintln!("[E::fai_retrieve] Invalid line length in index: {}", v.line_blen);
+        hts_err!("[E::fai_retrieve] Invalid line length in index: {}", v.line_blen);
         return Err(());
     }
     let blen = v.line_blen as i64;
@@ -979,7 +992,7 @@ fn retrieve(data: &Source, v: &Ent, offset: u64, beg: i64, end: i64) -> Result<V
     let mut remaining = end - beg;
     let firstline_blen = blen - beg % blen;
     let err = || {
-        eprintln!("[E::fai_retrieve] Failed to retrieve block: unexpected end of file");
+        hts_err!("[E::fai_retrieve] Failed to retrieve block: unexpected end of file");
         Err(())
     };
     if remaining <= firstline_blen {

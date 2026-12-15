@@ -187,7 +187,7 @@ impl Crai {
         let mut stack: Vec<usize> = vec![r0];
         let mut pos = 0usize;
         let fail = || {
-            eprintln!("[E::cram_index_load] Malformed index file");
+            hts_err!("[E::cram_index_load] Malformed index file");
             None
         };
         while pos < text.len() {
@@ -209,7 +209,7 @@ impl Crai {
             e.slice = sl as i32;
             e.len = ln as i32;
             if e.refid < -1 || e.refid as i64 >= nref as i64 {
-                eprintln!("[E::cram_index_load] Malformed index file, refid {}", e.refid);
+                hts_err!("[E::cram_index_load] Malformed index file, refid {}", e.refid);
                 return None;
             }
             if e.refid != c.nodes[idx].e.refid {
@@ -221,7 +221,7 @@ impl Crai {
                 }
                 idx = c.tops[(e.refid + 1) as usize];
                 if !c.nodes[idx].kids.is_empty() {
-                    eprintln!("[E::cram_index_load] Index is not sorted");
+                    hts_err!("[E::cram_index_load] Index is not sorted");
                     return None;
                 }
                 c.nodes[idx].e.refid = e.refid;

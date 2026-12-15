@@ -235,7 +235,12 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
                     reference = Some(r);
                 }
             }
-            2001 | 2004 | 2007 | 2008 => {}
+            2008 => {
+                if !crate::hts::parse_verbosity(&a) {
+                    return usage(n_files, store);
+                }
+            }
+            2001 | 2004 | 2007 => {}
             _ => return usage(n_files, store),
         }
     }

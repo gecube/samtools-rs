@@ -176,13 +176,13 @@ pub fn decoder_init(encoding: i32, data: &[u8], ty: Ty, major: u8) -> Option<Cod
     match encoding {
         E_EXTERNAL => {
             if data.is_empty() {
-                eprintln!("[E::cram_external_decode_init] Malformed external header stream");
+                hts_err!("[E::cram_external_decode_init] Malformed external header stream");
                 return None;
             }
             let mut p = 0;
             let id = itf8_get(data, &mut p).unwrap_or(0);
             if p != data.len() {
-                eprintln!("[E::cram_external_decode_init] Malformed external header stream");
+                hts_err!("[E::cram_external_decode_init] Malformed external header stream");
                 return None;
             }
             Some(Codec::External { id, ty })
@@ -193,7 +193,7 @@ pub fn decoder_init(encoding: i32, data: &[u8], ty: Ty, major: u8) -> Option<Cod
             let enc1 = itf8_get(data, &mut p).unwrap_or(0);
             let sz1 = itf8_get(data, &mut p).unwrap_or(0);
             if sz1 < 0 || data.len() - p < sz1 as usize {
-                eprintln!("[E::cram_byte_array_len_decode_init] Malformed byte_array_len header stream");
+                hts_err!("[E::cram_byte_array_len_decode_init] Malformed byte_array_len header stream");
                 return None;
             }
             let len = decoder_init(enc1, &data[p..p + sz1 as usize], Ty::Int, major)?;
@@ -201,24 +201,24 @@ pub fn decoder_init(encoding: i32, data: &[u8], ty: Ty, major: u8) -> Option<Cod
             let enc2 = itf8_get(data, &mut p).unwrap_or(0);
             let sz2 = itf8_get(data, &mut p).unwrap_or(0);
             if sz2 < 0 || data.len() - p < sz2 as usize {
-                eprintln!("[E::cram_byte_array_len_decode_init] Malformed byte_array_len header stream");
+                hts_err!("[E::cram_byte_array_len_decode_init] Malformed byte_array_len header stream");
                 return None;
             }
             let val = decoder_init(enc2, &data[p..p + sz2 as usize], ty, major)?;
             p += sz2 as usize;
             if p != data.len() {
-                eprintln!("[E::cram_byte_array_len_decode_init] Malformed byte_array_len header stream");
+                hts_err!("[E::cram_byte_array_len_decode_init] Malformed byte_array_len header stream");
                 return None;
             }
             Some(Codec::ByteArrayLen { len: Box::new(len), val: Box::new(val) })
         }
         E_BYTE_ARRAY_STOP => {
             if data.len() < if major == 1 { 5 } else { 2 } {
-                eprintln!("[E::cram_byte_array_stop_decode_init] Malformed byte_array_stop header stream");
+                hts_err!("[E::cram_byte_array_stop_decode_init] Malformed byte_array_stop header stream");
                 return None;
             }
             if ty != Ty::ByteArrayBlock && ty != Ty::ByteArray {
-                eprintln!("[E::cram_byte_array_stop_decode_init] The byte_array_stop codec only supports BYTE_ARRAYs");
+                hts_err!("[E::cram_byte_array_stop_decode_init] The byte_array_stop codec only supports BYTE_ARRAYs");
                 return None;
             }
             let stop = data[0];
@@ -231,20 +231,20 @@ pub fn decoder_init(encoding: i32, data: &[u8], ty: Ty, major: u8) -> Option<Cod
                 match itf8_get(data, &mut p) {
                     Some(v) => v,
                     None => {
-                        eprintln!("[E::cram_byte_array_stop_decode_init] Malformed byte_array_stop header stream");
+                        hts_err!("[E::cram_byte_array_stop_decode_init] Malformed byte_array_stop header stream");
                         return None;
                     }
                 }
             };
             if p != data.len() {
-                eprintln!("[E::cram_byte_array_stop_decode_init] Malformed byte_array_stop header stream");
+                hts_err!("[E::cram_byte_array_stop_decode_init] Malformed byte_array_stop header stream");
                 return None;
             }
             Some(Codec::ByteArrayStop { stop, id })
         }
         E_BETA => {
             if !matches!(ty, Ty::Int | Ty::Long | Ty::Byte | Ty::ByteArray) {
-                eprintln!("[E::cram_beta_decode_init] BYTE_ARRAYs not supported by this codec");
+                hts_err!("[E::cram_beta_decode_init] BYTE_ARRAYs not supported by this codec");
                 return None;
             }
             let mut p = 0;
@@ -254,38 +254,38 @@ pub fn decoder_init(encoding: i32, data: &[u8], ty: Ty, major: u8) -> Option<Cod
                 nbits = itf8_get(data, &mut p).unwrap_or(0);
             }
             if p != data.len() || nbits < 0 || nbits > 32 {
-                eprintln!("[E::cram_beta_decode_init] Malformed beta header stream");
+                hts_err!("[E::cram_beta_decode_init] Malformed beta header stream");
                 return None;
             }
             Some(Codec::Beta { offset, nbits })
         }
         E_SUBEXP => {
             if ty != Ty::Int {
-                eprintln!("[E::cram_subexp_decode_init] This codec only supports INT encodings");
+                hts_err!("[E::cram_subexp_decode_init] This codec only supports INT encodings");
                 return None;
             }
             let mut p = 0;
             let offset = itf8_get(data, &mut p).unwrap_or(0);
             let k = itf8_get(data, &mut p).unwrap_or(0);
             if p != data.len() || !(0..=31).contains(&k) {
-                eprintln!("[E::cram_subexp_decode_init] Malformed subexp header stream");
+                hts_err!("[E::cram_subexp_decode_init] Malformed subexp header stream");
                 return None;
             }
             Some(Codec::Subexp { offset, k })
         }
         E_GAMMA => {
             if ty != Ty::Int {
-                eprintln!("[E::cram_gamma_decode_init] This codec only supports INT encodings");
+                hts_err!("[E::cram_gamma_decode_init] This codec only supports INT encodings");
                 return None;
             }
             if data.is_empty() {
-                eprintln!("[E::cram_gamma_decode_init] Malformed gamma header stream");
+                hts_err!("[E::cram_gamma_decode_init] Malformed gamma header stream");
                 return None;
             }
             let mut p = 0;
             let offset = itf8_get(data, &mut p).unwrap_or(0);
             if p != data.len() {
-                eprintln!("[E::cram_gamma_decode_init] Malformed gamma header stream");
+                hts_err!("[E::cram_gamma_decode_init] Malformed gamma header stream");
                 return None;
             }
             Some(Codec::Gamma { offset })
@@ -297,7 +297,7 @@ pub fn decoder_init(encoding: i32, data: &[u8], ty: Ty, major: u8) -> Option<Cod
                 8 => "GOLOMB_RICE",
                 _ => "?",
             };
-            eprintln!("[E::cram_decoder_init] Unimplemented codec of type {name}");
+            hts_err!("[E::cram_decoder_init] Unimplemented codec of type {name}");
             None
         }
     }
@@ -306,11 +306,11 @@ pub fn decoder_init(encoding: i32, data: &[u8], ty: Ty, major: u8) -> Option<Cod
 /// cram_huffman_decode_init: canonical codes from (symbol, length) pairs.
 fn huffman_init(data: &[u8], ty: Ty) -> Option<Codec> {
     let malformed = || {
-        eprintln!("[E::cram_huffman_decode_init] Malformed huffman header stream");
+        hts_err!("[E::cram_huffman_decode_init] Malformed huffman header stream");
         None
     };
     if ty == Ty::ByteArrayBlock {
-        eprintln!("[E::cram_huffman_decode_init] BYTE_ARRAYs not supported by this codec");
+        hts_err!("[E::cram_huffman_decode_init] BYTE_ARRAYs not supported by this codec");
         return None;
     }
     let mut p = 0;
@@ -324,7 +324,7 @@ fn huffman_init(data: &[u8], ty: Ty) -> Option<Codec> {
     };
     let ncodes = get(&mut p, false);
     if ncodes < 0 {
-        eprintln!("[E::cram_huffman_decode_init] Invalid number of symbols in huffman stream");
+        hts_err!("[E::cram_huffman_decode_init] Invalid number of symbols in huffman stream");
         return None;
     }
     if ncodes >= 1_000_000 {
@@ -359,7 +359,7 @@ fn huffman_init(data: &[u8], ty: Ty) -> Option<Codec> {
             break;
         }
         if c.len < 0 {
-            eprintln!("[E::cram_huffman_decode_init] Huffman code length ({}) is negative", c.len);
+            hts_err!("[E::cram_huffman_decode_init] Huffman code length ({}) is negative", c.len);
             return malformed();
         }
         max_len = max_len.max(c.len);
@@ -368,7 +368,7 @@ fn huffman_init(data: &[u8], ty: Ty) -> Option<Codec> {
         return malformed();
     }
     if max_len > 31 {
-        eprintln!("[E::cram_huffman_decode_init] Huffman code length ({max_len}) is greater than maximum supported (31)");
+        hts_err!("[E::cram_huffman_decode_init] Huffman code length ({max_len}) is greater than maximum supported (31)");
         return malformed();
     }
     codes.sort_by(|a, b| a.len.cmp(&b.len).then(a.symbol.cmp(&b.symbol)));

@@ -1,5 +1,16 @@
 //! samtools 1.25 (slice 1: view, index, idxstats, flagstat, quickcheck) over noodles.
 
+/// hts_log_error / hts_log_warning / hts_log_info: eprintln! when hts_verbose lets the severity through.
+macro_rules! hts_err {
+    ($($t:tt)*) => { if crate::hts::log_enabled(1) { eprintln!($($t)*) } };
+}
+macro_rules! hts_warn {
+    ($($t:tt)*) => { if crate::hts::log_enabled(3) { eprintln!($($t)*) } };
+}
+macro_rules! hts_info {
+    ($($t:tt)*) => { if crate::hts::log_enabled(4) { eprintln!($($t)*) } };
+}
+
 mod accel;
 mod alnout;
 mod bam;

@@ -5,7 +5,7 @@ use std::io::Write;
 
 use crate::bam::*;
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int};
-use crate::hts::{Bgzf, Compression, Format, check_eof_path, detect_path, open_src};
+use crate::hts::{Bgzf, Compression, Format, detect_path, open_src};
 use crate::index::{IdxBuilder, Index, PushErr};
 use crate::out::open_out;
 use crate::textin::Kind;
@@ -102,7 +102,12 @@ fn percent(n: i64, total: i64) -> String {
 }
 
 pub fn flagstat(args: &[Vec<u8>]) -> i32 {
-    let longs = [lo("threads", Required, b'@' as i32), lo("output-fmt", Required, b'O' as i32), lo("input-fmt", Required, 1000)];
+    let longs = [
+        lo("threads", Required, b'@' as i32),
+        lo("output-fmt", Required, b'O' as i32),
+        lo("input-fmt", Required, 1000),
+        lo("verbosity", Required, 1001),
+    ];
     let p = match getopt_long(args, "@:O:", &longs) {
         Ok(p) => p,
         Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => {
@@ -124,6 +129,9 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
             }
         } else if c == b'O' as i32 {
             fmt = a;
+        } else if c == 1001 && !crate::hts::parse_verbosity(&a) {
+            eprintln!("Usage: samtools flagstat [options] <in.bam>");
+            return 1;
         }
     }
     if p.operands.len() != 1 {
@@ -261,7 +269,7 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
 }
 
 pub fn idxstats(args: &[Vec<u8>]) -> i32 {
-    let longs = [lo("threads", Required, b'@' as i32), lo("input-fmt", Required, 1000)];
+    let longs = [lo("threads", Required, b'@' as i32), lo("input-fmt", Required, 1000), lo("verbosity", Required, 1001)];
     let p = match getopt_long(args, "@:X", &longs) {
         Ok(p) => p,
         Err(_) => {
@@ -279,6 +287,9 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
             }
         } else if c == b'X' as i32 {
             has_index_file = true;
+        } else if c == 1001 && !crate::hts::parse_verbosity(&a.unwrap_or_default()) {
+            eprintln!("Usage: samtools idxstats [options] <in.bam>");
+            return 1;
         }
     }
     let want = if has_index_file { 2 } else { 1 };
@@ -337,17 +348,23 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
         }
         None => {
             eprintln!("samtools idxstats: fail to load index for \"{fname}\", reverting to slow method");
-            drop(rd);
-            let src = match open_src(&fname) {
-                Ok(s) => s,
-                Err(_) => return 1,
+            // samtools reads on from the handle it opened; the port reopens a file (for the decoding threads), so its
+            // header is read again, and the missing EOF block is not reported twice. Stdin cannot be reopened: it is
+            // read on from where the header ended.
+            let mut rd = if fname == "-" {
+                rd
+            } else {
+                drop(rd);
+                let src = match open_src(&fname) {
+                    Ok(s) => s,
+                    Err(_) => return 1,
+                };
+                let mut rd = Bgzf::new(src, nthreads);
+                if Header::read_again(&mut rd).is_err() {
+                    return 1;
+                }
+                rd
             };
-            let mut rd = Bgzf::new(src, nthreads);
-            // samtools reads on from the handle it opened; the port reopens the file, so its header is read again,
-            // and the missing EOF block is not reported twice.
-            if Header::read_again(&mut rd).is_err() {
-                return 1;
-            }
             // slow_idxstats
             let n = h.names.len();
             let mut counts = vec![[0u64; 2]; n + 1];
@@ -370,6 +387,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
                 if b.tid != last_tid {
                     if last_tid >= -1 && counts[ci][0] + counts[ci][1] != 0 {
                         eprintln!("samtools idxstats: file is not position sorted");
+                        eprintln!("samtools idxstats: failed to process \"{fname}\"");
                         return 1;
                     }
                     last_tid = b.tid;
@@ -548,7 +566,7 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
         return -3;
     }
     if comp != Compression::Bgzf {
-        eprintln!("[E::sam_index_build3] {} file \"{fname}\" not BGZF compressed", if sam { "SAM" } else { "BAM" });
+        hts_err!("[E::sam_index_build3] {} file \"{fname}\" not BGZF compressed", if sam { "SAM" } else { "BAM" });
         // errno is left at ENOENT from hts_open here on macOS, unless hts_set_threads ran (-@).
         return if nthreads > 0 { -1 } else { -5 };
     }
@@ -592,14 +610,14 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
         if let Err(e) = idx.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0) {
             match e {
                 PushErr::Unsorted(tid, a, c) => {
-                    eprintln!("[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}", tid + 1, a + 1, c + 1)
+                    hts_err!("[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}", tid + 1, a + 1, c + 1)
                 }
-                PushErr::NotContinuous => eprintln!("[E::hts_idx_push] Chromosome blocks not continuous"),
-                PushErr::NoCoorNotAtEnd => eprintln!("[E::hts_idx_push] NO_COOR reads not in a single block at the end"),
-                PushErr::Range => eprintln!("[E::hts_idx_check_range] Region cannot be stored in a bai index. Try using a csi index"),
-                PushErr::BadEnd => eprintln!("[E::hts_idx_push] Invalid record"),
+                PushErr::NotContinuous => hts_err!("[E::hts_idx_push] Chromosome blocks not continuous"),
+                PushErr::NoCoorNotAtEnd => hts_err!("[E::hts_idx_push] NO_COOR reads not in a single block at the end"),
+                PushErr::Range => hts_err!("[E::hts_idx_check_range] Region cannot be stored in a bai index. Try using a csi index"),
+                PushErr::BadEnd => hts_err!("[E::hts_idx_push] Invalid record"),
             }
-            eprintln!(
+            hts_err!(
                 "[E::sam_index] Read '{}' with ref_name='{}', ref_length={}, flags={}, pos={} cannot be indexed",
                 String::from_utf8_lossy(&b.data[..b.qname_len()]),
                 if b.tid >= 0 { String::from_utf8_lossy(&h.names[b.tid as usize]).into_owned() } else { "(null)".into() },
@@ -647,6 +665,9 @@ pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
         println!("Usage: samtools quickcheck [options] <input> [...]");
         return 1;
     }
+    if verbose >= 2 {
+        eprintln!("verbosity set to {verbose}");
+    }
     // hts_verbose = 0 (3 from -vvvv): htslib's warnings, the missing EOF block among them, are not printed.
     crate::hts::set_log_level(if verbose >= 4 { 3 } else { 0 });
     let mut ret = 0;
@@ -660,67 +681,69 @@ pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
                 eprintln!("{msg}");
             }
         };
-        if is_cram_path(&fname) {
-            match open_src(&fname).ok().and_then(|s| crate::cram::CramReader::open(s, &fname).ok()) {
-                None => err(2, format!("{fname} could not be opened for reading.")),
-                Some(mut c) => {
-                    let h = c.header();
-                    if !unmapped && h.n_targets() <= 0 {
-                        err(8, format!("{fname} had no targets in header."));
-                    }
-                    match c.check_eof() {
-                        r if r < 0 => err(16, format!("{fname} caused an error whilst checking for EOF block.")),
-                        0 => err(16, format!("{fname} was missing EOF block when one should be present.")),
-                        _ => {}
-                    }
-                }
+        let note = |msg: String| {
+            if verbose >= 3 {
+                eprintln!("{msg}");
             }
-            if state > 0 && verbose >= 1 {
-                let _ = stdout.write_all(format!("{fname}\n").as_bytes());
-            }
-            ret |= state;
-            continue;
-        }
-        match detect_path(&fname) {
+        };
+        note(format!("checking {fname}"));
+        // hts_open: "-" is stdin, read once, so the format, the header and the EOF block all come from one open.
+        match crate::textin::open_detect(&fname) {
             Err(_) => err(2, format!("{fname} could not be opened for reading.")),
-            Ok((fmt, comp)) => {
-                // SAM text and FASTQ/FASTA are sequence data too: a SAM header is read as such, the others give
-                // an empty one.
-                let text = if fmt == Format::Bam { None } else { crate::textin::open_detect(&fname).ok() };
-                let text_kind = text.as_ref().map(|t| t.0);
-                if matches!(text_kind, Some(Kind::Sam | Kind::Fastq | Kind::Fasta)) {
-                    let (kind, compressed, src) = text.unwrap();
-                    let n = if kind == Kind::Sam {
-                        crate::samin::SamIn::with_threads(src, compressed, 0).ok().and_then(|mut s| s.read_header().ok()).map(|h| h.n_targets())
-                    } else {
-                        Some(0)
-                    };
-                    match n {
-                        None => err(8, format!("{fname} caused an error whilst reading its header.")),
-                        Some(n) => {
+            Ok((kind, compressed, mut src)) => {
+                let bgzf = compressed
+                    && src.peek(18).map(|h| h.len() >= 18 && h[3] & 4 != 0 && &h[12..16] == b"BC\x02\x00").unwrap_or(false);
+                // hts_check_EOF: bgzf_check_EOF on BGZF, cram_check_EOF on CRAM, 3 (no EOF block) for the rest.
+                let mut eof = if bgzf { src.check_eof().unwrap_or(-1) } else { 3 };
+                let mut opened = true;
+                if kind == Kind::Cram && !compressed {
+                    match crate::cram::CramReader::open(src, &fname) {
+                        Err(_) => {
+                            opened = false;
+                            err(2, format!("{fname} could not be opened for reading."));
+                        }
+                        Ok(mut c) => {
+                            note(format!("opened {fname}"));
+                            note(format!("{fname} is sequence data"));
+                            let n = c.header().n_targets();
                             if !unmapped && n <= 0 {
                                 err(8, format!("{fname} had no targets in header."));
+                            } else {
+                                note(format!("{fname} has {n} targets in header."));
                             }
+                            eof = c.check_eof();
                         }
                     }
-                } else if fmt != Format::Bam {
-                    err(4, format!("{fname} was not identified as sequence data."));
                 } else {
-                    let hdr = open_src(&fname).ok().and_then(|s| Header::read(&mut Bgzf::new(s, 0)).ok());
-                    match hdr {
-                        None => err(8, format!("{fname} caused an error whilst reading its header.")),
-                        Some(h) => {
-                            if !unmapped && h.n_targets() <= 0 {
-                                err(8, format!("{fname} had no targets in header."));
-                            }
+                    note(format!("opened {fname}"));
+                    // SAM text and FASTQ/FASTA are sequence data too: a SAM header is read as such, the others give
+                    // an empty one.
+                    if !matches!(kind, Kind::Sam | Kind::Fastq | Kind::Fasta) && !(kind == Kind::Bam && bgzf) {
+                        err(4, format!("{fname} was not identified as sequence data."));
+                    } else {
+                        note(format!("{fname} is sequence data"));
+                        let n = match kind {
+                            Kind::Bam => Header::read(&mut Bgzf::new(src, 0)).ok().map(|h| h.n_targets()),
+                            Kind::Sam => crate::samin::SamIn::with_threads(src, compressed, 0)
+                                .ok()
+                                .and_then(|mut s| s.read_header().ok())
+                                .map(|h| h.n_targets()),
+                            _ => Some(0),
+                        };
+                        match n {
+                            None => err(8, format!("{fname} caused an error whilst reading its header.")),
+                            Some(n) if !unmapped && n <= 0 => err(8, format!("{fname} had no targets in header.")),
+                            Some(n) => note(format!("{fname} has {n} targets in header.")),
                         }
                     }
                 }
-                if comp == Compression::Bgzf {
-                    match check_eof_path(&fname) {
+                if opened {
+                    match eof {
                         r if r < 0 => err(16, format!("{fname} caused an error whilst checking for EOF block.")),
                         0 => err(16, format!("{fname} was missing EOF block when one should be present.")),
-                        _ => {}
+                        1 => note(format!("{fname} has good EOF block.")),
+                        2 => note(format!("{fname} cannot be checked for EOF block as it is not seekable.")),
+                        _ => note(format!("{fname} cannot be checked for EOF block because its filetype does not contain one.")),
                     }
                 }
             }

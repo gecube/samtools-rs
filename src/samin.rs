@@ -324,7 +324,7 @@ impl SamIn {
         match r {
             Ok(()) => Ok(true),
             Err(()) => {
-                eprintln!("[W::sam_read1_sam] Parse error at line {}", self.lineno);
+                hts_warn!("[W::sam_read1_sam] Parse error at line {}", self.lineno);
                 Err(ReadErr::Invalid)
             }
         }
@@ -410,14 +410,14 @@ fn parse_flag(s: &[u8], p: &mut usize, overflow: &mut bool) -> u16 {
 /// sam_parse1 for one line (no trailing newline).
 pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
     let err = |m: &str| {
-        eprintln!("[E::sam_parse1] {m}");
+        hts_err!("[E::sam_parse1] {m}");
     };
     let mut ov = false;
     let mut p = 0usize;
     *b = Record::default();
     let qname = token(s, &mut p).ok_or(())?;
     if qname.is_empty() {
-        eprintln!("[W::sam_parse1] empty query name");
+        hts_warn!("[W::sam_parse1] empty query name");
     }
     if qname.len() + 1 > 255 {
         err("query name too long");
@@ -443,7 +443,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
         }
         b.tid = h.names.iter().position(|n| n.as_slice() == rname).map_or(-1, |x| x as i32);
         if b.tid < 0 {
-            eprintln!("[W::sam_parse1] unrecognized reference name \"{}\"; treated as unmapped", String::from_utf8_lossy(rname));
+            hts_warn!("[W::sam_parse1] unrecognized reference name \"{}\"; treated as unmapped", String::from_utf8_lossy(rname));
         }
     } else {
         b.tid = -1;
@@ -454,7 +454,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
     }
     p += 1;
     if b.pos < 0 && b.tid >= 0 {
-        eprintln!("[W::sam_parse1] mapped query cannot have zero coordinate; treated as unmapped");
+        hts_warn!("[W::sam_parse1] mapped query cannot have zero coordinate; treated as unmapped");
         b.tid = -1;
     }
     if b.tid < 0 {
@@ -470,7 +470,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
         let end = s[p..].iter().position(|&c| c == b'\t').map(|x| p + x).ok_or(())?;
         let n_cigar = s[p..end].iter().filter(|c| !c.is_ascii_digit()).count();
         if n_cigar == 0 {
-            eprintln!("[E::parse_cigar] No CIGAR operations");
+            hts_err!("[E::parse_cigar] No CIGAR operations");
             return Err(());
         }
         let mut rlen: i64 = 0;
@@ -478,10 +478,10 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
             let st = p;
             let len = str2uint(s, &mut p, 28, &mut ov) as u32;
             if p == st || ov {
-                eprintln!("[E::parse_cigar] CIGAR length invalid");
+                hts_err!("[E::parse_cigar] CIGAR length invalid");
                 return Err(());
             }
-            let op = CIGAR_OPS.iter().position(|&c| c == s[p]).ok_or_else(|| eprintln!("[E::parse_cigar] Unrecognized CIGAR operator"))? as u32;
+            let op = CIGAR_OPS.iter().position(|&c| c == s[p]).ok_or_else(|| hts_err!("[E::parse_cigar] Unrecognized CIGAR operator"))? as u32;
             p += 1;
             if (0x3C1A7u32 >> (op << 1)) & 2 != 0 {
                 rlen += len as i64;
@@ -497,7 +497,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
         cigreflen = if r == 0 { 1 } else { r };
     } else {
         if b.flag & 4 == 0 {
-            eprintln!("[W::sam_parse1] mapped query must have a CIGAR; treated as unmapped");
+            hts_warn!("[W::sam_parse1] mapped query must have a CIGAR; treated as unmapped");
         }
         b.flag |= 4;
         token(s, &mut p).ok_or(())?;
@@ -516,7 +516,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
     } else {
         b.mtid = h.names.iter().position(|n| n.as_slice() == rnext).map_or(-1, |x| x as i32);
         if b.mtid < 0 {
-            eprintln!("[W::sam_parse1] unrecognized mate reference name \"{}\"; treated as unmapped", String::from_utf8_lossy(rnext));
+            hts_warn!("[W::sam_parse1] unrecognized mate reference name \"{}\"; treated as unmapped", String::from_utf8_lossy(rnext));
         }
     }
     b.mpos = str2uint(s, &mut p, 62, &mut ov) as i64 - 1;
@@ -525,7 +525,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
     }
     p += 1;
     if b.mpos < 0 && b.mtid >= 0 {
-        eprintln!("[W::sam_parse1] mapped mate cannot have zero coordinate; treated as unmapped");
+        hts_warn!("[W::sam_parse1] mapped mate cannot have zero coordinate; treated as unmapped");
         b.mtid = -1;
     }
     b.isize = str2int(s, &mut p, 63, &mut ov);
@@ -613,7 +613,7 @@ pub fn aux_parse(s: &[u8], b: &mut Record, lenient: bool, whitelist: Option<&std
                         b.data.truncate(checkpoint);
                         continue 'outer;
                     } else {
-                        eprintln!("[E::aux_parse] {}", $msg);
+                        hts_err!("[E::aux_parse] {}", $msg);
                         return Err(());
                     }
                 }
@@ -623,7 +623,7 @@ pub fn aux_parse(s: &[u8], b: &mut Record, lenient: bool, whitelist: Option<&std
             if lenient {
                 break;
             }
-            eprintln!("[E::aux_parse] Incomplete aux field");
+            hts_err!("[E::aux_parse] Incomplete aux field");
             return Err(());
         }
         perr!(s[q] < b'!' || s[q + 1] < b'!', "invalid aux tag id");
@@ -722,7 +722,7 @@ pub fn aux_parse(s: &[u8], b: &mut Record, lenient: bool, whitelist: Option<&std
         q += 1;
     }
     if !lenient && overflow {
-        eprintln!("[E::aux_parse] numeric value out of allowed range");
+        hts_err!("[E::aux_parse] numeric value out of allowed range");
         return Err(());
     }
     Ok(())
@@ -735,7 +735,7 @@ fn parse_b_vals(ty: u8, s: &[u8], q: &mut usize, b: &mut Record, overflow: &mut 
         b's' | b'S' => 2,
         b'i' | b'I' | b'f' => 4,
         _ => {
-            eprintln!("[E::sam_parse_B_vals] unrecognized type B:{}", ty as char);
+            hts_err!("[E::sam_parse_B_vals] unrecognized type B:{}", ty as char);
             return Err(());
         }
     };

@@ -398,6 +398,7 @@ pub fn main_query(args: &[String]) -> i32 {
         o(b'S', "samples-file", true),
         o(b'o', "output", true),
         o(b'u', "allow-undef-tags", false),
+        o(0, "verbosity", true),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
@@ -420,6 +421,11 @@ pub fn main_query(args: &[String]) -> i32 {
             "s" => (samples, smpl_file) = (a, false),
             "S" => (samples, smpl_file) = (a, true),
             "o" => out = a,
+            "verbosity" => {
+                if let Err(m) = super::cmd::apply_verbosity(&a) {
+                    return fail(&m);
+                }
+            }
             _ => {}
         }
     }
@@ -567,6 +573,11 @@ pub fn main_index(args: &[String]) -> i32 {
             "n" => stats |= 2,
             "a" => stats |= 4,
             "o" | "output-file" => out = a,
+            "v" => {
+                if let Err(m) = super::cmd::apply_verbosity(&a) {
+                    return fail(&m);
+                }
+            }
             _ => {}
         }
     }
@@ -735,6 +746,11 @@ pub fn main_sort(args: &[String]) -> i32 {
         match n.as_str() {
             "o" => out = a,
             "O" => otype = a,
+            "v" => {
+                if let Err(m) = super::cmd::apply_verbosity(&a) {
+                    return fail(&m);
+                }
+            }
             _ => {}
         }
     }
@@ -834,6 +850,8 @@ pub fn main_concat(args: &[String]) -> i32 {
         o(b'O', "output-type", true),
         o(0, "no-version", false),
         o(0, "threads", true),
+        o(b'v', "verbose", true),
+        o(b'v', "verbosity", true),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
@@ -848,6 +866,14 @@ pub fn main_concat(args: &[String]) -> i32 {
             "f" => flist = a,
             "n" | "naive-force" => naive = true,
             "no-version" => no_version = true,
+            // args->verbose (strtol base 0): 0 or 1 only. Its progress lines (file names and timings) are not
+            // printed by the port either way.
+            "v" => {
+                let (v, k) = crate::getopt::strtol(a.as_bytes(), 0);
+                if (k == 0 && !a.is_empty()) || (k != 0 && k != a.len()) || !(0..=1).contains(&v) {
+                    return fail("Error: currently only --verbose 0 or --verbose 1 is supported\n");
+                }
+            }
             _ => {}
         }
     }
@@ -976,6 +1002,7 @@ pub fn main_filter(args: &[String]) -> i32 {
         o(b't', "targets", true),
         o(b'T', "targets-file", true),
         o(0, "threads", true),
+        o(b'v', "verbosity", true),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
@@ -1007,6 +1034,11 @@ pub fn main_filter(args: &[String]) -> i32 {
             "R" => (regions, reg_file) = (a, true),
             "t" => (targets, tgt_file) = (a, false),
             "T" => (targets, tgt_file) = (a, true),
+            "v" => {
+                if let Err(m) = super::cmd::apply_verbosity(&a) {
+                    return fail(&m);
+                }
+            }
             _ => {}
         }
     }

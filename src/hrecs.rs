@@ -55,7 +55,7 @@ pub struct Hrecs {
 pub type HResult<T> = Result<T, ()>;
 
 fn herr(msg: &str) -> HResult<()> {
-    eprintln!("[E::sam_hrecs] {msg}");
+    hts_err!("[E::sam_hrecs] {msg}");
     Err(())
 }
 

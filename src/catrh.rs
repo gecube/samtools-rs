@@ -59,7 +59,7 @@ pub fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
         lines.push(line);
     }
     let mut parsed = Vec::new();
-    let loud = crate::hts::log_level() >= 1;
+    let loud = crate::hts::log_enabled(1);
     for (lno, mut line) in lines.into_iter().enumerate() {
         if line.first() != Some(&b'@') {
             break;
@@ -68,7 +68,7 @@ pub fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
             // sam_hrecs_error: the line quoted up to MAX_ERROR_QUOTE (320) bytes.
             if loud {
                 let q = &line[..line.len().min(320)];
-                eprintln!(
+                hts_err!(
                     "[E::sam_hrecs_error] Header line does not have a two character key at line {}: \"{}\"",
                     lno + 1,
                     String::from_utf8_lossy(q)
@@ -84,7 +84,7 @@ pub fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
             && matches!(&line[1..3], b"HD" | b"SQ" | b"RG" | b"PG" | b"CO");
         if !valid {
             if loud {
-                eprintln!("[E::sam_hdr_build_from_sam_file] Invalid header line: must start with @HD/@SQ/@RG/@PG/@CO");
+                hts_err!("[E::sam_hdr_build_from_sam_file] Invalid header line: must start with @HD/@SQ/@RG/@PG/@CO");
                 warn_if_known_stderr(&line);
             }
             return Err(());
@@ -125,7 +125,7 @@ fn warn_if_known_stderr(line: &[u8]) {
 }
 
 pub fn cat_main(args: &[Vec<u8>]) -> i32 {
-    let longs = [lo("no-PG", No, 1)];
+    let longs = [lo("no-PG", No, 1), lo("verbosity", Required, 1002)];
     let usage = || eprintln!("Usage: samtools cat [options] <in1.bam>  [... <inN.bam>]");
     let p = match getopt_long(args, "h:o:b:r:p:qf", &longs) {
         Ok(p) => p,
@@ -164,6 +164,12 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             },
+            1002 => {
+                if !crate::hts::parse_verbosity(&a) {
+                    usage();
+                    return 1;
+                }
+            }
             _ => {
                 eprintln!("samtools cat: CRAM options are not supported by this port");
                 return 1;

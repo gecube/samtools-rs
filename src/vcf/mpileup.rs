@@ -1231,6 +1231,7 @@ fn opts() -> Vec<super::cmd::Opt> {
         o(0, "no-reference", false),
         o(0, "no-version", false),
         o(0, "threads", true),
+        o(b'v', "verbosity", true),
         o(0, "max-BQ", true),
         o(0, "max-bq", true),
         o(0, "delta-BQ", true),
@@ -1348,6 +1349,11 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
             "no-reference" => noref = true,
             "no-version" => record_cmd_line = false,
             "threads" => {}
+            "v" => {
+                if let Err(m) = super::cmd::apply_verbosity(v) {
+                    return super::cmd::fail(&m);
+                }
+            }
             "seed" => hts_srand48(atoi(v) as i64),
             "d" => conf.max_depth = atoi(v),
             "r" => {

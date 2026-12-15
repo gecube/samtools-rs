@@ -79,29 +79,9 @@ impl Input {
         }
     }
 
-    /// The last `n` bytes of the file, the position restored (cram_check_EOF). None when it cannot seek.
+    /// The last `n` bytes of the file, the position kept (cram_check_EOF): Err(2) when it cannot seek, Err(-1) on failure.
     pub fn tail(&mut self, n: usize) -> Result<Vec<u8>, i32> {
-        let here = self.pos;
-        let end = match self.r.seek(SeekFrom::End(0)) {
-            Ok(e) => e,
-            Err(_) => return Err(2),
-        };
-        if end < n as u64 {
-            let _ = self.r.seek(SeekFrom::Start(here));
-            return Err(-1);
-        }
-        if self.r.seek(SeekFrom::Start(end - n as u64)).is_err() {
-            return Err(-1);
-        }
-        self.pos = end - n as u64;
-        let mut buf = vec![0u8; n];
-        if !self.read_exact(&mut buf) {
-            return Err(-1);
-        }
-        if !self.seek(here) {
-            return Err(-1);
-        }
-        Ok(buf)
+        self.r.get_ref().tail(n)
     }
 }
 
@@ -265,7 +245,7 @@ impl Block {
         let mut raw = Vec::with_capacity(20);
         let method = inp.getc()?;
         if method > TOK3 {
-            eprintln!("[E::cram_read_block] Unknown block compression method {method}");
+            hts_err!("[E::cram_read_block] Unknown block compression method {method}");
             return None;
         }
         raw.push(method);
@@ -322,7 +302,7 @@ impl Block {
             c.update(&h);
             c.update(&self.data);
             if c.sum() != self.crc32 {
-                eprintln!("[E::cram_uncompress_block] Block CRC32 failure");
+                hts_err!("[E::cram_uncompress_block] Block CRC32 failure");
                 return Err(());
             }
         }
@@ -335,7 +315,7 @@ impl Block {
             RAW => return Ok(()),
             GZIP => {
                 if self.uncomp_size / 2048 > self.comp_size {
-                    eprintln!("[E::cram_uncompress_block] GZIP cram block has impossibly large compression ratio");
+                    hts_err!("[E::cram_uncompress_block] GZIP cram block has impossibly large compression ratio");
                     return Err(());
                 }
                 let mut out = vec![0u8; us];
@@ -343,7 +323,7 @@ impl Block {
                 match d.gzip_decompress(&self.data, &mut out) {
                     Ok(n) if n == us => out,
                     _ => {
-                        eprintln!("[E::zlib_mem_inflate] Inflate operation failed");
+                        hts_err!("[E::zlib_mem_inflate] Inflate operation failed");
                         return Err(());
                     }
                 }
@@ -354,7 +334,7 @@ impl Block {
                 o
             }
             LZMA => {
-                eprintln!("[E::cram_uncompress_block] Lzma compression is not compiled into this version. Please rebuild and try again");
+                hts_err!("[E::cram_uncompress_block] Lzma compression is not compiled into this version. Please rebuild and try again");
                 return Err(());
             }
             RANS => {
@@ -492,7 +472,7 @@ pub fn read_container(inp: &mut Input, major: u8, minor: u8, empty_container: &m
         }
         offset += 4;
         if libdeflater::crc32(&raw) != u32::from_le_bytes(c) {
-            eprintln!("[E::cram_read_container] Container header CRC32 failure");
+            hts_err!("[E::cram_read_container] Container header CRC32 failure");
             return ReadCont::Err;
         }
     }

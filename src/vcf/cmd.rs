@@ -48,6 +48,19 @@ pub fn fail(msg: &str) -> i32 {
     255
 }
 
+/// apply_verbosity (version.c): strtol of the whole argument (an empty one is 0), negative refused; only a level
+/// above 3 is applied, so bcftools' --verbosity cannot quieten htslib. Err is error()'s message.
+pub fn apply_verbosity(a: &str) -> Result<(), String> {
+    let (v, n) = crate::getopt::strtol(a.as_bytes(), 10);
+    if (n == 0 && !a.is_empty()) || (n != 0 && n != a.len()) || v < 0 {
+        return Err(format!("Could not parse argument: --verbosity {}\n", a));
+    }
+    if v > 3 {
+        crate::hts::set_log_level(v as i32);
+    }
+    Ok(())
+}
+
 /// A message and status 1 (usage errors).
 pub fn fail1(msg: &str) -> i32 {
     eprint!("{}", msg);
@@ -1375,6 +1388,7 @@ fn main_view(args: &[String]) -> i32 {
         o(b'@', "", true),
         o(0, "regions-overlap", true),
         o(0, "targets-overlap", true),
+        o(0, "verbosity", true),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
@@ -1427,6 +1441,11 @@ fn main_view(args: &[String]) -> i32 {
             "i" => incl = a,
             "e" => excl = a,
             "force-samples" => force = true,
+            "verbosity" => {
+                if let Err(m) = apply_verbosity(&a) {
+                    return fail(&m);
+                }
+            }
             _ => {}
         }
     }

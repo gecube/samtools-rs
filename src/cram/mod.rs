@@ -229,7 +229,7 @@ impl CramReader {
         }
         let (major, minor) = (def[4], def[5]);
         if major > 4 {
-            eprintln!("[E::cram_read_file_def] CRAM version number mismatch. Expected 1.x, 2.x, 3.x or 4.x, got {major}.{minor}");
+            hts_err!("[E::cram_read_file_def] CRAM version number mismatch. Expected 1.x, 2.x, 3.x or 4.x, got {major}.{minor}");
             return Err(());
         }
         if major == 1 || major == 4 {
@@ -328,7 +328,7 @@ impl CramReader {
         for i in 0..self.ref_names.len() {
             let l = self.refs.length(i as i32);
             if l != 0 && l != self.ref_lens[i] {
-                eprintln!(
+                hts_warn!(
                     "[W::sanitise_SQ_lines] Header @SQ length mismatch for ref {}, {} vs {}",
                     String::from_utf8_lossy(&self.ref_names[i]),
                     self.ref_lens[i],
@@ -509,7 +509,7 @@ impl CramReader {
             };
             let mut ci = ContInfo { comp, ref_seq_start: c.c.ref_seq_start, unsorted: &mut c.unsorted };
             if s.decode(&mut ctx, &mut ci).is_err() {
-                eprintln!("[E::cram_next_slice] Failure to decode slice");
+                hts_err!("[E::cram_next_slice] Failure to decode slice");
                 return Err(());
             }
             c.curr_slice = s.slice_num;
@@ -734,12 +734,12 @@ impl CramReader {
             return Ok(false);
         }
         let Some(d) = m.pool.next_result_wait() else {
-            eprintln!("[E::cram_next_slice] Call to hts_tpool_next_result failed");
+            hts_err!("[E::cram_next_slice] Call to hts_tpool_next_result failed");
             return Err(());
         };
         let c = m.inflight.pop_front().unwrap();
         if !d.ok {
-            eprintln!("[E::cram_next_slice] Slice decode failure");
+            hts_err!("[E::cram_next_slice] Slice decode failure");
             m.recycle(d.bams);
             self.eof = 0;
             return Err(());
@@ -845,10 +845,13 @@ impl CramReader {
         }
         let p = match fn_idx {
             Some(p) => p.to_string(),
-            None => format!("{fn_cram}.crai"),
+            None => {
+                hts_info!("[I::hts_idx_check_local] Using alignment file '{fn_cram}'");
+                format!("{fn_cram}.crai")
+            }
         };
         if std::fs::metadata(&p).is_err() {
-            eprintln!("[E::cram_index_load] Could not retrieve index file for '{fn_cram}'");
+            hts_err!("[E::cram_index_load] Could not retrieve index file for '{fn_cram}'");
             return false;
         }
         match index::Crai::load(&p, self.ref_names.len()) {
@@ -950,7 +953,7 @@ impl CramReader {
                 break;
             };
             if b.content_type != COMPRESSION_HEADER {
-                eprintln!("[E::cram_index_build] Expected a compression header block at pos {hpos}");
+                hts_err!("[E::cram_index_build] Expected a compression header block at pos {hpos}");
                 ret = -1;
                 break;
             }
@@ -962,7 +965,7 @@ impl CramReader {
                 }
             }
             if c.c.ref_seq_id as i64 == last_ref && c.c.ref_seq_start < last_start {
-                eprintln!("[E::cram_index_build] CRAM file is not sorted by chromosome / position");
+                hts_err!("[E::cram_index_build] CRAM file is not sorted by chromosome / position");
                 ret = -2;
                 break;
             }
@@ -973,7 +976,7 @@ impl CramReader {
                 let spos = self.inp.pos;
                 let lm = c.c.landmarks[j];
                 if spos as i64 - cpos as i64 - c.c.offset as i64 != lm as i64 {
-                    eprintln!(
+                    hts_err!(
                         "[E::cram_index_container] CRAM slice offset {} does not match landmark {} in container header ({})",
                         spos as i64 - cpos as i64 - c.c.offset as i64,
                         j,
@@ -988,7 +991,7 @@ impl CramReader {
                 };
                 let sz = self.inp.pos - spos;
                 if sz > i32::MAX as u64 {
-                    eprintln!("[E::cram_index_slice] CRAM slice is too big ({sz} bytes)");
+                    hts_err!("[E::cram_index_slice] CRAM slice is too big ({sz} bytes)");
                     ret = -1;
                     break 'outer;
                 }
@@ -1029,7 +1032,7 @@ impl CramReader {
                     let mut lp: i32 = -9;
                     for cr in &s.crecs {
                         if cr.ref_id == lr && (cr.apos as i32) < lp {
-                            eprintln!("[E::cram_index_build_multiref] CRAM file is not sorted by chromosome / position");
+                            hts_err!("[E::cram_index_build_multiref] CRAM file is not sorted by chromosome / position");
                             ret = -2;
                             break 'outer;
                         }
@@ -1072,7 +1075,7 @@ impl CramReader {
             }
             let next_cpos = self.inp.pos;
             if next_cpos != hpos + c.c.length as u64 {
-                eprintln!(
+                hts_err!(
                     "[E::cram_index_build] Length {} in container header at offset {} does not match block lengths ({})",
                     c.c.length,
                     cpos,

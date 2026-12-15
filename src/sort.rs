@@ -442,6 +442,12 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 };
             }
             1001 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
+            1003 => {
+                if !crate::hts::parse_verbosity(&a) {
+                    usage();
+                    return 1;
+                }
+            }
             _ => {
                 eprintln!("samtools sort: option not supported by this port");
                 return 1;
@@ -573,7 +579,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let single = tmp.files.is_empty() && runs.len() < 2;
     if !single {
         // bam_sort_core_ext, before bam_merge_simple opens the output (at hts_verbose >= 2).
-        if crate::hts::log_level() >= 2 {
+        if crate::hts::log_enabled(2) {
             eprintln!("[bam_sort_core] merging from {} files and {} in-memory blocks...", tmp.files.len(), runs.len());
         }
     }
@@ -1044,6 +1050,12 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             },
+            1003 => {
+                if !crate::hts::parse_verbosity(&a) {
+                    usage();
+                    return 1;
+                }
+            }
             _ => {
                 eprintln!("samtools merge: option not supported by this port");
                 return 1;
