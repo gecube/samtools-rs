@@ -147,7 +147,7 @@ bytes the contract compares is ported from the C.
   count had made each slice cost twice as much.
 - What htslib does differently with threads, the port does too: a failed slice reports "Slice decode failure"
   (without threads "Failure to decode slice"); a CRAM cut inside a container header ends cleanly with threads (exit 0,
-  every record before the cut) and is an error without; a CRAM cut inside a slice is an error either way, but with
+  every record before the cut) and is an error without (filed: htslib#2238); a CRAM cut inside a slice is an error either way, but with
   threads the slices already decoded ahead of the cut are dropped, and how many depends on the threads' timing (in the
   C too, run to run), so that output is not reproducible.
 - SIMD: htscodecs' NEON rANS decoders for 32 states (order 0, and order 1's vector loop at shifts 10 and 12) are
