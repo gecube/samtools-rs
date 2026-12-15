@@ -504,7 +504,8 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
                 -2 => eprintln!("samtools index: failed to open \"{f}\""),
                 -3 => eprintln!("samtools index: \"{f}\" is in a format that cannot be usefully indexed"),
                 -4 => eprintln!("samtools index: failed to create or write index"),
-                -5 => eprintln!("samtools index: failed to create index for \"{f}\": No such file or directory"),
+                // errno left by hts_open: ENOENT on macOS, 0 on Linux (print_error_errno then adds nothing).
+                -5 if cfg!(target_os = "macos") => eprintln!("samtools index: failed to create index for \"{f}\": No such file or directory"),
                 _ => eprintln!("samtools index: failed to create index for \"{f}\""),
             }
             return 1;
@@ -548,7 +549,7 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
     }
     if comp != Compression::Bgzf {
         eprintln!("[E::sam_index_build3] {} file \"{fname}\" not BGZF compressed", if sam { "SAM" } else { "BAM" });
-        // errno is left at ENOENT from hts_open here, unless hts_set_threads ran (-@).
+        // errno is left at ENOENT from hts_open here on macOS, unless hts_set_threads ran (-@).
         return if nthreads > 0 { -1 } else { -5 };
     }
     let (mut rd, h) = if sam {
@@ -579,7 +580,7 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
     let mut idx = IdxBuilder::new(h.names.len(), last_tell);
     let mut b = Record::default();
     loop {
-        // A failure here leaves errno at ENOENT (from hts_open) unless threads ran (-5: samtools index adds it).
+        // A failure here leaves errno at ENOENT (from hts_open, macOS) unless threads ran (-5: samtools index adds it).
         let fail = if nthreads > 0 { -1 } else { -5 };
         match rd.read(&h, &mut b) {
             Ok(true) => {}
