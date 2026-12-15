@@ -155,6 +155,13 @@ impl Header {
         true
     }
 
+    /// The header as a reader gets it from what write_bam writes (bam_hdr_write then bam_hdr_read).
+    pub fn reparsed(&self) -> Header {
+        let mut h = Header { text: self.out_text().into_owned(), names: self.names.clone(), lens: self.lens.clone(), hrecs: None };
+        h.sanitise();
+        h
+    }
+
     /// sam_hdr_init(): no text, no targets.
     pub fn empty() -> Header {
         Header { text: Vec::new(), names: Vec::new(), lens: Vec::new(), hrecs: None }

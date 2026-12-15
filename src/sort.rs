@@ -256,7 +256,16 @@ fn set_sort_order(h: &mut Header, order: Order) -> Result<(), ()> {
     Ok(())
 }
 
+/// sort's final output handed to another command in the same process (sort-markdup) instead of a file.
+pub trait RecSink {
+    /// The output header (sort order and @PG set).
+    fn header(&mut self, h: &Header) -> Result<(), ()>;
+    fn write(&mut self, b: &Record) -> Result<(), ()>;
+    fn close(self: Box<Self>) -> Result<(), ()>;
+}
+
 enum Sink {
+    Fused(Box<dyn RecSink>),
     Bam(BgzfOut, Vec<u8>),
     Sam(crate::out::TextOut),
     /// BGZF-compressed SAM: the header then a flush, each record a unit (sam_write1's bgzf_flush_try).
@@ -306,6 +315,7 @@ impl Sink {
 
     fn header(&mut self, h: &Header) -> Result<(), ()> {
         match self {
+            Sink::Fused(f) => f.header(h),
             Sink::Bam(w, _) => {
                 let mut b = Vec::new();
                 h.write_bam(&mut b).map_err(|_| ())?;
@@ -328,6 +338,7 @@ impl Sink {
     #[inline]
     fn write(&mut self, h: &Header, b: &Record) -> Result<(), ()> {
         match self {
+            Sink::Fused(f) => f.write(b),
             Sink::Bam(w, buf) => {
                 b.write_bam(buf)?;
                 if buf.len() >= 1 << 20 {
@@ -353,6 +364,7 @@ impl Sink {
 
     fn close(self) -> Result<(), ()> {
         match self {
+            Sink::Fused(f) => f.close(),
             Sink::Bam(mut w, buf) => {
                 w.write_bam_records(&buf).map_err(|_| ())?;
                 w.finish().map_err(|_| ())
@@ -364,6 +376,12 @@ impl Sink {
 }
 
 pub fn sort_main(args: &[Vec<u8>]) -> i32 {
+    sort_run(args, &crate::arg_list(), None)
+}
+
+/// samtools sort with `args` (args[0] is "sort"), `cl` as its @PG CL; with `fused`, the sorted records go there
+/// instead of to -o (temporary files are still made as -T/-o say).
+pub fn sort_run(args: &[Vec<u8>], cl: &[u8], mut fused: Option<Box<dyn RecSink>>) -> i32 {
     let longs = [
         lo("threads", Required, b'@' as i32),
         lo("no-PG", No, 1),
@@ -611,14 +629,18 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             eprintln!("[bam_sort_core] merging from {} files and {} in-memory blocks...", tmp.files.len(), runs.len());
         }
     }
-    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads_io, oo.sam_bgzf) {
+    let opened = match fused.take() {
+        Some(f) => Ok(Sink::Fused(f)),
+        None => Sink::open(&fnout, out_fmt, lvl, threads_io, oo.sam_bgzf),
+    };
+    let mut sink = match opened {
         Ok(s) => s,
         Err(e) => {
             eprintln!("samtools sort: failed to create \"{fnout}\": {e}");
             return fail(&tmp);
         }
     };
-    if !no_pg && h.add_pg_line(Some(&crate::arg_list())).is_err() {
+    if !no_pg && h.add_pg_line(Some(cl)).is_err() {
         eprintln!("samtools sort: failed to add PG line to the header");
         return fail(&tmp);
     }

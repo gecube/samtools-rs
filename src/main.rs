@@ -39,6 +39,7 @@ mod region;
 mod samfmt;
 mod samin;
 mod sort;
+mod sortmd;
 mod textin;
 mod tpool;
 mod vcf;
@@ -104,6 +105,7 @@ fn main() {
         b"markdup" => markdup::markdup_main(sub),
         b"coverage" => coverage::coverage_main(sub),
         b"mpileup" => plcmd::mpileup_main(sub),
+        b"sort-markdup" => sortmd::main(sub),
         b"version" | b"--version" => {
             println!(
                 "samtools 1.25 (samtools-rs {})\nA Rust port of samtools 1.25's command-line interface, its output checked against \

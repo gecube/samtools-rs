@@ -75,6 +75,9 @@ pub struct Deflater {
     max_inflight: usize,
     spare: Vec<Vec<u8>>,
     blocks: Vec<Vec<u8>>,
+    /// Per sink, when asked for (an index built as the file is written): (uncompressed, compressed) length of each
+    /// block written so far and not yet taken.
+    sizes: Vec<Option<Vec<(u32, u32)>>>,
 }
 
 pub type SharedDeflater = Arc<Mutex<Deflater>>;
@@ -95,12 +98,14 @@ impl Deflater {
             max_inflight: 4 * threads.max(1),
             spare: Vec::new(),
             blocks: Vec::new(),
+            sizes: Vec::new(),
         }))
     }
 
     fn add_sink(&mut self, w: Box<dyn Write + Send>) -> usize {
         self.sinks.push(Some(w));
         self.errs.push(None);
+        self.sizes.push(None);
         self.sinks.len() - 1
     }
 
@@ -113,6 +118,9 @@ impl Deflater {
     fn write_one(&mut self) {
         let Some((sink, mut src, blk, r)) = self.pool.next_result_wait() else { return };
         self.inflight -= 1;
+        if let (Some(v), Ok(n)) = (self.sizes[sink].as_mut(), r.as_ref()) {
+            v.push((src.len() as u32, *n as u32));
+        }
         if self.errs[sink].is_none() {
             let w = r.and_then(|n| match self.sinks[sink].as_mut() {
                 Some(w) => w.write_all(&blk[..n]),
@@ -175,13 +183,17 @@ enum Inner {
 pub struct BgzfOut {
     inner: Inner,
     stage: Vec<u8>,
+    /// Blocks emitted so far (handed to the deflater or written).
+    nblocks: u64,
+    /// Single-threaded: the block sizes, when tracked (see Deflater::sizes).
+    sizes: Option<Vec<(u32, u32)>>,
 }
 
 impl BgzfOut {
     pub fn new(inner: Box<dyn Write + Send>, level: Option<u8>, threads: usize) -> Self {
         if threads == 0 {
             let inner = Inner::St(Some(inner), htslib_level(level) as i32, Vec::new());
-            return BgzfOut { inner, stage: Vec::with_capacity(BLOCK) };
+            return BgzfOut { inner, stage: Vec::with_capacity(BLOCK), nblocks: 0, sizes: None };
         }
         Self::on(&Deflater::shared(threads, level), inner)
     }
@@ -189,7 +201,54 @@ impl BgzfOut {
     /// A file whose blocks are compressed by `d`'s threads (at its level).
     pub fn on(d: &SharedDeflater, inner: Box<dyn Write + Send>) -> Self {
         let sink = lock(d).add_sink(inner);
-        BgzfOut { inner: Inner::Mt(d.clone(), sink, false), stage: Vec::with_capacity(BLOCK) }
+        BgzfOut { inner: Inner::Mt(d.clone(), sink, false), stage: Vec::with_capacity(BLOCK), nblocks: 0, sizes: None }
+    }
+
+    /// Keeps the (uncompressed, compressed) length of every block from now on, for take_sizes.
+    pub fn track_sizes(&mut self) {
+        match &self.inner {
+            Inner::St(..) => self.sizes = Some(Vec::new()),
+            Inner::Mt(d, sink, _) => lock(d).sizes[*sink] = Some(Vec::new()),
+        }
+    }
+
+    /// Moves the sizes of the blocks written since the last call, in file order, to `out`.
+    pub fn take_sizes(&mut self, out: &mut Vec<(u32, u32)>) {
+        match &self.inner {
+            Inner::St(..) => {
+                if let Some(v) = self.sizes.as_mut() {
+                    out.append(v);
+                }
+            }
+            Inner::Mt(d, sink, _) => {
+                if let Some(v) = lock(d).sizes[*sink].as_mut() {
+                    out.append(v);
+                }
+            }
+        }
+    }
+
+    /// Where the next byte goes: (blocks before it, offset in its block).
+    #[inline]
+    pub fn pos(&self) -> (u64, usize) {
+        (self.nblocks, self.stage.len())
+    }
+
+    /// finish, then the sizes of the blocks not yet taken (the EOF block not included).
+    pub fn finish_tracked(mut self, out: &mut Vec<(u32, u32)>) -> io::Result<()> {
+        self.emit()?;
+        let r = match &mut self.inner {
+            Inner::St(w, ..) => match w.take() {
+                Some(mut w) => w.write_all(&BGZF_EOF).and_then(|_| w.flush()),
+                None => Ok(()),
+            },
+            Inner::Mt(d, sink, done) => {
+                *done = true;
+                lock(d).finish_sink(*sink)
+            }
+        };
+        self.take_sizes(out);
+        r
     }
 
     /// The staged data as one block (never larger than BLOCK).
@@ -197,9 +256,13 @@ impl BgzfOut {
         if self.stage.is_empty() {
             return Ok(());
         }
+        self.nblocks += 1;
         match &mut self.inner {
             Inner::St(w, lvl, blk) => {
                 let n = deflate_block(*lvl, &self.stage, blk)?;
+                if let Some(v) = self.sizes.as_mut() {
+                    v.push((self.stage.len() as u32, n as u32));
+                }
                 if let Some(w) = w {
                     w.write_all(&blk[..n])?;
                 }

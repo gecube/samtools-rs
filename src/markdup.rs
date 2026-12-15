@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use crate::alnout::{AlnOut, OutOpts, global_longs, parse_out_fmt};
+use crate::alnout::{AlnOut, OutOpts, global_longs, parse_out_fmt, split_idx};
 use crate::bam::{Header, Record, aux2i};
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo};
 use crate::out::BgzfOut;
@@ -1109,7 +1109,75 @@ fn usage() -> i32 {
     1
 }
 
+/// Where markdup reads its records: a file (AlnIn) or, for sort-markdup, sort's output handed over in memory.
+pub trait MdIn {
+    fn read_header(&mut self) -> Result<Header, ()>;
+    fn read(&mut self, h: &Header, b: &mut Record) -> Result<bool, crate::bam::ReadErr>;
+}
+
+impl MdIn for AlnIn {
+    fn read_header(&mut self) -> Result<Header, ()> {
+        AlnIn::read_header(self)
+    }
+    #[inline]
+    fn read(&mut self, h: &Header, b: &mut Record) -> Result<bool, crate::bam::ReadErr> {
+        AlnIn::read(self, h, b)
+    }
+}
+
+/// markdup's output: AlnOut, or for sort-markdup a BAM writer that builds the index as it writes.
+pub trait MdOut {
+    fn header(&mut self, h: &Header) -> Result<(), ()>;
+    fn write(&mut self, h: &Header, b: &Record) -> Result<(), ()>;
+    fn is_bgzf(&self) -> bool {
+        true
+    }
+}
+
+impl MdOut for AlnOut {
+    fn header(&mut self, h: &Header) -> Result<(), ()> {
+        AlnOut::header(self, h)
+    }
+    #[inline]
+    fn write(&mut self, h: &Header, b: &Record) -> Result<(), ()> {
+        AlnOut::write(self, h, b)
+    }
+}
+
+enum AnyOut {
+    Aln(AlnOut),
+    Idx(crate::sortmd::IdxBamOut),
+}
+
+impl MdOut for AnyOut {
+    fn is_bgzf(&self) -> bool {
+        match self {
+            AnyOut::Aln(o) => o.is_bgzf(),
+            AnyOut::Idx(_) => true,
+        }
+    }
+    fn header(&mut self, h: &Header) -> Result<(), ()> {
+        match self {
+            AnyOut::Aln(o) => o.header(h),
+            AnyOut::Idx(o) => o.header(h),
+        }
+    }
+    #[inline]
+    fn write(&mut self, h: &Header, b: &Record) -> Result<(), ()> {
+        match self {
+            AnyOut::Aln(o) => o.write(h, b),
+            AnyOut::Idx(o) => o.write(b),
+        }
+    }
+}
+
 pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
+    markdup_run::<AlnIn>(args, crate::arg_list(), None)
+}
+
+/// samtools markdup with `args` (args[0] is "markdup"), `cl` as its command line (@PG CL, the stats' COMMAND);
+/// `fused` replaces the input file (whose name is then not opened) and makes a BAM output index itself as written.
+pub fn markdup_run<I: MdIn>(args: &[Vec<u8>], cl: Vec<u8>, fused: Option<I>) -> i32 {
     let mut longs = global_longs(b'@' as i32, b'O' as i32);
     longs.extend([
         lo("include-fails", No, 1001),
@@ -1147,7 +1215,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
         include_fails: false,
         check_chain: true,
         stats_file: None,
-        arg_list: crate::arg_list(),
+        arg_list: cl,
         out_fn: String::new(),
         rgx: None,
         rgx_x: 0,
@@ -1301,21 +1369,38 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     }
     let fn_in = s(&p.operands[0]);
     let fn_out = s(&p.operands[1]);
-    let mut rd = match AlnIn::open_ref(&fn_in, nthreads, reference.as_deref()) {
-        Ok(r) => r,
-        Err(_) => {
-            eprintln!("samtools markdup: error, failed to open \"{fn_in}\" for input: No such file or directory");
-            return 1;
-        }
+    let is_fused = fused.is_some();
+    let mut rd: Result<I, AlnIn> = match fused {
+        Some(f) => Ok(f),
+        None => match AlnIn::open_ref(&fn_in, nthreads, reference.as_deref()) {
+            Ok(mut r) => {
+                if nthreads > 0 {
+                    r.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
+                }
+                Err(r)
+            }
+            Err(_) => {
+                eprintln!("samtools markdup: error, failed to open \"{fn_in}\" for input: No such file or directory");
+                return 1;
+            }
+        },
     };
-    if nthreads > 0 {
-        rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
-    }
     // wmode "w"[0]"b", the last letter replaced by the extension's: .sam gives SAM, anything else BAM.
     let ext = crate::alnout::ext_is_bam(&fn_out);
     let bam = out_fmt.unwrap_or(ext != Some(false));
     let level = if uncompressed { Some(0) } else { None };
-    let mut out = match AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo) {
+    // sort-markdup: BAM written with its BAI built on the fly (CSI goes the usual way, from the file afterwards).
+    let fused_bai = is_fused && bam && {
+        let (_, idx) = split_idx(&fn_out);
+        !param.write_index || idx.is_some_and(|i| i.ends_with(".bai"))
+    };
+    let opened = if fused_bai {
+        let (file, idx) = split_idx(&fn_out);
+        crate::sortmd::IdxBamOut::open(file, level, nthreads, param.write_index.then(|| idx.unwrap().to_string())).map(AnyOut::Idx)
+    } else {
+        AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo).map(AnyOut::Aln)
+    };
+    let mut out = match opened {
         Ok(o) => o,
         Err(e) => {
             eprintln!("samtools markdup: error, failed to open \"{fn_out}\" for output: {e}");
@@ -1332,13 +1417,21 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     tmpprefix.push_str(&format!("samtools.{}.{}.tmp", std::process::id(), t));
     param.prefix = tmpprefix;
     param.out_fn = fn_out.clone();
-    let mut ret = mark_duplicates(&mut param, &mut rd, &mut out, nthreads);
-    if out.close().is_err() {
+    let mut ret = match &mut rd {
+        Ok(f) => mark_duplicates(&mut param, f, &mut out, nthreads),
+        Err(a) => mark_duplicates(&mut param, a, &mut out, nthreads),
+    };
+    let indexed = matches!(out, AnyOut::Idx(_));
+    let closed = match out {
+        AnyOut::Aln(o) => o.close(),
+        AnyOut::Idx(o) => o.close(ret == 0),
+    };
+    if closed.is_err() {
         eprintln!("samtools markdup: error closing output file.\n");
         ret = 1;
     }
     // sam_idx_save at the end of bam_mark_duplicates: the index of the written file.
-    if ret == 0 && param.write_index {
+    if ret == 0 && param.write_index && !indexed {
         if let Some(idx) = crate::alnout::auto_index(&fn_out, true) {
             if crate::alnout::save_index("markdup: error, writing index failed", &fn_out, &idx, nthreads).is_err() {
                 return 1;
@@ -1493,7 +1586,7 @@ fn move_umi_to_tag(p: &Param, b: &mut Record) -> Result<(), ()> {
     Ok(())
 }
 
-fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads: usize) -> i32 {
+fn mark_duplicates<I: MdIn, O: MdOut>(param: &mut Param, rd: &mut I, out: &mut O, _threads: usize) -> i32 {
     let mut h: Header = match rd.read_header() {
         Ok(h) => h,
         Err(()) => {
@@ -1600,7 +1693,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
         }
         1
     };
-    let write_rec = |st: &mut State, node: usize, tmp: &mut Option<Tmp>, out: &mut AlnOut, h: &Header| -> Result<(), ()> {
+    let write_rec = |st: &mut State, node: usize, tmp: &mut Option<Tmp>, out: &mut O, h: &Header| -> Result<(), ()> {
         let p = st.p;
         let rg = st.kl.nodes[node].read_group;
         if p.dc && st.kl.nodes[node].b.flag & FDUP == 0 {
