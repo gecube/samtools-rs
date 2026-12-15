@@ -1612,7 +1612,7 @@ pub fn markdup_run<I: MdIn>(args: &[Vec<u8>], cl: Vec<u8>, fused: Option<I>) -> 
     };
     let opened = if fused_bai {
         let (file, idx) = split_idx(&fn_out);
-        crate::sortmd::IdxBamOut::open(file, level, nthreads + extra, param.write_index.then(|| idx.unwrap().to_string())).map(AnyOut::Idx)
+        crate::sortmd::IdxBamOut::open(file, oo.level(level), nthreads + extra, param.write_index.then(|| idx.unwrap().to_string())).map(AnyOut::Idx)
     } else {
         AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo).map(AnyOut::Aln)
     };

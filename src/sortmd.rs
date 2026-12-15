@@ -164,6 +164,7 @@ fn sort_threads(sargs: &[Vec<u8>]) -> usize {
         lo("reference", Required, 1001),
         lo("write-index", No, 1002),
         lo("verbosity", Required, 1003),
+        lo("output-fmt-option", Required, 1004),
     ];
     let Ok(p) = getopt_long(sargs, "l:m:nNo:O:T:@:t:MI:K:uRw:H", &longs) else { return 0 };
     let mut t = 0;
@@ -469,7 +470,7 @@ pub struct Part {
     rem_off: Vec<u64>,
     bytes: Vec<u64>,
     reach: Vec<i64>,
-    /// every unplaced record (tid -1) has pos -1 and is unmapped: their order is the input's, none is examined
+    /// every unplaced record (tid -1) has pos -1, is unmapped and not reverse: their order is the input's, none is examined
     unmapped_stream: bool,
     threads: usize,
     paths: Vec<String>,
@@ -706,7 +707,7 @@ pub fn partition(
             if r > *t {
                 *t = r;
             }
-        } else if b.pos != -1 || b.flag & BAM_FUNMAP == 0 {
+        } else if b.pos != -1 || b.flag & BAM_FUNMAP == 0 || b.flag & crate::bam::BAM_FREVERSE != 0 {
             p.unmapped_stream = false;
         }
         // bam_sort_core_ext's memory accounting, and its temporary files (with consolidation) for the message

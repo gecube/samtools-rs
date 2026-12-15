@@ -301,3 +301,57 @@ bytes the contract compares is ported from the C.
   | `map -t 8 -Y -R`, corpus pe150 (5 runs) | 0.35 / 1.49 / 182 | 0.34 / 1.50 / 191 |
   | `map -t 8 -Y -R`, 1M pairs of 150 bp on the 200 Mb genome (5 runs) | 4.39 / 30.64 / 1666 | 4.22 / 29.72 / 1516 |
   | `map -t 1 -Y -R`, same reads (3 runs) | 29.86 / 29.76 / 1086 | 29.39 / 29.29 / 1073 |
+
+## sort-markdup (port-only)
+
+`samtools sort-markdup <sort args> -- <markdup args>` writes what `samtools sort <sort args> -o - | samtools markdup
+<markdup args> - out` writes: out.bam, its index and the -f stats byte for byte, each part's @PG CL and the stats'
+COMMAND being argv[0], the part's name and its arguments (as the two commands of the pipe would have them). The
+exit status is sort's when sort fails, else markdup's; when markdup stops first, sort stops without a message (the
+pipe's sort dies of SIGPIPE).
+
+- Stage 1 (`SAMTOOLS_RS_SORTMD=1`): sort.rs unchanged (chunks, temporary files, merge) hands its records to
+  markdup.rs on a second thread in memory; markdup's BAM output builds its index as blocks are written
+  (`IdxBamOut`: per record the block and offset where it ends, resolved to virtual offsets once the block's
+  compressed size is known; an offset at a block's end is the next block's start, which is `hts_idx_amend_last`).
+- Stage 2 (the default for coordinate order with a BAM output and markdup options without -S, -t, -d, barcodes,
+  --move-umi-to-tag; otherwise stage 2's sort feeds stage 1's markdup):
+  - Sort's output order is the stable sort of the input by (tid as unsigned, pos+1, strand): the radix sort of a
+    block is stable and the merge heap breaks ties by file/block index, then by record index. So the input is
+    partitioned by genomic bucket (16 kb "fine" buckets per target, unmapped last), records kept in input order in a
+    buffer of sort's size (-m times threads); where sort would spill a chunk (the same accounting), the buffer goes to
+    one temporary file as per-bucket pieces of about 1 MiB deflated (level 1) on the threads. Jobs are runs of fine
+    buckets of one target (total / (threads*16) bytes, 4 to 64 MiB); a job is loaded (pieces inflated) and sorted
+    stably on its own; the concatenation of jobs is sort's output. "[bam_sort_core] merging from N files and M
+    in-memory blocks" is printed with the numbers sort's chunks and consolidation would give.
+  - markdup: a read's decision involves only reads with an equal key, whose key coordinate (unclipped start or end)
+    is the same, so at most 2D apart in POS (D = the largest distance between a read's key coordinates and its POS,
+    measured per target while partitioning). Whether an earlier read is still in markdup's buffer (FIFO, head of line:
+    a read leaves once every read before it has scope position + max_length <= current POS) depends on the scope
+    positions of reads at most 2D before it. Hash entries are replaced and removed (the first inserter's eviction
+    removes the key) only by reads of that key. So a run over the job's reads plus a halo of [S-4D, S) and a tail of
+    [E, E+2D) decides the job's own reads as the whole stream does; halo and tail reads are run but not written, and
+    their stats changes are undone (stats are summed over jobs; the library size estimate is computed from the sums).
+  - Output: jobs' records are encoded on the workers; one thread cuts them into BGZF blocks in order (each record a
+    unit, as bgzf_flush_try) and builds the index; blocks are deflated on a pool of markdup's -@ plus sort's -@
+    threads (sort's threads are idle by then).
+- `SAMTOOLS_RS_SORTMD_TIMES=1` prints the parts' times; `SAMTOOLS_RS_SORTMD_JOB=<bytes>` sets the job size (tests:
+  with 1, every non-empty fine bucket is a job edge).
+- Limits: the output BGZF deflate (libdeflate level 7 at the default, as htslib) is ~75% of the CPU and the
+  floor once markdup is parallel; partitioning (input inflate, buffer, level-1 spills) is a barrier before any output,
+  as sort's input pass is. Peak RSS is about sort's buffer plus the jobs in flight (window of threads+2 jobs and their
+  results), ~1.7-2.5x the pipe's in the tests. Unplaced reads (tid -1) are streamed in input order when all of
+  them have pos -1, the unmapped flag and no reverse flag (sort puts reverse ones after the others); else they are
+  one job, loaded and sorted whole. Error messages of a failed parallel run (a missing MC/ms tag) may repeat for
+  halo reads.
+- Measured (15 Dec, M4 Pro 14 cores, other sessions' load 9-24; synthetic 3M templates, 8.0M records, 925 MB
+  level-1 input, 2.2 GB of BAM records; medians of 5, wall s / CPU s / peak RSS MB, the pipe's RSS summed):
+
+  | -@ (sort, markdup), -m | C pipe | port pipe | stage 1 | stage 2 |
+  |---|---|---|---|---|
+  | 4, 4, 128M | 10.64 / 49.6 / 756 | 10.83 / 52.2 / 988 | 10.03 / 48.0 / 902 | 7.45 / 50.0 / 2481 |
+  | 8, 8, 128M | 7.15 / 53.4 / 1367 | 8.00 / 56.9 / 1426 | 7.24 / 51.9 / 1306 | 7.67 / 53.3 / 2319 |
+
+  At 8+8 threads under that load every form is bound by CPU (the same ~50 s, ~35 s of it the output's deflate).
+  Stage 2 at 4+4: partition 2.6 s (spills 2.0), then 4.6 s for sorting the jobs, markdup and the output, whose
+  ordered writer waits on deflate most of the time.
