@@ -355,3 +355,15 @@ pipe's sort dies of SIGPIPE).
   At 8+8 threads under that load every form is bound by CPU (the same ~50 s, ~35 s of it the output's deflate).
   Stage 2 at 4+4: partition 2.6 s (spills 2.0), then 4.6 s for sorting the jobs, markdup and the output, whose
   ordered writer waits on deflate most of the time.
+- With `--output-fmt-option level=1` in markdup's arguments (15 Dec, load 4-11; medians of 5; wall s / CPU s / peak
+  RSS MB; the output byte for byte samtools' in every form):
+
+  | set, -@ sort+markdup, -m 128M | C pipe | port pipe | stage 1 | stage 2 |
+  |---|---|---|---|---|
+  | 8.0M records, 4+4 | 6.05 / 27.9 / 756 | 6.20 / 30.1 / 1001 | 5.69 / 25.7 / 1022 | 4.71 / 26.2 / 2734 |
+  | 8.0M records, 8+8 | 4.97 / 28.5 / 1382 | 5.61 / 31.3 / 1442 | 5.23 / 26.4 / 1327 | 3.64 / 27.9 / 2898 |
+  | 20.0M records (2.3 GB), 4+4 | 16.06 / 74.6 / 972 | 16.51 / 81.3 / 1618 | 15.25 / 70.0 / 1528 | 13.10 / 69.8 / 4305 |
+  | 20.0M records, 8+8 | 12.72 / 75.7 / 1557 | 14.98 / 82.7 / 2295 | 14.00 / 70.9 / 2032 | 9.57 / 72.5 / 4567 |
+
+  Stage 2 on 20M records at 8+8: partition 4.5 s (of which 6 spills 3.1 s), then 5.0 s for the jobs, whose ordered
+  writer is busy only 3.1 s of it; at level 1 the input pass (and its level-1 spills) is the larger part.
