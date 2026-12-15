@@ -77,6 +77,13 @@ bytes the contract compares is ported from the C.
   htslib. noodles-bcf's indexer cannot be used either: it builds every CSI with depth 5, which cannot hold a position
   past 2^29 (findings/noodles-bcf-index-long-contig.md in hts-conformance).
 
+- Output level from the global options (alnout::OutOpts, for view, sort, merge, collate, fixmate, markdup, import):
+  `--output-fmt-option level=N` and `-O FMT,level=N` (hts_opt_add, hts_parse_format) are applied after the file is
+  opened, so they override -l/-1/-u wherever they stand on the command line; the last one wins; level=-1 is the default,
+  10 and above compress as 9 (bgzf_compress maps both to libdeflate 12); the profiles fast/normal/small/archive set 2,
+  default, 10, 12. A bad value prints get_int_kmg's error, an unknown key hts_opt_add's, and the command's usage. SAM
+  output stays text, except that `-O sam` with a level option (and `-O sam.gz`) is BGZF SAM (parse_sam_global_opt);
+  view writes its header for -b (out_mode 'b') even when -O makes the output SAM.
 - Records keep htslib's in-memory layout (`bam1_t`: qname padded to 4, cigar, seq, qual, aux), so the C
   logic (fix-ups, tag removal, formatting) ports line for line; noodles' record types are not used.
 - The header is parsed into a port of htslib's hrecs only where samtools does (@PG, sort order, merge, cat,

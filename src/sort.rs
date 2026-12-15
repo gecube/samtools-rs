@@ -273,7 +273,8 @@ enum OutFmt {
 }
 
 impl Sink {
-    fn open(fnout: &str, fmt: OutFmt, level: Option<u8>, threads: usize) -> Result<Sink, String> {
+    /// `sam_bgzf`: SAM output is BGZF SAM (ga->out.compression, see alnout::OutOpts).
+    fn open(fnout: &str, fmt: OutFmt, level: Option<u8>, threads: usize, sam_bgzf: bool) -> Result<Sink, String> {
         let w = open_out(Some(fnout)).map_err(|e| e.to_string())?;
         let fmt = match fmt {
             OutFmt::Auto if fnout != "-" => {
@@ -288,6 +289,7 @@ impl Sink {
             }
             f => f,
         };
+        let fmt = if fmt == OutFmt::Sam && sam_bgzf { OutFmt::SamGz } else { fmt };
         Ok(match fmt {
             OutFmt::Sam => Sink::Sam(crate::out::TextOut::new(w)),
             OutFmt::SamGz => Sink::SamGz(BgzfOut::new(w, level, threads), Vec::new()),
@@ -364,8 +366,10 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         lo("reference", Required, 1001),
         lo("write-index", No, 1002),
         lo("verbosity", Required, 1003),
+        lo("output-fmt-option", Required, 1004),
     ];
     let usage = || eprintln!("Usage: samtools sort [options...] [in.bam]");
+    let mut oo = crate::alnout::OutOpts::default();
     let p = match getopt_long(args, "l:m:nNo:O:T:@:t:MI:K:uRw:H", &longs) {
         Ok(p) => p,
         Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => {
@@ -423,8 +427,13 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 }
             },
             c if c == b'O' as i32 => {
-                // hts_parse_format: the name up to a ',' (options after it are not supported here).
+                // hts_parse_format: the name up to a ',', then its options (the output level).
+                if oo.output_fmt(&a).is_err() {
+                    usage();
+                    return 1;
+                }
                 let l = a.to_ascii_lowercase();
+                let l = l.split(|&c| c == b',').next().unwrap_or(&[]).to_vec();
                 out_fmt = match l.as_slice() {
                     b"bam" => OutFmt::Bam,
                     b"sam" => OutFmt::Sam,
@@ -444,6 +453,12 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             1001 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
             1003 => {
                 if !crate::hts::parse_verbosity(&a) {
+                    usage();
+                    return 1;
+                }
+            }
+            1004 => {
+                if oo.output_fmt_option(&a).is_err() {
                     usage();
                     return 1;
                 }
@@ -575,7 +590,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         eprintln!("samtools sort: failed to change sort order header");
         return fail(&tmp);
     }
-    let lvl = if level >= 0 { Some(level.min(9) as u8) } else { None };
+    let lvl = oo.level(if level >= 0 { Some(level.min(9) as u8) } else { None });
     let single = tmp.files.is_empty() && runs.len() < 2;
     if !single {
         // bam_sort_core_ext, before bam_merge_simple opens the output (at hts_verbose >= 2).
@@ -583,7 +598,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             eprintln!("[bam_sort_core] merging from {} files and {} in-memory blocks...", tmp.files.len(), runs.len());
         }
     }
-    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads_io) {
+    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads_io, oo.sam_bgzf) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("samtools sort: failed to create \"{fnout}\": {e}");
@@ -989,8 +1004,11 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         lo("reference", Required, 1001),
         lo("write-index", No, 1002),
         lo("verbosity", Required, 1003),
+        lo("output-fmt-option", Required, 1004),
     ];
     let usage = || eprintln!("Usage: samtools merge [options] -o <out.bam> [options] <in1.bam> ... <inN.bam>");
+    let mut oo = crate::alnout::OutOpts::default();
+    let mut out_fmt = OutFmt::Auto;
     if args.len() == 1 {
         usage();
         return 0;
@@ -1055,6 +1073,27 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
                     usage();
                     return 1;
                 }
+            }
+            1004 => {
+                if oo.output_fmt_option(&a).is_err() {
+                    usage();
+                    return 1;
+                }
+            }
+            c if c == b'O' as i32 => {
+                if oo.output_fmt(&a).is_err() {
+                    usage();
+                    return 1;
+                }
+                out_fmt = match oo.fmt.as_deref() {
+                    Some(b"bam") => OutFmt::Bam,
+                    Some(b"sam") => OutFmt::Sam,
+                    Some(b"sam.gz") => OutFmt::SamGz,
+                    _ => {
+                        eprintln!("samtools merge: output format not supported by this port");
+                        return 1;
+                    }
+                };
             }
             _ => {
                 eprintln!("samtools merge: option not supported by this port");
@@ -1179,9 +1218,9 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
             }
         }
     }
-    let lvl = if level >= 0 { Some(level.min(9) as u8) } else { None };
+    let lvl = oo.level(if level >= 0 { Some(level.min(9) as u8) } else { None });
     let threads = if uncomp { 0 } else { nthreads };
-    let mut sink = match Sink::open(&fnout, OutFmt::Auto, lvl, threads) {
+    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads, oo.sam_bgzf) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("samtools merge: failed to create \"{fnout}\": {e}");

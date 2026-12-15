@@ -90,6 +90,8 @@ fn usage_err() -> i32 {
 
 enum Out {
     Sam(TextOut),
+    /// BGZF SAM (-O sam.gz, or -O sam with a level option): each line a unit, as sam_write1 with bgzf_flush_try.
+    SamGz(BgzfOut, Vec<u8>),
     SamPar(ParSam),
     Bam(BgzfOut, Vec<u8>),
     None,
@@ -101,6 +103,12 @@ impl Out {
     fn write(&mut self, h: &Header, b: &mut Record) -> Result<(), ()> {
         match self {
             Out::SamPar(p) => p.push(b),
+            Out::SamGz(w, line) => {
+                line.clear();
+                format1(h, b, line)?;
+                line.push(b'\n');
+                w.write_unit(line).map_err(|_| ())
+            }
             Out::Sam(t) => {
                 format1(h, b, &mut t.buf)?;
                 t.buf.push(b'\n');
@@ -123,6 +131,7 @@ impl Out {
         match self {
             Out::Sam(mut t) => t.flush().is_ok(),
             Out::SamPar(p) => p.finish(),
+            Out::SamGz(w, _) => w.finish().is_ok(),
             Out::Bam(mut w, buf) => {
                 let ok = w.write_bam_records(&buf).is_ok();
                 w.finish().is_ok() && ok
@@ -407,6 +416,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
     let mut is_header_only = false;
     let mut out_format: u8 = 0;
     let mut compress_level: i32 = -1;
+    let mut oo = crate::alnout::OutOpts::default();
     let mut fn_out: Option<String> = None;
     let mut nthreads: usize = 0;
     for (c, arg) in parsed.opts {
@@ -541,15 +551,14 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 }
             },
             c if c == b'O' as i32 => {
-                let f = a.to_ascii_lowercase();
-                out_format = match f.as_slice() {
-                    b"sam" => b's',
-                    b"bam" => b'b',
-                    _ => {
-                        eprintln!("samtools view: output format \"{}\" not supported by this port", String::from_utf8_lossy(&a));
-                        return 1;
-                    }
-                };
+                if oo.output_fmt(&a).is_err() {
+                    return usage_err();
+                }
+                // ga.out.format: it decides the format written; -b (out_format) still decides the header
+                if !matches!(oo.fmt.as_deref(), Some(b"sam" | b"sam.gz" | b"bam")) {
+                    eprintln!("samtools view: output format \"{}\" not supported by this port", String::from_utf8_lossy(&a));
+                    return 1;
+                }
             }
             c if c == longopt(b'?') => {
                 eprintln!("Usage: samtools view [options] <in.bam>|<in.sam>|<in.cram> [region ...]");
@@ -557,6 +566,11 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             }
             1004 => {
                 if !crate::hts::parse_verbosity(&a) {
+                    return usage_err();
+                }
+            }
+            1002 => {
+                if oo.output_fmt_option(&a).is_err() {
                     return usage_err();
                 }
             }
@@ -577,19 +591,28 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             Some(b'b')
         } else if l.ends_with(".sam") {
             Some(b's')
+        } else if l.ends_with(".sam.gz") {
+            Some(b'z')
         } else {
             None
         }
     });
-    let bam_out = if out_format == b'b' {
+    // out_mode[1]: 'b' from -b, else the extension's letter, else 'b' with -1/-u
+    let mode_b = if out_format == b'b' {
         true
-    } else if out_format == b's' {
-        false
     } else if compress_level >= 0 {
-        ext_fmt != Some(b's')
+        ext_fmt.is_none() || ext_fmt == Some(b'b')
     } else {
         ext_fmt == Some(b'b')
     };
+    // the format written: -O's (hts_open_format's fmt), else the mode's
+    let (bam_out, sam_gz) = match oo.fmt.as_deref() {
+        Some(b"bam") => (true, false),
+        Some(_) => (false, oo.sam_bgzf),
+        None => (mode_b, !mode_b && ext_fmt == Some(b'z')),
+    };
+    // sam_hdr_write unless SAM without -h: -b (or a BAM mode), or a -O format other than SAM
+    let hdr_always = mode_b || oo.fmt.as_deref() == Some(b"bam");
 
     let operands = parsed.operands;
     let fn_in = operands.first().map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_else(|| "-".to_string());
@@ -622,9 +645,11 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 return 1;
             }
         };
+        let lvl = oo.level(if compress_level >= 0 { Some(compress_level as u8) } else { None });
         if bam_out {
-            let lvl = if compress_level >= 0 { Some(compress_level as u8) } else { None };
             Out::Bam(BgzfOut::new(w, lvl, nthreads), Vec::with_capacity(1 << 20 | 1 << 16))
+        } else if sam_gz {
+            Out::SamGz(BgzfOut::new(w, lvl, nthreads), Vec::new())
         } else {
             Out::Sam(TextOut::new(w))
         }
@@ -635,7 +660,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         let _ = out.close();
         return 1;
     }
-    if !s.is_count && (is_header || bam_out) {
+    if !s.is_count && (is_header || hdr_always) {
         let ok = match &mut out {
             Out::Sam(t) => {
                 h.write_sam(&mut t.buf);
@@ -644,6 +669,11 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             Out::Bam(w, _) => {
                 let mut b = Vec::new();
                 h.write_bam(&mut b).is_ok() && w.write_all(&b).is_ok() && w.flush_block().is_ok()
+            }
+            Out::SamGz(w, _) => {
+                let mut b = Vec::new();
+                h.write_sam(&mut b);
+                w.write_all(&b).is_ok() && w.flush_block().is_ok()
             }
             Out::SamPar(_) => true,
             Out::None => true,

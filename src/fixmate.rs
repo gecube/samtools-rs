@@ -1,6 +1,6 @@
 //! samtools fixmate (bam_mate.c): mate fields, TLEN, MC/MQ/ms/ct tags and the record sanitizer.
 
-use crate::alnout::{AlnOut, ext_is_bam, global_longs, parse_out_fmt};
+use crate::alnout::{AlnOut, OutOpts, ext_is_bam, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record};
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int};
 use crate::samin::AlnIn;
@@ -406,6 +406,7 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
     let mut uncompressed = false;
     let mut sanitize_flags = FIX_ALL;
     let mut out_fmt: Option<bool> = None;
+    let mut oo = OutOpts::default();
     let mut nthreads = 0usize;
     let mut reference: Option<String> = None;
     for (c, a) in p.opts {
@@ -428,13 +429,23 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             },
-            c if c == b'O' as i32 => match parse_out_fmt(&a) {
-                Some(f) => out_fmt = Some(f),
-                None => {
-                    eprintln!("samtools fixmate: output format not supported by this port");
+            c if c == b'O' as i32 => {
+                if oo.output_fmt(&a).is_err() {
+                    usage();
                     return 1;
                 }
-            },
+                match parse_out_fmt(&a) {
+                    Some(f) => out_fmt = Some(f),
+                    None => {
+                        eprintln!("samtools fixmate: output format not supported by this port");
+                        return 1;
+                    }
+                }
+            }
+            2004 if oo.output_fmt_option(&a).is_err() => {
+                usage();
+                return 1;
+            }
             c if c == b'M' as i32 => {
                 eprintln!("samtools fixmate: -M is not supported by this port");
                 return 1;
@@ -475,7 +486,7 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
     let ext = ext_is_bam(&fn_out);
     let bam = out_fmt.unwrap_or(ext != Some(false));
     let level = if uncompressed && ext.is_none() { Some(0) } else { None };
-    let mut out = match AlnOut::open(&fn_out, bam, level, nthreads) {
+    let mut out = match AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("samtools fixmate: cannot open output file: {e}");

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::alnout::{AlnOut, ext_is_bam, global_longs, parse_out_fmt};
+use crate::alnout::{AlnOut, OutOpts, ext_is_bam, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record, reg2bin};
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo};
 use crate::posixre::Re;
@@ -395,6 +395,7 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
     let mut order_str = 0i64;
     let mut compress_level: i32 = -1;
     let mut out_fmt: Option<bool> = None;
+    let mut oo = OutOpts::default();
     let mut nthreads = 0usize;
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
@@ -439,13 +440,19 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
                 Some(v) => nthreads = v.max(0) as usize,
                 None => return usage(1),
             },
-            c if c == b'O' as i32 => match parse_out_fmt(&a) {
-                Some(f) => out_fmt = Some(f),
-                None => {
-                    eprintln!("samtools import: output format not supported by this port");
-                    return 1;
+            c if c == b'O' as i32 => {
+                if oo.output_fmt(&a).is_err() {
+                    return usage(1);
                 }
-            },
+                match parse_out_fmt(&a) {
+                    Some(f) => out_fmt = Some(f),
+                    None => {
+                        eprintln!("samtools import: output format not supported by this port");
+                        return 1;
+                    }
+                }
+            }
+            2004 if oo.output_fmt_option(&a).is_err() => return usage(1),
             2008 if !crate::hts::parse_verbosity(&a) => return usage(1),
             2001 | 2002 | 2004 | 2005 | 2007 | 2008 => {}
             _ => return usage(1),
@@ -520,7 +527,7 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
     let ext = ext_is_bam(&fn_out);
     let bam = out_fmt.unwrap_or(ext == Some(true));
     let level = if compress_level >= 0 { Some(compress_level as u8) } else { None };
-    let mut out = match AlnOut::open(&fn_out, bam, level, nthreads) {
+    let mut out = match AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{fn_out}: {e}");

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use crate::alnout::{AlnOut, global_longs, parse_out_fmt, split_idx};
+use crate::alnout::{AlnOut, OutOpts, global_longs, parse_out_fmt, split_idx};
 use crate::bam::{Header, Record, aux2i};
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo};
 use crate::out::BgzfOut;
@@ -1169,6 +1169,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     let mut regex_order: Vec<u8> = b"txy".to_vec();
     let mut bc_name = false;
     let mut out_fmt: Option<bool> = None;
+    let mut oo = OutOpts::default();
     let mut nthreads = 0usize;
     let mut reference: Option<String> = None;
     for (c, a) in p.opts {
@@ -1221,13 +1222,19 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
                 Some(v) => nthreads = v.max(0) as usize,
                 None => return usage(),
             },
-            c if c == b'O' as i32 => match parse_out_fmt(&a) {
-                Some(f) => out_fmt = Some(f),
-                None => {
-                    eprintln!("samtools markdup: output format not supported by this port");
-                    return 1;
+            c if c == b'O' as i32 => {
+                if oo.output_fmt(&a).is_err() {
+                    return usage();
                 }
-            },
+                match parse_out_fmt(&a) {
+                    Some(f) => out_fmt = Some(f),
+                    None => {
+                        eprintln!("samtools markdup: output format not supported by this port");
+                        return 1;
+                    }
+                }
+            }
+            2004 if oo.output_fmt_option(&a).is_err() => return usage(),
             2002 | 2005 => {
                 if let Some(r) = crate::alnout::in_reference(c, &a) {
                     reference = Some(r);
@@ -1308,7 +1315,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     let ext = crate::alnout::ext_is_bam(&fn_out);
     let bam = out_fmt.unwrap_or(ext != Some(false));
     let level = if uncompressed { Some(0) } else { None };
-    let mut out = match AlnOut::open(&fn_out, bam, level, nthreads) {
+    let mut out = match AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("samtools markdup: error, failed to open \"{fn_out}\" for output: {e}");

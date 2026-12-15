@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io;
 
-use crate::alnout::{AlnOut, ext_is_bam, global_longs, parse_out_fmt};
+use crate::alnout::{AlnOut, OutOpts, ext_is_bam, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record};
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int};
 use crate::hts::{Bgzf, open_src};
@@ -201,6 +201,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
     let mut output_file: Option<String> = None;
     let mut prefix: Option<String> = None;
     let mut out_fmt: Option<bool> = None;
+    let mut oo = OutOpts::default();
     let mut nthreads = 0usize;
     let mut reference: Option<String> = None;
     let p = match getopt_long(args, "n:l:uOo:@:fr:T:", &longs) {
@@ -223,13 +224,19 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
                 Some(v) => nthreads = v.max(0) as usize,
                 None => return usage(n_files, store),
             },
-            2003 => match parse_out_fmt(&a) {
-                Some(f) => out_fmt = Some(f),
-                None => {
-                    eprintln!("samtools collate: output format not supported by this port");
-                    return 1;
+            2003 => {
+                if oo.output_fmt(&a).is_err() {
+                    return usage(n_files, store);
                 }
-            },
+                match parse_out_fmt(&a) {
+                    Some(f) => out_fmt = Some(f),
+                    None => {
+                        eprintln!("samtools collate: output format not supported by this port");
+                        return 1;
+                    }
+                }
+            }
+            2004 if oo.output_fmt_option(&a).is_err() => return usage(n_files, store),
             2002 | 2005 => {
                 if let Some(r) = crate::alnout::in_reference(c, &a) {
                     reference = Some(r);
@@ -277,7 +284,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
         }
     };
     let fn_in = String::from_utf8_lossy(&ops[0]).into_owned();
-    match bamshuf(&fn_in, n_files as usize, &prefix, clevel, is_stdout, output_file.as_deref(), fast, store, out_fmt, nthreads, no_pg, reference.as_deref()) {
+    match bamshuf(&fn_in, n_files as usize, &prefix, clevel, is_stdout, output_file.as_deref(), fast, store, out_fmt, &oo, nthreads, no_pg, reference.as_deref()) {
         Ok(()) => 0,
         Err(()) => 1,
     }
@@ -294,6 +301,7 @@ fn bamshuf(
     fast: bool,
     store_max: i64,
     out_fmt: Option<bool>,
+    oo: &OutOpts,
     nthreads: usize,
     no_pg: bool,
     reference: Option<&str>,
@@ -322,7 +330,7 @@ fn bamshuf(
     } else {
         ("-".to_string(), out_fmt.unwrap_or(true))
     };
-    let mut fpw = AlnOut::open(&path, bam, Some(level), nthreads).map_err(|e| {
+    let mut fpw = AlnOut::open_opts(&path, bam, Some(level), nthreads, oo).map_err(|e| {
         if is_stdout {
             eprintln!("samtools collate: Cannot open standard output: {e}");
         } else {
