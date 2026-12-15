@@ -7,7 +7,8 @@
 //! an input) slices are decoded ahead on a pool as htslib does it: `cram_next_slice`'s threaded loop reads slices
 //! and dispatches them (`cram_decode_slice_mt`) until the results queue holds more than its qsize or the input queue
 //! is full (the slice is then held as `job_pending`), the workers decode them and convert every record to BAM
-//! (`bulk_cram_to_bam`), and the results come back in order; `cram_drain_rqueue` on a seek.
+//! (`bulk_cram_to_bam`; a single worker only checks that they convert, and the reading thread converts each as it
+//! reads it), and the results come back in order; `cram_drain_rqueue` on a seek.
 
 pub mod arith;
 pub mod bz2;
@@ -616,11 +617,14 @@ impl CramReader {
                 c_next = Some(c);
                 s_next = Some(sl);
             } else if !self.ooc {
+                let mut fresh = false;
                 let mut c = loop {
-                    // empty_container:
+                    // empty_container: a container with slices left to read (a new one counts, even with no
+                    // landmarks, as the C reads on), unless it holds no records.
                     if let Some(c) = &c_next
-                        && c.curr_slice_mt.get() != c.max_slice
+                        && (fresh || c.curr_slice_mt.get() != c.max_slice)
                     {
+                        fresh = false;
                         if c.c.num_records != 0 {
                             break Some(c.clone());
                         }
@@ -674,6 +678,7 @@ impl CramReader {
                     let cr = Rc::new(MtCont { c: cont.c, comp: cont.comp, curr_slice: Cell::new(0), curr_slice_mt: Cell::new(0), max_slice });
                     self.mt.as_mut().unwrap().ctr_mt = Some(cr.clone());
                     c_next = Some(cr);
+                    fresh = true;
                 };
                 let Some(c) = c.take() else { break };
                 let mut sl = slice::read_slice(&mut self.inp, self.major, self.decode_md).ok_or(())?;
