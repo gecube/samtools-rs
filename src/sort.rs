@@ -10,7 +10,7 @@ use crate::bam::{BAM_FREVERSE, Header, Record, skip_aux};
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int, strtol};
 use crate::hts::{Bgzf, open_src};
 use crate::out::{BgzfOut, open_out};
-use crate::view::sam_read1;
+use crate::view::{Rd, sam_read1};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Order {
@@ -259,15 +259,40 @@ fn set_sort_order(h: &mut Header, order: Order) -> Result<(), ()> {
 enum Sink {
     Bam(BgzfOut, Vec<u8>),
     Sam(crate::out::TextOut),
+    /// BGZF-compressed SAM: the header then a flush, each record a unit (sam_write1's bgzf_flush_try).
+    SamGz(BgzfOut, Vec<u8>),
+}
+
+/// The output format: -O (hts_parse_format), else the output name's extension (sam_open_mode), else BAM.
+#[derive(Clone, Copy, PartialEq)]
+enum OutFmt {
+    Auto,
+    Bam,
+    Sam,
+    SamGz,
 }
 
 impl Sink {
-    fn open(fnout: &str, level: Option<u8>, threads: usize) -> Result<Sink, String> {
+    fn open(fnout: &str, fmt: OutFmt, level: Option<u8>, threads: usize) -> Result<Sink, String> {
         let w = open_out(Some(fnout)).map_err(|e| e.to_string())?;
-        if fnout != "-" && fnout.to_ascii_lowercase().ends_with(".sam") {
-            return Ok(Sink::Sam(crate::out::TextOut::new(w)));
-        }
-        Ok(Sink::Bam(BgzfOut::new(w, level, threads), Vec::with_capacity(1 << 20)))
+        let fmt = match fmt {
+            OutFmt::Auto if fnout != "-" => {
+                let l = fnout.to_ascii_lowercase();
+                if l.ends_with(".sam") {
+                    OutFmt::Sam
+                } else if l.ends_with(".sam.gz") {
+                    OutFmt::SamGz
+                } else {
+                    OutFmt::Bam
+                }
+            }
+            f => f,
+        };
+        Ok(match fmt {
+            OutFmt::Sam => Sink::Sam(crate::out::TextOut::new(w)),
+            OutFmt::SamGz => Sink::SamGz(BgzfOut::new(w, level, threads), Vec::new()),
+            _ => Sink::Bam(BgzfOut::new(w, level, threads), Vec::with_capacity(1 << 20)),
+        })
     }
 
     fn header(&mut self, h: &Header) -> Result<(), ()> {
@@ -281,6 +306,12 @@ impl Sink {
             Sink::Sam(t) => {
                 h.write_sam(&mut t.buf);
                 Ok(())
+            }
+            Sink::SamGz(w, _) => {
+                let mut b = Vec::new();
+                h.write_sam(&mut b);
+                w.write_all(&b).map_err(|_| ())?;
+                w.flush_block().map_err(|_| ())
             }
         }
     }
@@ -302,6 +333,12 @@ impl Sink {
                 t.buf.push(b'\n');
                 t.maybe_flush().map_err(|_| ())
             }
+            Sink::SamGz(w, line) => {
+                line.clear();
+                crate::samfmt::format1(h, b, line)?;
+                line.push(b'\n');
+                w.write_unit(line).map_err(|_| ())
+            }
         }
     }
 
@@ -312,6 +349,7 @@ impl Sink {
                 w.finish().map_err(|_| ())
             }
             Sink::Sam(mut t) => t.flush().map_err(|_| ()),
+            Sink::SamGz(w, _) => w.finish().map_err(|_| ()),
         }
     }
 }
@@ -344,6 +382,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let mut nthreads = 0usize;
     let mut tmp_prefix: Option<String> = None;
     let mut reference: Option<String> = None;
+    let mut out_fmt = OutFmt::Auto;
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         match c {
@@ -384,10 +423,23 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 }
             },
             c if c == b'O' as i32 => {
-                if !a.eq_ignore_ascii_case(b"bam") {
-                    eprintln!("samtools sort: output format not supported by this port");
-                    return 1;
-                }
+                // hts_parse_format: the name up to a ',' (options after it are not supported here).
+                let l = a.to_ascii_lowercase();
+                out_fmt = match l.as_slice() {
+                    b"bam" => OutFmt::Bam,
+                    b"sam" => OutFmt::Sam,
+                    b"sam.gz" => OutFmt::SamGz,
+                    _ => {
+                        let name = l.split(|&c| c == b',').next().unwrap_or(&[]);
+                        let known = [&b"sam"[..], b"sam.gz", b"bam", b"cram", b"vcf", b"bcf", b"fastq", b"fq", b"fastq.gz", b"fq.gz", b"fasta", b"fa", b"fasta.gz", b"fa.gz"];
+                        if known.contains(&name) {
+                            eprintln!("samtools sort: output format not supported by this port");
+                        } else {
+                            usage();
+                        }
+                        return 1;
+                    }
+                };
             }
             1001 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
             _ => {
@@ -518,7 +570,14 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         return fail(&tmp);
     }
     let lvl = if level >= 0 { Some(level.min(9) as u8) } else { None };
-    let mut sink = match Sink::open(&fnout, lvl, threads_io) {
+    let single = tmp.files.is_empty() && runs.len() < 2;
+    if !single {
+        // bam_sort_core_ext, before bam_merge_simple opens the output (at hts_verbose >= 2).
+        if crate::hts::log_level() >= 2 {
+            eprintln!("[bam_sort_core] merging from {} files and {} in-memory blocks...", tmp.files.len(), runs.len());
+        }
+    }
+    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads_io) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("samtools sort: failed to create \"{fnout}\": {e}");
@@ -533,7 +592,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         eprintln!("samtools sort: failed to write header to \"{fnout}\"");
         return fail(&tmp);
     }
-    let r = if tmp.files.is_empty() && runs.len() < 2 {
+    let r = if single {
         // write_buffer: a single block in memory.
         let mut r = Ok(());
         for &i in runs.first().map(|v| v.as_slice()).unwrap_or(&[]) {
@@ -1029,7 +1088,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     let mut trans = Vec::with_capacity(n);
     let mut resetorder = false;
     for f in &operands {
-        let mut src = match open_src(f) {
+        let (kind, compressed, mut src) = match crate::textin::open_detect(f) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("samtools merge: fail to open \"{f}\": {e}");
@@ -1042,10 +1101,16 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         }
         // samtools decompresses merge inputs on the calling thread; with -@ the port also reads them
         // with the multithreaded reader (same records, faster).
-        let mut rd = Bgzf::new(src, if uncomp { 0 } else { nthreads });
-        let mut hin = match Header::read(&mut rd) {
-            Ok(h) => h,
-            Err(_) => {
+        let th = if uncomp { 0 } else { nthreads };
+        let hin = if kind == crate::textin::Kind::Sam {
+            crate::samin::SamIn::with_threads(src, compressed, th).ok().and_then(|mut s| s.read_header().ok().map(|h| (h, Rd::Sam(s))))
+        } else {
+            let mut rd = Bgzf::new(src, th);
+            Header::read(&mut rd).ok().map(|h| (h, Rd::Bam(rd)))
+        };
+        let (mut hin, rd) = match hin {
+            Some(h) => h,
+            None => {
                 eprintln!("samtools merge: failed to read header from \"{f}\"");
                 return 1;
             }
@@ -1088,7 +1153,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     let mut hidx: Vec<u64> = vec![0; n];
     for i in 0..n {
         let mut b = Record::default();
-        match sam_read1(&mut readers[i], &hdrs[i], &mut b) {
+        match readers[i].read(&hdrs[i], &mut b) {
             Ok(true) => {
                 bam_translate(&mut b, &mut trans[i]);
                 hidx[i] = idx;
@@ -1104,7 +1169,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     }
     let lvl = if level >= 0 { Some(level.min(9) as u8) } else { None };
     let threads = if uncomp { 0 } else { nthreads };
-    let mut sink = match Sink::open(&fnout, lvl, threads) {
+    let mut sink = match Sink::open(&fnout, OutFmt::Auto, lvl, threads) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("samtools merge: failed to create \"{fnout}\": {e}");
@@ -1140,7 +1205,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
             let _ = sink.close();
             return 1;
         }
-        match sam_read1(&mut readers[i], &hdrs[i], b) {
+        match readers[i].read(&hdrs[i], b) {
             Ok(true) => {
                 bam_translate(b, &mut trans[i]);
                 hidx[i] = idx;

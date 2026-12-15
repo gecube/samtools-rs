@@ -15,8 +15,58 @@ pub enum AlnIn {
     Unreadable,
 }
 
+/// The text under a SAM reader: plain or gzip through Lines, BGZF through Bgzf (virtual offsets for an index).
+enum Text {
+    Lines(Lines),
+    Bgzf(Bgzf),
+}
+
+impl Text {
+    fn getline(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
+        match self {
+            Text::Lines(l) => l.getline(line),
+            Text::Bgzf(b) => b.getline(line),
+        }
+    }
+
+    fn peek_byte(&mut self) -> io::Result<Option<u8>> {
+        match self {
+            Text::Lines(l) => l.peek_byte(),
+            Text::Bgzf(b) => b.peek_byte(),
+        }
+    }
+
+    /// bgzf_read / hread: fills `buf` unless the data ends first.
+    fn read_full(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Text::Lines(l) => l.read_full(buf),
+            Text::Bgzf(b) => b.read_full(buf),
+        }
+    }
+}
+
+/// htslib's SAM_NBYTES: the text a multithreaded SAM reader hands a parse worker at a time.
+const SAM_NBYTES: usize = 240000;
+
+/// What sam_set_threads (any -@ on a SAM input) changes: after the first record line, the text is cut into
+/// chunks of SAM_NBYTES ending at a line end (sam_dispatcher_read) and each chunk is parsed whole
+/// (sam_parse_worker). A line that does not parse loses its whole chunk, with no "Parse error at line"
+/// warning, and closing the file then fails with -EIO (check_sam_close's "error closing ...: -5").
+struct Mt {
+    frag: Vec<u8>,
+    recs: std::collections::VecDeque<Record>,
+    eof: bool,
+    /// fd->errcode
+    failed: bool,
+}
+
 pub struct SamIn {
-    lines: Lines,
+    lines: Text,
+    lineno: u64,
+    /// For BGZF: the virtual offset of the first line after the header (htslib's bgzf_tell after sam_hdr_read,
+    /// which only peeks at that line).
+    pub first_off: u64,
+    mt: Option<Mt>,
     /// A record line read while looking for the end of the header.
     pending: Option<Vec<u8>>,
     line: Vec<u8>,
@@ -57,7 +107,7 @@ impl AlnIn {
                 }
                 Ok(AlnIn::Cram(Box::new(c)))
             }
-            Kind::Sam => Ok(AlnIn::Sam(SamIn { lines: text_reader(src, compressed).map_err(OpenErr::Io)?, pending: None, line: Vec::new() })),
+            Kind::Sam => Ok(AlnIn::Sam(SamIn::with_threads(src, compressed, threads).map_err(OpenErr::Io)?)),
             _ => Ok(AlnIn::Unreadable),
         }
     }
@@ -92,38 +142,174 @@ impl AlnIn {
 }
 
 impl SamIn {
-    fn read_header(&mut self) -> Result<Header, ()> {
+    /// A SAM text reader on a source detected as SAM (`compressed`: gzip or BGZF); a BGZF one is decompressed on
+    /// `threads` extra threads, and any `threads` makes the parsing multithreaded (sam_set_threads; see Mt).
+    pub fn with_threads(mut src: crate::hts::Src, compressed: bool, threads: usize) -> io::Result<SamIn> {
+        let h = src.peek(18)?;
+        let bgzf = compressed && h.len() >= 18 && h[3] & 4 != 0 && &h[12..16] == b"BC\x02\x00";
+        let lines = if bgzf { Text::Bgzf(Bgzf::new(src, threads)) } else { Text::Lines(text_reader(src, compressed)?) };
+        let mt = (threads > 0).then(|| Mt { frag: Vec::new(), recs: Default::default(), eof: false, failed: false });
+        Ok(SamIn { lines, lineno: 0, first_off: 0, mt, pending: None, line: Vec::new() })
+    }
+
+    /// bgzf_seek to a line start (an index query); only for BGZF.
+    pub fn seek(&mut self, off: u64) -> io::Result<()> {
+        self.pending = None;
+        // sam_read1_sam: no multithreaded parsing after a seek.
+        self.mt = None;
+        match &mut self.lines {
+            Text::Bgzf(b) => b.seek(off),
+            Text::Lines(_) => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        }
+    }
+
+    /// The BGZF reader under a BGZF-compressed SAM (for bgzf_tell and seeks).
+    pub fn bgzf(&mut self) -> Option<&mut Bgzf> {
+        match &mut self.lines {
+            Text::Bgzf(b) => Some(b),
+            Text::Lines(_) => None,
+        }
+    }
+
+    /// sam_hdr_build_from_sam_file: '@' lines while the next byte (bgzf_peek / hpeek) is '@'. A first line that
+    /// is not one (no header) has been read already: it is parsed as the first record, without the "Parse error"
+    /// warning (sam_read1_sam's fp->line).
+    pub fn read_header(&mut self) -> Result<Header, ()> {
         let mut text = Vec::new();
-        let mut any = false;
         loop {
             match self.lines.getline(&mut self.line) {
-                Ok(true) => any = true,
+                Ok(true) => self.lineno += 1,
                 Ok(false) => {
-                    if !any {
+                    if self.lineno == 0 {
                         return Err(());
                     }
                     break;
                 }
                 Err(_) => return Err(()),
             }
-            if self.line.first() == Some(&b'@') {
-                text.extend_from_slice(&self.line);
-                text.push(b'\n');
-            } else {
+            if self.line.first() != Some(&b'@') {
                 self.pending = Some(std::mem::take(&mut self.line));
                 break;
             }
+            text.extend_from_slice(&self.line);
+            text.push(b'\n');
+            match self.lines.peek_byte() {
+                Ok(Some(b'@')) => {}
+                Ok(_) => break,
+                Err(_) => return Err(()),
+            }
+        }
+        if let Text::Bgzf(b) = &self.lines {
+            self.first_off = b.tell();
         }
         crate::catrh::sam_text_header(&text)
     }
 
-    fn read(&mut self, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
+    /// hts_close's answer for the input: Err(-errcode) after a multithreaded parse failure.
+    pub fn close_status(&self) -> Result<(), i32> {
+        match &self.mt {
+            Some(m) if m.failed => Err(-5),
+            _ => Ok(()),
+        }
+    }
+
+    /// The next chunk of records of a multithreaded reader; Ok(false) at the end, Err when it does not parse.
+    fn mt_fill(&mut self, h: &Header) -> Result<bool, ReadErr> {
+        let m = self.mt.as_mut().unwrap();
+        loop {
+            if m.failed {
+                return Err(ReadErr::Invalid);
+            }
+            if m.eof {
+                return Ok(false);
+            }
+            let mut data = std::mem::take(&mut m.frag);
+            let mut alloc = SAM_NBYTES.max(data.len() + SAM_NBYTES / 2);
+            let full;
+            loop {
+                let start = data.len();
+                data.resize(alloc, 0);
+                let n = match self.lines.read_full(&mut data[start..]) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        m.failed = true;
+                        return Err(ReadErr::Io);
+                    }
+                };
+                data.truncate(start + n);
+                if n == 0 {
+                    // EOF (a fragment carried over is dropped, as sam_dispatcher_read does).
+                    m.eof = true;
+                    return Ok(false);
+                }
+                if data.len() == alloc {
+                    match data[1..].iter().rposition(|&c| c == b'\n') {
+                        None => {
+                            alloc *= 2;
+                            continue;
+                        }
+                        Some(p) => {
+                            m.frag = data[p + 2..].to_vec();
+                            data.truncate(p + 2);
+                            full = true;
+                        }
+                    }
+                } else {
+                    full = false;
+                }
+                break;
+            }
+            if !full {
+                m.eof = true;
+            }
+            // sam_parse_worker
+            let mut cp = 0;
+            while cp < data.len() {
+                let (line_end, next) = match data[cp..].iter().position(|&c| c == b'\n') {
+                    Some(p) => {
+                        let mut e = cp + p;
+                        if e > cp && data[e - 1] == b'\r' {
+                            e -= 1;
+                        }
+                        (e, cp + p + 1)
+                    }
+                    None => (data.len(), data.len()),
+                };
+                let mut r = Record::default();
+                if sam_parse1(&data[cp..line_end], h, &mut r).is_err() {
+                    m.failed = true;
+                    m.recs.clear();
+                    return Err(ReadErr::Invalid);
+                }
+                m.recs.push_back(r);
+                cp = next;
+            }
+            if !m.recs.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+
+    pub fn read(&mut self, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
+        if let Some(l) = self.pending.take() {
+            // The first line after the header, parsed as read (no warning).
+            let r = sam_parse1(&l, h, b);
+            self.line = l;
+            return r.map(|_| true).map_err(|_| ReadErr::Invalid);
+        }
+        if self.mt.is_some() {
+            if self.mt.as_ref().unwrap().recs.is_empty() && !self.mt_fill(h)? {
+                return Ok(false);
+            }
+            *b = self.mt.as_mut().unwrap().recs.pop_front().unwrap();
+            return Ok(true);
+        }
         let line = match self.pending.take() {
             Some(l) => l,
             None => {
                 let mut l = std::mem::take(&mut self.line);
                 match self.lines.getline(&mut l) {
-                    Ok(true) => {}
+                    Ok(true) => self.lineno += 1,
                     Ok(false) => {
                         self.line = l;
                         return Ok(false);
@@ -138,7 +324,7 @@ impl SamIn {
         match r {
             Ok(()) => Ok(true),
             Err(()) => {
-                eprintln!("[W::sam_read1_sam] Parse error at line {}", self.lines.lineno);
+                eprintln!("[W::sam_read1_sam] Parse error at line {}", self.lineno);
                 Err(ReadErr::Invalid)
             }
         }

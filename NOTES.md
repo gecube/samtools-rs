@@ -187,6 +187,21 @@ bytes the contract compares is ported from the C.
   1.39.
 - CRAM input: view, index, idxstats, flagstat, quickcheck, sort, collate, fastq/fasta, fixmate, markdup and
   bcftools mpileup/mpileup-call; merge, cat and reheader still take BAM only.
+- SAM input (plain, gzip, BGZF) everywhere samtools reads it: view (regions too, from a .bai on BGZF SAM), index
+  (BAI on BGZF SAM; offsets into the compressed text), idxstats, flagstat, quickcheck (FASTQ/FASTA count as sequence
+  data with no targets, as in htslib), sort, merge, bcftools mpileup, and collate/fixmate/fastq/markdup as before. One
+  reader (samin::SamIn) for all, detected from the content as hts_open does (textin::open_detect). Its htslib details:
+  the header is read by peeking at the next line's first byte (sam_hdr_build_from_sam_file), so the first record is
+  read normally, except in a file without a header, where it is parsed without the "Parse error at line" warning;
+  BGZF SAM is read through hts::Bgzf (getline, peek, tell, seek), plain and gzip through textin::Lines. Any `-@` on a
+  SAM input switches to htslib's multithreaded SAM reading: text cut into 240000-byte chunks at line ends
+  (sam_dispatcher_read), a chunk that does not parse lost whole with no warning, and view's input close then fails
+  ("error closing ...: -5"). htslib's index of BGZF SAM with `-@` has random offsets (the threaded reader runs ahead of
+  bgzf_tell); the port's is the single-threaded one.
+- sort writes SAM (`-O sam`, `-o x.sam`) and BGZF SAM (`-O sam.gz`, `-o x.sam.gz`): the header and a flush, then each
+  record a unit (sam_write1's bgzf_flush_try); other `-O` formats htslib knows exit 1 "not supported", unknown ones
+  give the usage. It prints `[bam_sort_core] merging from N files and M in-memory blocks...` when the output is
+  merged (temporary files, or more than one in-memory block: `-@`).
 - Not supported: CRAM output, plain gzip or uncompressed BAM input, `--write-index`, sort by tag,
   minhash or template-coordinate, merge `-R/-L/-b/-h/-r`, cat's CRAM options, reheader `-c`, faidx `-o` with regions
   and FASTQ mode, and the view filters outside the contract (`-L`, `-r/-R`, `-d/-D`, `-s`, `-P`, `-p`, `-U`, `-M`,

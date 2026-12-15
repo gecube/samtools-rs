@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::bam::{Header, ReadErr, Record, skip_aux};
 use crate::expr::Filter;
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, longopt, parse_int};
-use crate::hts::{Bgzf, open_src};
+use crate::hts::Bgzf;
 use crate::index::Index;
 use crate::out::{BgzfOut, TextOut, open_out};
 use crate::parsam::ParSam;
@@ -254,10 +254,11 @@ fn process_one(s: &mut Settings, h: &mut Header, b: &mut Record, out: &mut Out) 
     Ok(())
 }
 
-/// The input: BAM through BGZF, or CRAM.
+/// The input: BAM through BGZF, CRAM, or SAM text (plain, gzip or BGZF).
 pub enum Rd {
     Bam(Bgzf),
     Cram(Box<crate::cram::CramReader>),
+    Sam(crate::samin::SamIn),
 }
 
 impl Rd {
@@ -267,6 +268,25 @@ impl Rd {
         match self {
             Rd::Bam(r) => sam_read1(r, h, b),
             Rd::Cram(c) => c.read(b),
+            Rd::Sam(s) => s.read(h, b),
+        }
+    }
+
+    /// bgzf_seek for an index query (BAM, or BGZF-compressed SAM).
+    pub fn seek(&mut self, off: u64) -> std::io::Result<()> {
+        match self {
+            Rd::Bam(r) => r.seek(off),
+            Rd::Sam(s) => s.seek(off),
+            Rd::Cram(_) => Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+        }
+    }
+
+    /// bgzf_tell (BAM, or BGZF-compressed SAM).
+    pub fn tell(&mut self) -> u64 {
+        match self {
+            Rd::Bam(r) => r.tell(),
+            Rd::Sam(s) => s.bgzf().map(|b| b.tell()).unwrap_or(0),
+            Rd::Cram(_) => 0,
         }
     }
 
@@ -281,7 +301,13 @@ impl Rd {
 /// Opens an alignment file as BAM or CRAM (sam_open + sam_hdr_read), with a CRAM's reference when given. `Err`
 /// carries what failed: 0 open, 1 header, 2 reference.
 pub fn open_bam_or_cram(path: &str, threads: usize, reference: Option<&str>) -> Result<(Rd, Header), (i32, String)> {
-    let mut src = open_src(path).map_err(|e| (0, e.to_string()))?;
+    let (kind, compressed, src) = crate::textin::open_detect(path).map_err(|e| (0, e.to_string()))?;
+    if kind == crate::textin::Kind::Sam {
+        let mut s = crate::samin::SamIn::with_threads(src, compressed, threads).map_err(|e| (0, e.to_string()))?;
+        let h = s.read_header().map_err(|_| (1, String::new()))?;
+        return Ok((Rd::Sam(s), h));
+    }
+    let mut src = src;
     let cram = src.peek(6).map(crate::cram::is_cram).unwrap_or(false);
     if cram {
         let mut c = crate::cram::CramReader::open(src, path).map_err(|_| (0, "Exec format error".to_string()))?;
@@ -676,7 +702,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 }
             }
         } else {
-            let idx = if fn_in == "-" { None } else { Index::load_for(&fn_in) };
+            let idx = Index::load_for_logged(&fn_in);
             match idx {
                 None => {
                     eprintln!("samtools view: Random alignment retrieval only works for indexed SAM.gz, BAM or CRAM files.");
@@ -692,8 +718,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                             );
                             continue;
                         };
-                        let Rd::Bam(bz) = &mut rd else { unreachable!() };
-                        if region_view(&mut s, &mut h, bz, it, &mut b, &mut out).is_err() {
+                        if region_view(&mut s, &mut h, &mut rd, it, &mut b, &mut out).is_err() {
                             ret = 1;
                             break;
                         }
@@ -715,6 +740,13 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         if w.write_all(line.as_bytes()).is_err() {
             ret = 1;
         }
+    }
+    // check_sam_close on the input.
+    if let Rd::Sam(si) = &rd
+        && let Err(r) = si.close_status()
+    {
+        eprintln!("samtools view: error closing \"{fn_in}\": {r}");
+        ret = 1;
     }
     ret
 }
@@ -791,7 +823,7 @@ fn cram_region_view(s: &mut Settings, h: &mut Header, c: &mut crate::cram::CramR
 }
 
 /// multi_region_view over one hts_itr_t (hts_itr_next).
-fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Bgzf, it: Iter, b: &mut Record, out: &mut Out) -> Result<(), ()> {
+fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, it: Iter, b: &mut Record, out: &mut Out) -> Result<(), ()> {
     let fail = |tid: i32| {
         eprintln!("samtools view: retrieval of region #{tid} failed");
     };
@@ -803,7 +835,7 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Bgzf, it: Iter, b: &mu
                 return Err(());
             }
             loop {
-                match sam_read1(rd, h, b) {
+                match rd.read(h, b) {
                     Ok(true) => match process_one(s, h, b, out) {
                         Ok(()) => {}
                         Err(Stop::Write) => return Err(()),
@@ -833,7 +865,7 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Bgzf, it: Iter, b: &mu
                     }
                     i += 1;
                 }
-                match sam_read1(rd, h, b) {
+                match rd.read(h, b) {
                     Ok(true) => {
                         curr_off = rd.tell();
                         let (rtid, rbeg) = (b.tid, b.pos);

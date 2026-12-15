@@ -11,7 +11,6 @@ use super::io::Writer;
 use super::plp::{CD_INDEL, CD_REALN, CD_SOFT_CLIP, Feeder, Mplp, Node, Pileup1, cd_sample};
 use super::rec::{BT_CHAR, BT_NULL, Record as VRec, enc_int1, enc_size, enc_vchar, enc_vfloat, enc_vint};
 use crate::bam::{BAM_FDUP, BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FQCFAIL, BAM_FSECONDARY, BAM_FUNMAP, Header, Record};
-use crate::hts::Bgzf;
 use crate::view::Rd;
 use crate::index::Index;
 use std::collections::HashMap;
@@ -566,8 +565,8 @@ struct InFile {
     idx: Option<Index>,
 }
 
-fn read1(rd: &mut Bgzf, h: &Header, b: &mut Record) -> i32 {
-    match crate::view::sam_read1(rd, h, b) {
+fn read1(rd: &mut Rd, h: &Header, b: &mut Record) -> i32 {
+    match rd.read(h, b) {
         Ok(true) => 0,
         Ok(false) => -1,
         Err(_) => -2,
@@ -578,7 +577,7 @@ impl InFile {
     /// sam_itr_next / sam_read1
     fn next(&mut self, h: &Header, b: &mut Record) -> i32 {
         let rd = match &mut self.rd {
-            Rd::Bam(r) => r,
+            Rd::Bam(_) | Rd::Sam(_) => &mut self.rd,
             Rd::Cram(c) => {
                 if matches!(self.it, Some(ItState::Finished)) {
                     return -1;
@@ -1573,7 +1572,7 @@ fn run(
                         Err(code) => return code,
                     }
                 } else {
-                    let Some(idx) = Index::load_for(&fname) else {
+                    let Some(idx) = Index::load_for_logged(&fname) else {
                         eprintln!("[mpileup] fail to load index for {fname}");
                         return 1;
                     };

@@ -22,6 +22,11 @@ pub fn set_log_level(level: i32) {
     HTS_VERBOSE.store(level, Ordering::Relaxed);
 }
 
+/// hts_get_log_level.
+pub fn log_level() -> i32 {
+    HTS_VERBOSE.load(Ordering::Relaxed)
+}
+
 /// hts_log_warning: "[W::FUNC] MSG" on stderr, at the default log level.
 pub fn hts_log_warning(func: &str, msg: &str) {
     if HTS_VERBOSE.load(Ordering::Relaxed) >= 3 {
@@ -293,6 +298,82 @@ impl Bgzf {
         }
     }
 
+    /// The end of the data, as bgzf_read_block sees it.
+    fn at_end(&mut self) -> io::Result<()> {
+        // findings/noodles-bgzf-truncated-header-eof.md: noodles-bgzf reports a block
+        // header cut short by EOF as a clean EOF; htslib fails ("Failed to read BGZF
+        // header"). Bytes consumed past the last whole block mean such a stub.
+        if self.src_pos.load(Ordering::Relaxed) > self.block_end() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated BGZF block header"));
+        }
+        // bgzf_read_block at the end of the data: the last block was not empty, so there was no EOF
+        // block. Reported once, and not when bgzf_check_EOF found it missing already: in practice on a
+        // stream that cannot seek (a pipe), where the check could not look.
+        if !self.no_eof_block && self.src_tail.load(Ordering::Relaxed) != 0 {
+            self.no_eof_block = true;
+            hts_log_warning("bgzf_read_block", "EOF marker is absent. The input may be truncated");
+        }
+        Ok(())
+    }
+
+    /// bgzf_peek: the next byte without consuming it; None at the end of the data.
+    pub fn peek_byte(&mut self) -> io::Result<Option<u8>> {
+        use std::io::BufRead;
+        let buf = match &mut self.rd {
+            Rd::St(r) => r.fill_buf()?,
+            Rd::Mt(r) => r.fill_buf()?,
+        };
+        Ok(buf.first().copied())
+    }
+
+    /// bgzf_getline with '\n': a line without its '\n' (and a '\r' before it). Ok(false) at the end of the data.
+    /// tell() after it is the virtual offset of the next line, as for sam_index.
+    pub fn getline(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
+        use std::io::BufRead;
+        line.clear();
+        let mut any = false;
+        loop {
+            let buf = match &mut self.rd {
+                Rd::St(r) => r.fill_buf(),
+                Rd::Mt(r) => r.fill_buf(),
+            };
+            let buf = match buf {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
+                self.at_end()?;
+                if !any {
+                    return Ok(false);
+                }
+                break;
+            }
+            any = true;
+            let (n, done) = match buf.iter().position(|&c| c == b'\n') {
+                Some(p) => {
+                    line.extend_from_slice(&buf[..p]);
+                    (p + 1, true)
+                }
+                None => {
+                    line.extend_from_slice(buf);
+                    (buf.len(), false)
+                }
+            };
+            match &mut self.rd {
+                Rd::St(r) => r.consume(n),
+                Rd::Mt(r) => r.consume(n),
+            }
+            if done {
+                break;
+            }
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        Ok(true)
+    }
+
     /// Reads exactly buf.len() bytes, or fewer at EOF; returns the count. Errors are I/O or
     /// decompression failures.
     #[inline]
@@ -305,19 +386,7 @@ impl Bgzf {
             };
             match r {
                 Ok(0) => {
-                    // findings/noodles-bgzf-truncated-header-eof.md: noodles-bgzf reports a block
-                    // header cut short by EOF as a clean EOF; htslib fails ("Failed to read BGZF
-                    // header"). Bytes consumed past the last whole block mean such a stub.
-                    if self.src_pos.load(Ordering::Relaxed) > self.block_end() {
-                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated BGZF block header"));
-                    }
-                    // bgzf_read_block at the end of the data: the last block was not empty, so there was no EOF
-                    // block. Reported once, and not when bgzf_check_EOF found it missing already: in practice on a
-                    // stream that cannot seek (a pipe), where the check could not look.
-                    if !self.no_eof_block && self.src_tail.load(Ordering::Relaxed) != 0 {
-                        self.no_eof_block = true;
-                        hts_log_warning("bgzf_read_block", "EOF marker is absent. The input may be truncated");
-                    }
+                    self.at_end()?;
                     break;
                 }
                 Ok(k) => n += k,

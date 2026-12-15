@@ -59,12 +59,21 @@ pub fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
         lines.push(line);
     }
     let mut parsed = Vec::new();
-    for mut line in lines {
+    let loud = crate::hts::log_level() >= 1;
+    for (lno, mut line) in lines.into_iter().enumerate() {
         if line.first() != Some(&b'@') {
             break;
         }
         if line.len() < 3 || !line[1].is_ascii_alphabetic() || !line[2].is_ascii_alphabetic() {
-            eprintln!("[E::sam_hdr_build_from_sam_file] Header line does not have a two character key");
+            // sam_hrecs_error: the line quoted up to MAX_ERROR_QUOTE (320) bytes.
+            if loud {
+                let q = &line[..line.len().min(320)];
+                eprintln!(
+                    "[E::sam_hrecs_error] Header line does not have a two character key at line {}: \"{}\"",
+                    lno + 1,
+                    String::from_utf8_lossy(q)
+                );
+            }
             return Err(());
         }
         if line.len() == 3 && &line[..3] == b"@CO" {
@@ -74,7 +83,10 @@ pub fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
             && line[3] == b'\t'
             && matches!(&line[1..3], b"HD" | b"SQ" | b"RG" | b"PG" | b"CO");
         if !valid {
-            eprintln!("[E::sam_hdr_build_from_sam_file] Invalid header line: must start with @HD/@SQ/@RG/@PG/@CO");
+            if loud {
+                eprintln!("[E::sam_hdr_build_from_sam_file] Invalid header line: must start with @HD/@SQ/@RG/@PG/@CO");
+                warn_if_known_stderr(&line);
+            }
             return Err(());
         }
         parsed.push(line.clone());
@@ -94,6 +106,22 @@ pub fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
     h.rebuild_target_arrays();
     let _ = parsed;
     Ok(h)
+}
+
+/// htslib's warn_if_known_stderr: an aligner's progress messages captured as the header.
+fn warn_if_known_stderr(line: &[u8]) {
+    let has = |n: &[u8]| line.windows(n.len()).any(|w| w == n);
+    let (tool, hint) = if has(b"M::bwa_idx_load_from_disk") {
+        ("bwa", "Use `bwa mem -o file.sam ...` or `bwa sampe -f file.sam ...` instead of `bwa ... > file.sam`")
+    } else if has(b"M::mem_pestat") {
+        ("bwa", "Use `bwa mem -o file.sam ...` instead of `bwa mem ... > file.sam`")
+    } else if has(b"loaded/built the index") {
+        ("minimap2", "Use `minimap2 -o file.sam ...` instead of `minimap2 ... > file.sam`")
+    } else {
+        return;
+    };
+    crate::hts::hts_log_warning("known_stderr", &format!("SAM file corrupted by embedded {tool} error/log message"));
+    crate::hts::hts_log_warning("known_stderr", hint);
 }
 
 pub fn cat_main(args: &[Vec<u8>]) -> i32 {

@@ -8,7 +8,8 @@ use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int};
 use crate::hts::{Bgzf, Compression, Format, check_eof_path, detect_path, open_src};
 use crate::index::{IdxBuilder, Index, PushErr};
 use crate::out::open_out;
-use crate::view::{Rd, open_bam_or_cram, sam_read1};
+use crate::textin::Kind;
+use crate::view::{Rd, open_bam_or_cram};
 
 fn arg_str(v: &[u8]) -> String {
     String::from_utf8_lossy(v).into_owned()
@@ -299,13 +300,18 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
     };
     let rd = match rd0 {
         Rd::Bam(r) => r,
-        Rd::Cram(mut c) => {
+        rd0 => {
             // Not BAM: straight to slow_idxstats on the open file (with hts_set_threads's decoding threads).
-            if nthreads > 0 {
-                c.set_threads(nthreads, crate::cram::qsize_nthreads(nthreads));
-            }
-            c.set_required_fields(crate::cram::SAM_RNAME | crate::cram::SAM_FLAG);
-            let mut rd = Rd::Cram(c);
+            let mut rd = match rd0 {
+                Rd::Cram(mut c) => {
+                    if nthreads > 0 {
+                        c.set_threads(nthreads, crate::cram::qsize_nthreads(nthreads));
+                    }
+                    c.set_required_fields(crate::cram::SAM_RNAME | crate::cram::SAM_FLAG);
+                    Rd::Cram(c)
+                }
+                rd0 => rd0,
+            };
             return match slow_idxstats(&mut rd, &h) {
                 Some(o) => {
                     let mut w = open_out(None).unwrap();
@@ -318,7 +324,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
             };
         }
     };
-    let idx = if has_index_file { Index::load(&arg_str(&p.operands[1])) } else { Index::load_for(&fname) };
+    let idx = if has_index_file { Index::load(&arg_str(&p.operands[1])) } else { Index::load_for_logged(&fname) };
     let mut o: Vec<u8> = Vec::new();
     match idx {
         Some(idx) => {
@@ -498,6 +504,7 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
                 -2 => eprintln!("samtools index: failed to open \"{f}\""),
                 -3 => eprintln!("samtools index: \"{f}\" is in a format that cannot be usefully indexed"),
                 -4 => eprintln!("samtools index: failed to create or write index"),
+                -5 => eprintln!("samtools index: failed to create index for \"{f}\": No such file or directory"),
                 _ => eprintln!("samtools index: failed to create index for \"{f}\""),
             }
             return 1;
@@ -534,32 +541,52 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
         Ok(x) => x,
         Err(_) => return -2,
     };
-    if fmt != Format::Bam {
+    // SAM text: indexed as BAM when BGZF-compressed (sam_index; offsets into the compressed text).
+    let sam = fmt != Format::Bam && matches!(crate::textin::open_detect(fname), Ok((Kind::Sam, ..)));
+    if fmt != Format::Bam && !sam {
         return -3;
     }
     if comp != Compression::Bgzf {
-        eprintln!("[E::sam_index_build3] BAM file \"{fname}\" not BGZF compressed");
-        return -1;
+        eprintln!("[E::sam_index_build3] {} file \"{fname}\" not BGZF compressed", if sam { "SAM" } else { "BAM" });
+        // errno is left at ENOENT from hts_open here, unless hts_set_threads ran (-@).
+        return if nthreads > 0 { -1 } else { -5 };
     }
-    let src = match open_src(fname) {
-        Ok(s) => s,
-        Err(_) => return -2,
+    let (mut rd, h) = if sam {
+        let mut s = match crate::textin::open_detect(fname).and_then(|(_, c, src)| crate::samin::SamIn::with_threads(src, c, nthreads)) {
+            Ok(s) => s,
+            Err(_) => return -2,
+        };
+        match s.read_header() {
+            Ok(h) => (Rd::Sam(s), h),
+            Err(_) => return -1,
+        }
+    } else {
+        let src = match open_src(fname) {
+            Ok(s) => s,
+            Err(_) => return -2,
+        };
+        let mut rd = Bgzf::new(src, nthreads);
+        match Header::read(&mut rd) {
+            Ok(h) => (Rd::Bam(rd), h),
+            Err(_) => return -1,
+        }
     };
-    let mut rd = Bgzf::new(src, nthreads);
-    let h = match Header::read(&mut rd) {
-        Ok(h) => h,
-        Err(_) => return -1,
+    let tell = |rd: &mut Rd| rd.tell();
+    let mut last_tell = match &rd {
+        Rd::Sam(s) => s.first_off,
+        _ => tell(&mut rd),
     };
-    let mut last_tell = rd.tell();
     let mut idx = IdxBuilder::new(h.names.len(), last_tell);
     let mut b = Record::default();
     loop {
-        match sam_read1(&mut rd, &h, &mut b) {
+        // A failure here leaves errno at ENOENT (from hts_open) unless threads ran (-5: samtools index adds it).
+        let fail = if nthreads > 0 { -1 } else { -5 };
+        match rd.read(&h, &mut b) {
             Ok(true) => {}
             Ok(false) => break,
-            Err(_) => return -1,
+            Err(_) => return fail,
         }
-        let off = rd.tell();
+        let off = tell(&mut rd);
         last_tell = off;
         if let Err(e) = idx.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0) {
             match e {
@@ -579,7 +606,7 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
                 b.flag,
                 b.pos + 1
             );
-            return -1;
+            return fail;
         }
     }
     // findings/noodles-bgzf-eof-virtual-position.md
@@ -656,7 +683,26 @@ pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
         match detect_path(&fname) {
             Err(_) => err(2, format!("{fname} could not be opened for reading.")),
             Ok((fmt, comp)) => {
-                if fmt != Format::Bam {
+                // SAM text and FASTQ/FASTA are sequence data too: a SAM header is read as such, the others give
+                // an empty one.
+                let text = if fmt == Format::Bam { None } else { crate::textin::open_detect(&fname).ok() };
+                let text_kind = text.as_ref().map(|t| t.0);
+                if matches!(text_kind, Some(Kind::Sam | Kind::Fastq | Kind::Fasta)) {
+                    let (kind, compressed, src) = text.unwrap();
+                    let n = if kind == Kind::Sam {
+                        crate::samin::SamIn::with_threads(src, compressed, 0).ok().and_then(|mut s| s.read_header().ok()).map(|h| h.n_targets())
+                    } else {
+                        Some(0)
+                    };
+                    match n {
+                        None => err(8, format!("{fname} caused an error whilst reading its header.")),
+                        Some(n) => {
+                            if !unmapped && n <= 0 {
+                                err(8, format!("{fname} had no targets in header."));
+                            }
+                        }
+                    }
+                } else if fmt != Format::Bam {
                     err(4, format!("{fname} was not identified as sequence data."));
                 } else {
                     let hdr = open_src(&fname).ok().and_then(|s| Header::read(&mut Bgzf::new(s, 0)).ok());

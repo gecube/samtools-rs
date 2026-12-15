@@ -393,6 +393,20 @@ impl Index {
         None
     }
 
+    /// sam_index_load: load_for, with htslib's error when no index file is found (idx_find_and_load).
+    pub fn load_for_logged(path: &str) -> Option<Index> {
+        let mut cands = vec![format!("{path}.bai"), format!("{path}.csi")];
+        if let Some(stem) = path.rsplit_once('.').map(|(a, _)| a).filter(|a| !a.contains('/') || path.rfind('/') < path.rfind('.')) {
+            cands.push(format!("{stem}.bai"));
+            cands.push(format!("{stem}.csi"));
+        }
+        if path == "-" || !cands.iter().any(|c| std::path::Path::new(c).exists()) {
+            eprintln!("[E::idx_find_and_load] Could not retrieve index file for '{path}'");
+            return None;
+        }
+        Self::load_for(path)
+    }
+
     pub fn load(path: &str) -> Option<Index> {
         let idx = noodles_bam::bai::fs::read(path).ok()?;
         use noodles_csi::binning_index::{BinningIndex, ReferenceSequence as _};
