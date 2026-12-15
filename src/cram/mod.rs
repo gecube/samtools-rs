@@ -208,6 +208,17 @@ pub fn is_cram(head: &[u8]) -> bool {
     head.len() >= 6 && &head[..4] == b"CRAM" && head[4] >= 1 && head[4] <= 7 && head[5] <= 7
 }
 
+impl Drop for CramReader {
+    /// hts_close of a CRAM opened for reading: the data ended without the EOF container (cram_eof() == 2, set by
+    /// cram_read_container). With decoding threads htslib 1.25 has overwritten that with 1 by then (htslib#2238), and
+    /// so has next_slice_mt, so nothing is printed.
+    fn drop(&mut self) {
+        if self.eof == 2 {
+            crate::hts::hts_log_warning("hts_close", "EOF marker is absent. The input is probably truncated");
+        }
+    }
+}
+
 impl CramReader {
     /// cram_dopen for reading: file definition and SAM header; `path` names it for generated read names.
     pub fn open(src: Src, path: &str) -> Result<CramReader, ()> {

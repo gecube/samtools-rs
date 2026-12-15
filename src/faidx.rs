@@ -317,11 +317,11 @@ fn build_core(d: &[u8]) -> Result<Fai, ()> {
 }
 
 /// The FASTA bytes as htslib's bgzf reader yields them, and for BGZF the (compressed,
-/// uncompressed) start of every non-empty block.
-fn load_bytes(path: &str) -> Result<(Vec<u8>, Option<Vec<(u64, u64)>>), String> {
+/// uncompressed) start of every non-empty block, and whether the last block had data (no EOF block).
+fn load_bytes(path: &str) -> Result<(Vec<u8>, Option<Vec<(u64, u64)>>, bool), String> {
     let (_, comp) = detect_path(path).map_err(|e| e.to_string())?;
     match comp {
-        Compression::None => std::fs::read(path).map(|d| (d, None)).map_err(|e| e.to_string()),
+        Compression::None => std::fs::read(path).map(|d| (d, None, false)).map_err(|e| e.to_string()),
         Compression::Gzip => Err("Cannot index files compressed with gzip, please use bgzip".into()),
         Compression::Bgzf => {
             let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -339,7 +339,14 @@ fn load_bytes(path: &str) -> Result<(Vec<u8>, Option<Vec<(u64, u64)>>), String> 
                 data.extend_from_slice(r.fill_buf().map_err(|e| e.to_string())?);
                 r.consume(n);
             }
-            Ok((data, Some(offs)))
+            // The last block's ISIZE, the file's last four bytes: 0 when it was empty, as the EOF block is.
+            let mut isize = [0u8; 4];
+            let len = r.get_ref().metadata().map_err(|e| e.to_string())?.len();
+            let absent = len >= 4 && {
+                use std::os::unix::fs::FileExt;
+                r.get_ref().read_exact_at(&mut isize, len - 4).is_ok() && isize != [0; 4]
+            };
+            Ok((data, Some(offs), absent))
         }
     }
 }
@@ -363,7 +370,7 @@ fn build3(path: &str, fnfai: Option<&str>, fngzi: Option<&str>) -> Result<(), ()
         eprintln!("[E::fai_build3_core] Failed to open the file {path} : {}", strerror_of(&e));
         return Err(());
     }
-    let (data, offs) = match load_bytes(path) {
+    let (data, offs, eof_absent) = match load_bytes(path) {
         Ok(x) => x,
         Err(e) => {
             if e.starts_with("Cannot index files compressed with gzip") {
@@ -375,6 +382,11 @@ fn build3(path: &str, fnfai: Option<&str>, fngzi: Option<&str>) -> Result<(), ()
         }
     };
     let fai = build_core(&data)?;
+    // fai_build_core reads through bgzf_getc to the end of the data, where bgzf_read_block reports a BGZF FASTA that
+    // ends without the EOF block (after any warning about the sequences, before the index is written).
+    if eof_absent {
+        crate::hts::hts_log_warning("bgzf_read_block", "EOF marker is absent. The input may be truncated");
+    }
     let fai_path = fnfai.map(|s| s.to_string()).unwrap_or_else(|| format!("{path}.fai"));
     let gzi_path = fngzi.map(|s| s.to_string()).unwrap_or_else(|| format!("{path}.gzi"));
     if let Some(offs) = &offs
@@ -585,7 +597,7 @@ pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
             Err(_) => return load_fail(),
         },
         _ => match load_bytes(&fasta) {
-            Ok((d, _)) => Source::Mem(d),
+            Ok((d, _, _)) => Source::Mem(d),
             Err(_) => return load_fail(),
         },
     };

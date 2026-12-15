@@ -1,11 +1,12 @@
 //! Input plumbing: opening a path or stdin, BGZF decompression (noodles-bgzf, single- or
-//! multi-threaded), virtual offsets (bgzf_tell), the EOF-marker check, format detection.
+//! multi-threaded), virtual offsets (bgzf_tell), the EOF-marker check and its warnings, format detection.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZero;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use noodles_bgzf as bgzf;
 
@@ -13,6 +14,56 @@ pub const BGZF_EOF: [u8; 28] = [
     0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00, 0x1b, 0x00, 0x03,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
+
+/// htslib's hts_verbose: hts_log_warning prints at 3 (HTS_LOG_WARNING, the default) and above; quickcheck sets 0.
+static HTS_VERBOSE: AtomicI32 = AtomicI32::new(3);
+
+pub fn set_log_level(level: i32) {
+    HTS_VERBOSE.store(level, Ordering::Relaxed);
+}
+
+/// hts_log_warning: "[W::FUNC] MSG" on stderr, at the default log level.
+pub fn hts_log_warning(func: &str, msg: &str) {
+    if HTS_VERBOSE.load(Ordering::Relaxed) >= 3 {
+        eprintln!("[W::{func}] {msg}");
+    }
+}
+
+unsafe extern "C" {
+    fn strerror(errnum: i32) -> *const std::ffi::c_char;
+}
+
+/// perror(prefix) for a given errno, as the platform's libc words it.
+pub fn perror(prefix: &str, errno: i32) {
+    // SAFETY: strerror returns a NUL-terminated string that stays valid until the next call; it is copied at once.
+    let msg = unsafe { std::ffi::CStr::from_ptr(strerror(errno)) }.to_string_lossy().into_owned();
+    eprintln!("{prefix}: {msg}");
+}
+
+/// bgzf_check_EOF_common on an open file: Ok(1) the file ends with the EOF block, Ok(0) it does not (or is shorter
+/// than one: htslib takes EINVAL from the seek as that), Ok(2) it cannot seek (a pipe: ESPIPE), Err(errno) a failure.
+/// pread leaves the file offset alone, where htslib seeks to the end and back.
+fn check_eof_file(f: &File) -> Result<i32, i32> {
+    let md = f.metadata().map_err(|e| e.raw_os_error().unwrap_or(0))?;
+    if !md.is_file() {
+        return Ok(2);
+    }
+    let len = md.len();
+    if len < 28 {
+        return Ok(0);
+    }
+    let mut b = [0u8; 28];
+    // A short read (the file shrank) fails in htslib's hread check, with errno left as it was.
+    f.read_exact_at(&mut b, len - 28).map_err(|e| e.raw_os_error().unwrap_or(0))?;
+    Ok((b == BGZF_EOF) as i32)
+}
+
+/// fd 0 as a File that is never closed.
+fn stdin_file() -> std::mem::ManuallyDrop<File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: fd 0 stays open for the life of the process; ManuallyDrop keeps it from being closed.
+    std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(0) })
+}
 
 enum SrcKind {
     File(File),
@@ -51,6 +102,9 @@ fn stdin_src() -> io::BufReader<Fd0> {
 pub struct Src {
     kind: SrcKind,
     pos: Arc<AtomicU64>,
+    /// The last four bytes handed out, little-endian (u32::MAX before any): at the end of a BGZF stream, the last
+    /// block's ISIZE, 0 when that block was empty (the EOF block is).
+    tail: Arc<AtomicU32>,
     /// Bytes read ahead by peek() and not yet handed out.
     pre: Vec<u8>,
     pre_off: usize,
@@ -101,6 +155,15 @@ impl Src {
     pub(crate) fn pre_slice(&self) -> &[u8] {
         &self.pre[self.pre_off..]
     }
+
+    /// bgzf_check_EOF on this stream (see check_eof_file); stdin is checked as htslib checks fd 0: a regular file
+    /// redirected to it can be, a pipe cannot.
+    pub fn check_eof(&self) -> Result<i32, i32> {
+        match &self.kind {
+            SrcKind::File(f) => check_eof_file(f),
+            SrcKind::Stdin(s) => check_eof_file(&s.get_ref().0),
+        }
+    }
 }
 
 impl Read for Src {
@@ -118,6 +181,15 @@ impl Read for Src {
             self.raw_read(buf)?
         };
         self.pos.fetch_add(n as u64, Ordering::Relaxed);
+        if n >= 4 {
+            self.tail.store(u32::from_le_bytes([buf[n - 4], buf[n - 3], buf[n - 2], buf[n - 1]]), Ordering::Relaxed);
+        } else if n > 0 {
+            let mut t = self.tail.load(Ordering::Relaxed);
+            for &c in &buf[..n] {
+                t = (t >> 8) | (u32::from(c) << 24);
+            }
+            self.tail.store(t, Ordering::Relaxed);
+        }
         Ok(n)
     }
 }
@@ -141,7 +213,7 @@ impl Seek for Src {
 
 pub fn open_src(path: &str) -> io::Result<Src> {
     let kind = if path == "-" { SrcKind::Stdin(stdin_src()) } else { SrcKind::File(File::open(path)?) };
-    Ok(Src { kind, pos: Arc::new(AtomicU64::new(0)), pre: Vec::new(), pre_off: 0 })
+    Ok(Src { kind, pos: Arc::new(AtomicU64::new(0)), tail: Arc::new(AtomicU32::new(u32::MAX)), pre: Vec::new(), pre_off: 0 })
 }
 
 pub enum Rd {
@@ -152,17 +224,32 @@ pub enum Rd {
 pub struct Bgzf {
     rd: Rd,
     src_pos: Arc<AtomicU64>,
+    src_tail: Arc<AtomicU32>,
+    /// bgzf_check_EOF's answer, taken when the stream is opened (htslib asks in bam_hdr_read, of the same file; the
+    /// stream moves to the multithreaded reader's thread here).
+    has_eof: Result<i32, i32>,
+    /// fp->no_eof_block: a missing EOF block was found by bgzf_check_EOF or reported at the end of the data, so the
+    /// end of the data does not report it (again).
+    no_eof_block: bool,
 }
 
 impl Bgzf {
     /// `threads` as samtools' -@ (extra threads); 0 means single-threaded.
     pub fn new(src: Src, threads: usize) -> Self {
         let src_pos = src.pos.clone();
+        let src_tail = src.tail.clone();
+        let has_eof = src.check_eof();
         let rd = match NonZero::new(threads) {
             None => Rd::St(bgzf::io::Reader::new(src)),
             Some(n) => Rd::Mt(bgzf::io::MultithreadedReader::with_worker_count(n, src)),
         };
-        Bgzf { rd, src_pos }
+        Bgzf { rd, src_pos, src_tail, has_eof, no_eof_block: false }
+    }
+
+    /// bgzf_check_EOF: Ok(1) the EOF block is there, Ok(0) not, Ok(2) the stream cannot seek, Err(errno).
+    pub fn check_eof(&mut self) -> Result<i32, i32> {
+        self.no_eof_block = self.has_eof == Ok(0);
+        self.has_eof
     }
 
     /// Compressed offset just past the last block decoded.
@@ -224,6 +311,13 @@ impl Bgzf {
                     if self.src_pos.load(Ordering::Relaxed) > self.block_end() {
                         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated BGZF block header"));
                     }
+                    // bgzf_read_block at the end of the data: the last block was not empty, so there was no EOF
+                    // block. Reported once, and not when bgzf_check_EOF found it missing already: in practice on a
+                    // stream that cannot seek (a pipe), where the check could not look.
+                    if !self.no_eof_block && self.src_tail.load(Ordering::Relaxed) != 0 {
+                        self.no_eof_block = true;
+                        hts_log_warning("bgzf_read_block", "EOF marker is absent. The input may be truncated");
+                    }
                     break;
                 }
                 Ok(k) => n += k,
@@ -235,24 +329,16 @@ impl Bgzf {
     }
 }
 
-/// bgzf_check_EOF on a path: 1 has the EOF block, 0 not, 2 cannot seek, -1 error.
+/// bgzf_check_EOF on a path ("-": stdin, checked when it is a regular file): 1 has the EOF block, 0 not, 2 cannot
+/// seek, -1 error.
 pub fn check_eof_path(path: &str) -> i32 {
-    if path == "-" {
-        return 2;
-    }
-    let Ok(mut f) = File::open(path) else { return -1 };
-    let Ok(len) = f.seek(SeekFrom::End(0)) else { return 2 };
-    if len < 28 {
-        return 0;
-    }
-    if f.seek(SeekFrom::Start(len - 28)).is_err() {
-        return -1;
-    }
-    let mut b = [0u8; 28];
-    if f.read_exact(&mut b).is_err() {
-        return -1;
-    }
-    (b == BGZF_EOF) as i32
+    let r = if path == "-" {
+        check_eof_file(&stdin_file())
+    } else {
+        let Ok(f) = File::open(path) else { return -1 };
+        check_eof_file(&f)
+    };
+    r.unwrap_or(-1)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -46,6 +46,10 @@ pub struct Gunzip<R: Read> {
     in_len: usize,
     done: bool,
     eof_in: bool,
+    /// Report a BGZF stream that ends without an empty block, as htslib's bgzf_read_block does (`bgzf_eof`).
+    check_eof: bool,
+    /// The stream ended after a block with data; reported when the reader is next asked for data.
+    eof_absent: bool,
 }
 
 impl<R: Read> Gunzip<R> {
@@ -71,7 +75,14 @@ impl<R: Read> Gunzip<R> {
         if r != Z_OK {
             return Err(io::Error::other("inflateInit2 failed"));
         }
-        Ok(Gunzip { inner, z, inbuf: vec![0; 1 << 16], in_off: 0, in_len: 0, done: false, eof_in: false })
+        Ok(Gunzip { inner, z, inbuf: vec![0; 1 << 16], in_off: 0, in_len: 0, done: false, eof_in: false, check_eof: false, eof_absent: false })
+    }
+
+    /// For a BGZF stream read as htslib's bgzf reader reads text (SAM, FASTQ): when the data ends and the last block
+    /// was not empty (no EOF block), the next read reports it, once, as bgzf_read_block does.
+    pub fn bgzf_eof(mut self) -> Self {
+        self.check_eof = true;
+        self
     }
 
     fn fill(&mut self) -> io::Result<()> {
@@ -106,6 +117,10 @@ impl<R: Read> Read for Gunzip<R> {
         }
         loop {
             if self.done {
+                if self.eof_absent {
+                    self.eof_absent = false;
+                    crate::hts::hts_log_warning("bgzf_read_block", "EOF marker is absent. The input may be truncated");
+                }
                 return Ok(0);
             }
             self.fill()?;
@@ -133,6 +148,8 @@ impl<R: Read> Read for Gunzip<R> {
                     }
                 }
                 Z_STREAM_END => {
+                    // total_out counts this member's output (inflateReset clears it): 0 for an empty block.
+                    let had_data = self.z.total_out != 0;
                     // Another member may follow (not a gzip magic: trailing garbage ends the stream, as in htslib).
                     self.fill()?;
                     if self.in_off < self.in_len && self.inbuf[self.in_off] == 0x1f {
@@ -142,6 +159,7 @@ impl<R: Read> Read for Gunzip<R> {
                         }
                     } else {
                         self.done = true;
+                        self.eof_absent = self.check_eof && had_data && self.in_off >= self.in_len;
                     }
                     if produced > 0 {
                         return Ok(produced);
@@ -304,9 +322,16 @@ pub fn open_detect(path: &str) -> io::Result<(Kind, bool, Src)> {
     Ok((classify(&first), false, src))
 }
 
-/// The text stream of a detected source.
-pub fn text_reader(src: Src, compressed: bool) -> io::Result<Lines> {
-    Ok(Lines::new(if compressed { Box::new(Gunzip::new(src)?) } else { Box::new(src) }))
+/// The text stream of a detected source. A BGZF one reports a missing EOF block at its end, as htslib does (it does
+/// not check up front for text: no bgzf_check_EOF outside bam_hdr_read and the synced VCF reader).
+pub fn text_reader(mut src: Src, compressed: bool) -> io::Result<Lines> {
+    if !compressed {
+        return Ok(Lines::new(Box::new(src)));
+    }
+    let h = src.peek(18)?;
+    let bgzf = h.len() >= 18 && h[3] & 4 != 0 && &h[12..16] == b"BC\x02\x00";
+    let g = Gunzip::new(src)?;
+    Ok(Lines::new(Box::new(if bgzf { g.bgzf_eof() } else { g })))
 }
 
 pub fn classify(s: &[u8]) -> Kind {

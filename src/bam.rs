@@ -54,10 +54,29 @@ fn read_exact_or(r: &mut Bgzf, buf: &mut [u8]) -> Result<(), HdrErr> {
 impl Header {
     /// bam_hdr_read + sam_hdr_sanitise.
     pub fn read(r: &mut Bgzf) -> Result<Header, HdrErr> {
+        Self::read_checked(r, true)
+    }
+
+    /// As `read`, for a file whose header was read (and checked) before: bgzf_check_EOF still decides whether the end
+    /// of the data reports a missing EOF block, but nothing is printed now.
+    pub fn read_again(r: &mut Bgzf) -> Result<Header, HdrErr> {
+        Self::read_checked(r, false)
+    }
+
+    fn read_checked(r: &mut Bgzf, warn: bool) -> Result<Header, HdrErr> {
+        // bam_hdr_read starts with bgzf_check_EOF: a seekable file without the EOF block is reported here; a pipe
+        // (2) is not, and gets bgzf_read_block's warning if its data ends without one. htslib only gets here for
+        // what hts_open took for BAM; the port's callers send anything, so the report waits for the magic.
+        let has_eof = r.check_eof();
         let mut magic = [0u8; 4];
         match r.read_full(&mut magic) {
             Ok(4) if &magic == b"BAM\x01" => {}
             _ => return Err(HdrErr::Invalid),
+        }
+        match has_eof {
+            Err(errno) if warn => crate::hts::perror("[W::bam_hdr_read] bgzf_check_EOF", errno),
+            Ok(0) if warn => crate::hts::hts_log_warning("bam_hdr_read", "EOF marker is absent. The input is probably truncated"),
+            _ => {}
         }
         let mut b4 = [0u8; 4];
         read_exact_or(r, &mut b4)?;

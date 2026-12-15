@@ -240,7 +240,7 @@ pub struct Source {
 
 impl Source {
     pub fn open(fname: &str, regions: &str, reg_is_file: bool, targets: &str, tgt_is_file: bool) -> Result<Source, String> {
-        let r = match Reader::open(fname) {
+        let r = match Reader::open_sr(fname) {
             Ok(r) => r,
             Err((_, OpenErr::Empty)) | Err((_, OpenErr::Format)) => {
                 return Err(format!("Failed to read from {}: unknown file type", fname));

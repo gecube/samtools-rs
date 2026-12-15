@@ -606,18 +606,12 @@ pub fn main_index(args: &[String]) -> i32 {
                 }
             }
         }
-        match Reader::open(&fname) {
-            Ok(r) => {
-                if r.comp != Comp::Bgzf {
-                    return fail(&format!("index: the file is not BGZF compressed, cannot index: {}\n", fname));
-                }
-            }
-            Err((Some(r), _)) => {
-                if r.comp != Comp::Bgzf {
-                    return fail(&format!("index: the file is not BGZF compressed, cannot index: {}\n", fname));
-                }
-            }
-            Err((None, _)) => return fail(&format!("index: failed to open {}\n", fname)),
+        // bgzf_open + bgzf_compression: the first bytes only, so that nothing is read (or reported) at the end of
+        // the data before the check below.
+        let head = crate::hts::open_src(&fname).and_then(|mut s| s.peek(18).map(|h| h.to_vec()));
+        let Ok(head) = head else { return fail(&format!("index: failed to open {}\n", fname)) };
+        if !(head.len() >= 18 && head[0] == 0x1f && head[1] == 0x8b && head[3] & 4 != 0 && &head[12..16] == b"BC\x02\x00") {
+            return fail(&format!("index: the file is not BGZF compressed, cannot index: {}\n", fname));
         }
         if crate::hts::check_eof_path(&fname) != 1 {
             return fail(&format!("index: the input is probably truncated, use -f to index anyway: {}\n", fname));

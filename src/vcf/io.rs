@@ -29,6 +29,10 @@ struct Blocks {
     addr: u64,
     dec: libdeflater::Decompressor,
     ateof: bool,
+    /// fp->last_block_eof: the last block read was empty (as the EOF block is).
+    last_empty: bool,
+    /// fp->no_eof_block: bgzf_check_EOF found no EOF block, or its absence was reported at the end of the data.
+    no_eof_block: bool,
 }
 
 impl Blocks {
@@ -55,6 +59,11 @@ impl Blocks {
             let n = self.read_exactish(&mut h)?;
             if n == 0 {
                 self.ateof = true;
+                // bgzf_read_block at the end of the data: a last block with data means there was no EOF block.
+                if !self.last_empty && !self.no_eof_block {
+                    self.no_eof_block = true;
+                    crate::hts::hts_log_warning("bgzf_read_block", "EOF marker is absent. The input may be truncated");
+                }
                 return Ok(None);
             }
             let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad BGZF block");
@@ -83,6 +92,7 @@ impl Blocks {
             if libdeflater::crc32(&out) != crc {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "CRC32 checksum mismatch"));
             }
+            self.last_empty = out.is_empty();
             if out.is_empty() {
                 continue;
             }
@@ -122,10 +132,6 @@ pub struct Reader {
     line: Vec<u8>,
 }
 
-fn has_eof(path: &str) -> bool {
-    crate::hts::check_eof_path(path) == 1
-}
-
 fn trim_cr(l: &mut Vec<u8>) {
     if l.last() == Some(&b'\r') {
         l.pop();
@@ -133,8 +139,18 @@ fn trim_cr(l: &mut Vec<u8>) {
 }
 
 impl Reader {
-    /// Opens a file ("-" = stdin) and reads the header.
+    /// Opens a file ("-" = stdin) and reads the header, as hts_open + bcf_hdr_read do.
     pub fn open(name: &str) -> Result<Reader, (Option<Reader>, OpenErr)> {
+        Self::open_with(name, false)
+    }
+
+    /// As `open`, for the synced reader (bcf_sr_add_reader): a BGZF file is checked for its EOF block first, and one
+    /// without it is reported and remembered (`no_eof`), for the error at the end.
+    pub fn open_sr(name: &str) -> Result<Reader, (Option<Reader>, OpenErr)> {
+        Self::open_with(name, true)
+    }
+
+    fn open_with(name: &str, sr: bool) -> Result<Reader, (Option<Reader>, OpenErr)> {
         let mut src = open_src(name).map_err(|e| (None, OpenErr::Io(e)))?;
         if name != "-" {
             if let Ok(md) = std::fs::metadata(name) {
@@ -174,13 +190,30 @@ impl Reader {
         };
         match comp {
             Comp::Bgzf => {
-                r.bg = Some(Blocks { src, addr: 0, dec: libdeflater::Decompressor::new(), ateof: false });
+                r.bg = Some(Blocks {
+                    src,
+                    addr: 0,
+                    dec: libdeflater::Decompressor::new(),
+                    ateof: false,
+                    last_empty: false,
+                    no_eof_block: false,
+                });
             }
             Comp::Gzip => match Gunzip::new(src) {
                 Ok(g) => r.text = Some(Box::new(BufReader::with_capacity(1 << 16, g))),
                 Err(e) => return Err((None, OpenErr::Io(e))),
             },
             Comp::Plain => r.text = Some(Box::new(BufReader::with_capacity(1 << 16, src))),
+        }
+        if sr && let Some(bg) = &mut r.bg {
+            // bgzf_check_EOF before anything is read: stdin when it is a regular file too; a pipe cannot be checked
+            // (2), and gets bgzf_read_block's warning instead if its data ends without the EOF block.
+            let e = bg.src.check_eof();
+            bg.no_eof_block = e == Ok(0);
+            if e == Ok(0) {
+                r.no_eof = true;
+                warn(&format!("[W::bcf_sr_add_hreader] No BGZF EOF marker; file '{}' may be truncated", name));
+            }
         }
         let peek = r.peek(5).to_vec();
         if peek.is_empty() {
@@ -189,10 +222,6 @@ impl Reader {
             }
             let k = r.err.unwrap();
             return Err((Some(r), OpenErr::Io(io::Error::from(k))));
-        }
-        if r.comp == Comp::Bgzf && name != "-" && !has_eof(name) {
-            r.no_eof = true;
-            warn(&format!("[W::bcf_sr_add_hreader] No BGZF EOF marker; file '{}' may be truncated", name));
         }
         if peek.len() >= 3 && &peek[..3] == b"BCF" {
             r.is_bcf = true;

@@ -337,7 +337,9 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
                 Err(_) => return 1,
             };
             let mut rd = Bgzf::new(src, nthreads);
-            if Header::read(&mut rd).is_err() {
+            // samtools reads on from the handle it opened; the port reopens the file, so its header is read again,
+            // and the missing EOF block is not reported twice.
+            if Header::read_again(&mut rd).is_err() {
                 return 1;
             }
             // slow_idxstats
@@ -617,6 +619,8 @@ pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
         println!("Usage: samtools quickcheck [options] <input> [...]");
         return 1;
     }
+    // hts_verbose = 0 (3 from -vvvv): htslib's warnings, the missing EOF block among them, are not printed.
+    crate::hts::set_log_level(if verbose >= 4 { 3 } else { 0 });
     let mut ret = 0;
     let mut stdout = open_out(None).unwrap();
     for f in &p.operands {

@@ -25,7 +25,7 @@ bytes the contract compares is ported from the C.
 | `catrh.rs` | bam_cat.c `bam_cat`, `cat_check_merge_hdr`; bam_reheader.c `bam_reheader`, `main_reheader`; header.c `sam_hdr_build_from_sam_file` |
 | `faidx.rs` | samtools faidx.c `faidx_core`, `write_output`, reverse complement; htslib faidx.c `fai_build_core`, `fai_insert_index`, `fai_save`, `fai_read`, `fai_get_val`, `fai_retrieve`; bgzf.c `bgzf_index_dump` (.gzi) |
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
-| `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_tell` |
+| `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell`, `hts_log_warning` (hts_verbose) |
 | `out.rs` | bgzf.c writing: `bgzf_write` (BGZF_BLOCK_SIZE blocks), `bgzf_flush_try` (a record starts a new block when it does not fit), `bgzf_compress` (libdeflate at htslib's level map), `bgzf_close` (EOF block); with threads `bgzf_mt` / `bgzf_thread_pool` (blocks deflated on a pool, written in order; several files on one pool) |
 | `tpool.rs` | thread_pool.c, a pool with one process queue: `hts_tpool_init`, `hts_tpool_process_init`, `hts_tpool_dispatch2`, `hts_tpool_next_result_wait` (results in dispatch order), the `n_input` / `n_processing` / `n_output` counters (`hts_tpool_process_len`, `_sz`, `_empty`) |
 | `getopt.rs` | getopt_long with permutation, `strtol`, `parse_int_value` |
@@ -150,6 +150,17 @@ bytes the contract compares is ported from the C.
   every record before the cut) and is an error without (filed: htslib#2238); a CRAM cut inside a slice is an error either way, but with
   threads the slices already decoded ahead of the cut are dropped, and how many depends on the threads' timing (in the
   C too, run to run), so that output is not reproducible.
+- "EOF marker is absent" comes where htslib 1.25 prints it, and only there. BAM: bam_hdr_read's bgzf_check_EOF, so a
+  file that can seek (stdin redirected from one too) gets `[W::bam_hdr_read] ... probably truncated` once per header
+  read, in every command (not quickcheck: hts_verbose 0); the check is a pread when the stream opens (it moves to
+  noodles' thread with `-@`), printed once the BAM magic is read. A pipe cannot be checked, so bgzf_read_block reports
+  `[W::bgzf_read_block] ... may be truncated` when the data ends after a block that was not empty (its ISIZE, the
+  stream's last four bytes); the same for SAM/FASTQ text, faidx indexing a BGZF FASTA, and bcftools sort, index -f and
+  concat. bcftools' synced reader (view, query, filter, call) checks first, as bcf_sr_add_reader does. CRAM: the
+  reader's Drop is hts_close's `[W::hts_close] ... probably truncated` when the last cram_read_container met the end
+  without the EOF container (eof 2), from a pipe too; with `-@` htslib 1.25 has set eof to 1 by then (htslib#2238), so
+  nothing unless not even the first container could be read, and next_slice_mt does the same. `--verbosity` is still
+  ignored.
 - SIMD: htscodecs' NEON rANS decoders for 32 states (order 0, and order 1's vector loop at shifts 10 and 12) are
   ported through `std::arch` with the C's shuffles and its table layout (a row per context, kept per thread), and
   picked on arm64 as `rans_dec_func` picks them; like the C, the order-0 one reads zeros past a cut input. Elsewhere
