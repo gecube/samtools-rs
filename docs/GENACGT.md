@@ -104,6 +104,30 @@ about 3-4 minutes. That is an estimate from synthetic data: real reads have more
 takes fewer positions (about 95-99.6% of SNP sites on the synthetic and 1000 Genomes test data), while BAQ, which
 NEON speeds up, weighs more on real data.
 
+## CRAM input
+
+GenACGT unpacks a lab's CRAM with `samtools collate -u -O -@ N --reference REF in.cram tmp | samtools fastq ...` and
+converts one with `samtools view -@ N -b`. With `-@` the port decodes the CRAM's slices on threads as samtools does
+(htslib's thread pool: slices read a few containers ahead, decoded on the threads, the records handed out in order),
+and decodes rANS with NEON as htscodecs does. On intact files the output is samtools' byte for byte at every `-@`:
+besides the contract's cases, every command that reads CRAM with threads was compared with samtools at `-@ 1`, 2 and
+8 on CRAM 2.1, 3.0 and 3.1 files (multi-slice, multi-reference, name-sorted, region queries) and on the 10M-read file
+below. (On a CRAM cut short inside a slice, samtools' own output with threads depends on timing; NOTES.md.)
+
+On a 10M-read CRAM 3.1 (155 MB, 151 bp pairs), Apple M4 Pro, samtools and the port run alternately, medians of 3
+(wall / CPU / peak memory):
+
+| | samtools 1.25 | samtools-rs |
+|---|---|---|
+| `view -u -@ 8` | 1.03 s / 6.5 s / 325 MB | 0.82 s / 6.5 s / 366 MB |
+| `view -u -@ 1` | 4.96 s / 5.7 s / 152 MB | 4.42 s / 5.8 s / 153 MB |
+| `view -u` | 4.87 s / 4.9 s / 28 MB | 5.48 s / 5.5 s / 168 MB |
+| `collate -@ 8 -u -O --reference REF` \| `fastq -n -F 0x900 -c 6 -1 -2 -0 -s` | 68.7 s / 87.5 s / 567 MB | 58.4 s / 79.4 s / 407 MB |
+
+The pipeline's time is mostly fastq's gzip compression at level 6 (one thread in both) after collate's first pass.
+Without `-@` samtools loads only the part of the reference a slice covers; the port, like samtools with threads,
+loads whole sequences, hence its memory there.
+
 ## minibwa
 
 `bin/minibwa` takes GenACGT's calls unchanged:
@@ -145,9 +169,8 @@ the index files can be compared the same way.
 - macOS on Apple silicon only. (minibwa's x86-64 SSE4.1 code compiles but has not been run.)
 - minibwa `index -l` on a genome of under 8 bases or of exactly 9 fails as the C's does (exit 1 or a crash), after
   writing the .l2b.
-- CRAM is read, not written; merge, cat and reheader take BAM only. CRAM decoding is single-threaded (`-@` does not
-  split it). The reference is never fetched over the network: `-T`/`-f`, then REF_CACHE and local REF_PATH
-  directories by the @SQ M5, then the @SQ UR file.
+- CRAM is read, not written; merge, cat and reheader take BAM only. The reference is never fetched over the network:
+  `-T`/`-f`, then REF_CACHE and local REF_PATH directories by the @SQ M5, then the @SQ UR file.
 - bcftools itself computes BAQ differently on x86-64 and on arm64 (a read with zero alignment likelihood gets BAQ on
   arm64 and not on x86-64); the port follows the CPU it is built for, so this macOS build matches bcftools on
   Apple silicon.

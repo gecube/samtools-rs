@@ -2,10 +2,10 @@
 
 Rust port of samtools 1.25, slices 1 and 2 (`view` incl. `-N`/`-e`/@PG, `index`, `idxstats`, `flagstat`,
 `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`), BAM input only; later slices add SAM, FASTQ and (slice 6) CRAM
-input, the latter through a port of htslib's own CRAM decoder (src/cram). noodles is used for BGZF
-(noodles-bgzf with its `libdeflate` feature, single- and multi-threaded reader and writer, virtual offsets,
-seeks) and for reading BAI files (noodles-bam `bai::fs::read`). Everything whose bytes the contract compares is
-ported from the C.
+input, the latter through a port of htslib's own CRAM decoder (src/cram). noodles is used for reading BGZF
+(noodles-bgzf with its `libdeflate` feature, single- and multi-threaded reader, virtual offsets, seeks; the BGZF
+blocks written are the port's own, out.rs) and for reading BAI files (noodles-bam `bai::fs::read`). Everything whose
+bytes the contract compares is ported from the C.
 
 ## What ports what
 
@@ -26,6 +26,8 @@ ported from the C.
 | `faidx.rs` | samtools faidx.c `faidx_core`, `write_output`, reverse complement; htslib faidx.c `fai_build_core`, `fai_insert_index`, `fai_save`, `fai_read`, `fai_get_val`, `fai_retrieve`; bgzf.c `bgzf_index_dump` (.gzi) |
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
 | `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_tell` |
+| `out.rs` | bgzf.c writing: `bgzf_write` (BGZF_BLOCK_SIZE blocks), `bgzf_flush_try` (a record starts a new block when it does not fit), `bgzf_compress` (libdeflate at htslib's level map), `bgzf_close` (EOF block); with threads `bgzf_mt` / `bgzf_thread_pool` (blocks deflated on a pool, written in order; several files on one pool) |
+| `tpool.rs` | thread_pool.c, a pool with one process queue: `hts_tpool_init`, `hts_tpool_process_init`, `hts_tpool_dispatch2`, `hts_tpool_next_result_wait` (results in dispatch order), the `n_input` / `n_processing` / `n_output` counters (`hts_tpool_process_len`, `_sz`, `_empty`) |
 | `getopt.rs` | getopt_long with permutation, `strtol`, `parse_int_value` |
 | `vcf/hdr.rs` | vcf.c `bcf_hdr_parse_line`, `bcf_hdr_register_hrec` (IDX, PASS replacement), `bcf_hrec_check`, `bcf_hdr_add_hrec`, `bcf_hdr_parse`, `bcf_hdr_parse_sample_line`, `bcf_hdr_format`, `bcf_hdr_dup`, `bcf_hdr_subset` |
 | `vcf/rec.rs` | vcf.c `bcf_enc_size`, `bcf_enc_int1`, `bcf_enc_vint`, `bcf_enc_vfloat`, `bcf_enc_vchar`, `bcf_dec_*`, `bcf_unpack`, `bcf1_sync`, `bcf_write1` body |
@@ -34,13 +36,14 @@ ported from the C.
 | `vcf/csi.rs` | hts.c `hts_idx_*` with min_shift/n_lvls, `hts_adjust_csi_settings`, CSI/TBI save, `bcf_index_build3`, tbx.c `tbx_index`, `tbx_parse1` (VCF preset), index load |
 | `vcf/regions.rs` | synced_bcf_reader.c `bcf_sr_regions_init` (string and file), `_regions_parse_line`, `_regions_sort_and_merge` |
 | `vcf/filter.rs` | bcftools filter.c, the subset the contract uses (as the Go port: columns, INFO/FORMAT, TYPE, GT classes, computed AF/AC/AN/MAF/MAC, per-sample `&`/`|`), vcfutils.c `bcf_set_variant_type` |
-| `cram/mod.rs` | cram_io.c `cram_dopen` (reading), `cram_read_file_def`, `cram_seek`, `cram_check_EOF`, CRAM_OPT_REQUIRED_FIELDS/RANGE; cram_decode.c `cram_first_slice`, `cram_next_slice`, `cram_get_seq`, `cram_get_bam_seq` (no thread pool); cram_index.c `cram_seek_to_refpos`, `cram_index_build`, `cram_index_container`, `cram_index_slice`, `cram_index_build_multiref`; sam.c `cram_itr_query`, `sam_hdr_dup` of the CRAM header |
+| `cram/mod.rs` | cram_io.c `cram_dopen` (reading), `cram_read_file_def`, `cram_seek` (draining the decode queue), `cram_check_EOF`, CRAM_OPT_REQUIRED_FIELDS/RANGE/NTHREADS/THREAD_POOL; cram_decode.c `cram_first_slice`, `cram_next_slice` (both loops: one slice at a time, and the thread pool's read-ahead with `job_pending` and fd->ctr / fd->ctr_mt), `cram_decode_slice_mt`, `cram_decode_slice_thread`, `cram_drain_rqueue`, `cram_get_seq`, `cram_get_bam_seq` (s->bl); cram_index.c `cram_seek_to_refpos`, `cram_index_build`, `cram_index_container`, `cram_index_slice`, `cram_index_build_multiref`; sam.c `cram_itr_query`, `sam_hdr_dup` of the CRAM header |
 | `cram/io.rs` | cram_io.c `itf8_decode_crc`, `ltf8_decode_crc`, `safe_itf8_get`, `safe_ltf8_get`, `cram_read_block`, `cram_uncompress_block` (block CRC32 check), `cram_read_container`, `cram_read_SAM_hdr` |
 | `cram/codec.rs` | cram_codecs.c decoders: EXTERNAL, HUFFMAN (canonical codes, `code_sort`), BETA, SUBEXP, GAMMA, BYTE_ARRAY_LEN, BYTE_ARRAY_STOP (TOK3's NUL stop), `cram_codec_to_id`, `get_bits_MSB` and friends, `cram_not_enough_bits`; cram_io.h `cram_get_block_by_id` |
-| `cram/slice.rs` | cram_decode.c `cram_decode_compression_header`, `cram_decode_TD`, `cram_decode_slice_header`, `cram_dependent_data_series`, `cram_decode_slice`, `cram_decode_seq` (CIGAR, bases from reference and features, MD/NM), `cram_decode_aux` (MD\*/NM\* placeholders, cF), `cram_decode_slice_xref`, `cram_to_bam` (generated names); cram_io.c `cram_read_slice`; sam.c `bam_set1` |
+| `cram/slice.rs` | cram_decode.c `cram_decode_compression_header`, `cram_decode_TD`, `cram_decode_slice_header`, `cram_dependent_data_series`, `cram_decode_slice`, `cram_decode_seq` (CIGAR, bases from reference and features, MD/NM), `cram_decode_aux` (MD\*/NM\* placeholders, cF), `cram_decode_slice_xref`, `cram_to_bam` (generated names), `bulk_cram_to_bam`; cram_io.c `cram_read_slice`; sam.c `bam_set1` |
 | `cram/refs.rs` | cram_io.c `refs_from_header`, `refs_load_fai`, `refs2id`, `sanitise_SQ_lines`, `cram_load_reference`, `cram_populate_ref`, `cram_get_ref`, `expand_cache_path`; open_trace_file.c `tokenise_search_path`, `expand_path` |
 | `cram/index.rs` | cram_index.c `cram_index_load`, `cram_index_query`; bgzf.c mode "wg" writing (`bgzf_write`, `bgzf_gzip_compress`, `bgzf_close`) through the platform zlib |
-| `cram/rans.rs` | htscodecs rANS_static.c `rans_uncompress` (4x8 order 0/1), rANS_static4x16pr.c and rANS_static32x16pr.c `rans_uncompress_to_4x16` with its order-0/1 4- and 32-way decoders, rANS_static16_int.h frequency tables, pack.c `hts_unpack_meta`/`hts_unpack`, rle.c `hts_rle_decode`, utils.h `unstripe`, varint.h `var_get_u32` |
+| `cram/rans.rs` | htscodecs rANS_static.c `rans_uncompress` (4x8 order 0/1), rANS_static4x16pr.c and rANS_static32x16pr.c `rans_uncompress_to_4x16` with its order-0/1 4- and 32-way decoders, rANS_static16_int.h frequency tables, pack.c `hts_unpack_meta`/`hts_unpack`, rle.c `hts_rle_decode`, utils.h `unstripe`, varint.h `var_get_u32`; `rans_dec_func` (the NEON decoders for 32 states on arm64) |
+| `cram/rans_neon.rs` | htscodecs rANS_static32x16pr_neon.c `rans_uncompress_O0_32x16_neon`, the vector loop of `rans_uncompress_O1_32x16_neon` (both shifts), the `idx`/`idx2` shuffle tables |
 | `cram/arith.rs` | htscodecs c_range_coder.h (decoding), c_simple_model.h, arith_dynamic.c `arith_uncompress_to` (order 0/1, RLE, PACK, CAT, STRIPE, bzip2 EXT) |
 | `cram/fqzcomp.rs` | htscodecs fqzcomp_qual.c `fqz_decompress` (`fqz_read_parameters`, `read_array`, `fqz_update_ctx`, `decompress_new_read`) |
 | `cram/tok3.rs` | htscodecs tokenise_name3.c `tok3_decode_names`, `decode_name` |
@@ -102,9 +105,14 @@ ported from the C.
   ("wu"); `-c`/`-m` (CSI) are refused.
 - The index's final offset is the offset after the last record, not noodles' position after the EOF read.
 - A BGZF stream cut inside a block header is an error (noodles reports a clean EOF).
-- `-@ N` switches noodles-bgzf to its multithreaded reader/writer and, for SAM output, formats in batches on N
-  threads with htslib's batch rule: identical output, and on a corrupt record the same truncation as samtools
-  (the whole batch holding it is dropped, unlike without `-@`).
+- `-@ N` switches noodles-bgzf to its multithreaded reader, compresses the BGZF blocks written on N threads, and, for
+  SAM output, formats in batches on N threads with htslib's batch rule: identical output, and on a corrupt record the
+  same truncation as samtools (the whole batch holding it is dropped, unlike without `-@`).
+- BGZF blocks are written by the port (out.rs): libdeflate at htslib's level, framed as noodles-bgzf frames them, so
+  the bytes are the ones noodles' writer gave (and htslib gives). With threads they are deflated on a pool of the
+  port's (tpool.rs) and written in order by the calling thread, at most 4 per thread in flight; several files can share
+  one pool, as collate's temporary files share htslib's. noodles-bgzf's multithreaded writer was dropped: its idle
+  rayon workers spin on a channel, and at `view -@ 8` on a CRAM they burned as much CPU as the decoding.
 - noodles-bgzf is built with its `libdeflate` feature (htslib also uses libdeflate); with the default zlib-rs
   backend most commands were 1.2-1.8x slower than samtools on synth_big, with it about 1.0-1.1x.
 - SIGPIPE is reset to the default, so `samtools view | head` ends like the C tool.
@@ -124,10 +132,48 @@ ported from the C.
 - bzip2 goes through the platform libbz2 (as the oracle links it), like zlib for gzip text: no new crates.
 - The .crai is gzip from the platform zlib's deflate (level 6, BGZF_BLOCK_SIZE pieces with Z_PARTIAL_FLUSH, then
   Z_FINISH), as bgzf "wg" writes it, so it is byte-identical to `samtools index`.
-- CRAM decoding is single-threaded (`-@` does not split it). CRAM 1.x and 4.0 and LZMA blocks are refused (the
-  oracle is built without lzma too). On mp_synth_M.v31.cram (207k reads, Apple M4 Pro, medians of 9): `view -c`
-  16 ms against samtools' 18, `view -u` 145 ms against 112 (htscodecs decodes rANS 32x16 with NEON, the port with
-  scalar code), `bcftools mpileup -f` 1.28 s against 1.32.
+- CRAM decoding with threads is htslib's thread pool on the input. Each command gives its CRAM input threads where
+  samtools does, with htslib's results-queue size: view, collate, fixmate, markdup (a pool of `-@ N`, qsize N*1.3+1),
+  sort (only past `-@ 1`), fastq (qsize 2N), flagstat, idxstats and index (`hts_set_threads`, 2N); quickcheck and
+  bcftools mpileup set none on their input. `cram_next_slice`'s threaded loop is ported with its rules: slices are
+  read and dispatched until the input queue holds qsize jobs (the slice is then held as `job_pending`) or more than
+  qsize results wait, so a few containers are in memory, as in htslib (view `-@ 8`: 366 MB peak against samtools'
+  325). A worker decodes a slice and converts all its records (`bulk_cram_to_bam`) into one packed buffer, reused; the
+  records come back in order. With a single worker (`-@ 1`) the worker was the bottleneck and the reading thread 11%
+  busy, so there the worker only checks that every record converts (`cram_to_bam`'s and `bam_set1`'s checks, with
+  their messages) and the reading thread converts each record as it reads it; a slice with a bad record still fails
+  as a whole, as in htslib. The references are shared behind one mutex (htslib's `ref_lock`), and a slice lends its
+  sequence to the records it decodes rather than cloning the `Arc` per record: eight threads bumping one reference
+  count had made each slice cost twice as much.
+- What htslib does differently with threads, the port does too: a failed slice reports "Slice decode failure"
+  (without threads "Failure to decode slice"); a CRAM cut inside a container header ends cleanly with threads (exit 0,
+  every record before the cut) and is an error without; a CRAM cut inside a slice is an error either way, but with
+  threads the slices already decoded ahead of the cut are dropped, and how many depends on the threads' timing (in the
+  C too, run to run), so that output is not reproducible.
+- SIMD: htscodecs' NEON rANS decoders for 32 states (order 0, and order 1's vector loop at shifts 10 and 12) are
+  ported through `std::arch` with the C's shuffles and its table layout (a row per context, kept per thread), and
+  picked on arm64 as `rans_dec_func` picks them; like the C, the order-0 one reads zeros past a cut input. Elsewhere
+  the scalar decoders run, and a test checks them against NEON on random streams (a test encoder: order 0, order 1 at
+  both shifts, 0 to 1 MiB) and on every rANS Nx16 and name-tokeniser block of the corpus CRAMs. SSE4.1/AVX2 versions
+  are not ported: the release is arm64 only (on x86-64 the scalar code gives the same bytes). The quality blocks of the
+  10M-read CRAM decode at 1.33 GB/s against 0.81 with the scalar code.
+- Single-thread work besides: the name tokeniser no longer allocates per name, MD5 has its 64 steps written out,
+  `cram_to_bam` writes in place.
+- CRAM 1.x and 4.0 and LZMA blocks are refused (the oracle is built without lzma too).
+- Speed on a 10M-read CRAM 3.1 (155 MB, 151 bp pairs, 50 Mb chr1; Apple M4 Pro, macOS, the C and the port run
+  alternately, medians of 3; wall s / CPU s / peak RSS MB):
+
+  | run | samtools 1.25 | port | port before (0.1.2) |
+  |---|---|---|---|
+  | `view -u` | 4.87 / 4.85 / 28 | 5.48 / 5.46 / 168 | 7.03 / 7.01 / 185 |
+  | `view -u -@ 1` | 4.96 / 5.70 / 152 | 4.42 / 5.80 / 153 | 7.00 / 7.31 / 183 |
+  | `view -u -@ 8` | 1.03 / 6.49 / 325 | 0.82 / 6.51 / 366 | 6.89 / 8.01 / 191 |
+  | `collate -@ 8 -u -O --reference` \| `fastq -n -F 0x900 -c 6 -1 -2 -0 -s` | 68.7 / 87.5 / 567 | 58.4 / 79.4 / 407 | 74.1 / 79.7 / 256 |
+
+  Without `-@` htslib loads only the slice's part of a reference (hence its 28 MB), the port the whole sequence; with
+  threads both load whole sequences. The pipeline's time is fastq's gzip at level 6 (one thread in both) once collate's
+  first pass is done. On mp_synth_M.v31.cram (207k reads, medians of 5) `bcftools mpileup -f` takes 1.31 s against
+  1.39.
 - CRAM input: view, index, idxstats, flagstat, quickcheck, sort, collate, fastq/fasta, fixmate, markdup and
   bcftools mpileup/mpileup-call; merge, cat and reheader still take BAM only.
 - Not supported: CRAM output, plain gzip or uncompressed BAM input, `--write-index`, sort by tag,

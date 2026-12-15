@@ -32,6 +32,13 @@ genome, 5 Mb, Apple M4 Pro) that is 1.9 s against bcftools' 5.3 s (2.2 s against
 Releases (macOS on Apple silicon) are on GitHub: `samtools-rs-VERSION-macos-arm64.tar.gz` with its SHA-256, made and
 checked by `.github/workflows/release.yml` (`scripts/package.zsh`). Bundling it with GenACGT: `docs/GENACGT.md`.
 
+CRAM input decodes on threads with `-@` where samtools gives its input threads (view, collate, fixmate, markdup, sort,
+fastq, flagstat, idxstats, index), as htslib's thread pool does it, with htscodecs' NEON rANS decoders ported; the
+output is samtools' byte for byte at every `-@` (on intact files: on a truncated one samtools' output with threads
+depends on timing; NOTES.md). On a 10M-read CRAM 3.1 (Apple M4 Pro, medians of 3): `view -u -@ 8`
+0.82 s against samtools' 1.03, `view -u -@ 1` 4.42 s against 4.96, `view -u` without `-@` 5.48 s against 4.87, and
+GenACGT's `collate -@ 8 | fastq` 58 s against 69 (NOTES.md has the table).
+
 `minibwa map` runs at the C's speed or faster: on a 200 Mb synthetic genome with a million read pairs, at `-t 1` and
 `-t 8` (NOTES.md has the numbers, `minibwa` section). `minibwa index` builds the C's index with libsais (ported) by
 default, and with `-l` by a low-memory builder of its own (the C's is GPL'd), faster than the C's `-l`.
