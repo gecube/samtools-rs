@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::bam::{BAM_FREVERSE, Header, Record, skip_aux};
-use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int, strtol};
+use crate::getopt::{HasArg::*, getopt_long, lo, parse_int, strtol};
 use crate::hts::{Bgzf, open_src};
 use crate::out::{BgzfOut, open_out};
 use crate::view::{Rd, sam_read1};
@@ -375,11 +375,11 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         lo("verbosity", Required, 1003),
         lo("output-fmt-option", Required, 1004),
     ];
-    let usage = || eprintln!("Usage: samtools sort [options...] [in.bam]");
+    let usage = || eprint!("{}", crate::usage::sort());
     let mut oo = crate::alnout::OutOpts::default();
     let p = match getopt_long(args, "l:m:nNo:O:T:@:t:MI:K:uRw:H", &longs) {
         Ok(p) => p,
-        Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => {
+        Err(_) => {
             usage();
             return 1;
         }
@@ -481,7 +481,14 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     if let Order::QueryName { .. } = order {
         order = Order::QueryName { natural };
     }
+    if p.operands.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return crate::usage::print(&crate::usage::sort(), true, 0);
+    }
     if p.operands.len() >= 2 {
+        // exactly two: probably the legacy <out.prefix>
+        if p.operands.len() == 2 {
+            eprintln!("[bam_sort] Use -T PREFIX / -o FILE to specify temporary and final output files");
+        }
         usage();
         return 1;
     }
@@ -1057,12 +1064,11 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         lo("verbosity", Required, 1003),
         lo("output-fmt-option", Required, 1004),
     ];
-    let usage = || eprintln!("Usage: samtools merge [options] -o <out.bam> [options] <in1.bam> ... <inN.bam>");
+    let usage = || eprint!("{}", crate::usage::merge());
     let mut oo = crate::alnout::OutOpts::default();
     let mut out_fmt = OutFmt::Auto;
     if args.len() == 1 {
-        usage();
-        return 0;
+        return crate::usage::print(&crate::usage::merge(), true, 0);
     }
     let p = match getopt_long(args, "h:nNru1R:o:f@:l:cps:b:O:t:XL:", &longs) {
         Ok(p) => p,

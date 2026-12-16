@@ -2,7 +2,7 @@
 
 use crate::alnout::{AlnOut, OutOpts, ext_is_bam, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record};
-use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int};
+use crate::getopt::{HasArg::*, getopt_long, lo, parse_int};
 use crate::samin::AlnIn;
 
 const BAM_FPAIRED: u16 = 1;
@@ -383,21 +383,18 @@ pub fn sanitize(h: &Header, b: &mut Record, flags: i32) -> Result<(), ()> {
 }
 
 fn usage() {
-    eprint!(
-        "Usage: samtools fixmate <in.nameSrt.bam> <out.nameSrt.bam>\nOptions:\n  -r           Remove unmapped reads and secondary alignments\n  -p           Disable FR proper pair check\n  -c           Add template cigar ct tag\n  -m           Add mate score tag\n  -u           Uncompressed output\n  -z, --sanitize FLAG[,FLAG]\n               Sanitize alignment fields [defaults to all types]\n  -M           Fix base modification tags (MM/ML/MN)\n  --no-PG      do not add a PG line\n"
-    );
+    eprint!("{}", crate::usage::fixmate());
 }
 
 pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
     if args.len() == 1 {
-        usage();
-        return 0;
+        return crate::usage::print(&crate::usage::fixmate(), true, 0);
     }
     let mut longs = global_longs(b'@' as i32, b'O' as i32);
     longs.push(lo("no-PG", No, 1));
     let p = match getopt_long(args, "rpcmMO:@:uz:", &longs) {
         Ok(p) => p,
-        Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => {
+        Err(_) => {
             usage();
             return 1;
         }

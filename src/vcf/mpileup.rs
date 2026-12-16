@@ -1312,8 +1312,9 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
     let mut file_list: Option<String> = None;
     let (pairs, rest) = match super::cmd::getopt(&args[1..], &opts()) {
         Ok(x) => x,
+        // getopt's message, then mpileup.c's default case
         Err(e) => {
-            eprintln!("mpileup: {e}");
+            eprint!("{e}Invalid option: '?'\n");
             return 1;
         }
     };
@@ -1428,8 +1429,7 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
         conf.flag &= !MPLP_NO_ORPHAN;
     }
     if args.len() == 1 {
-        eprintln!("\nUsage: bcftools mpileup [options] in1.bam [in2.bam [...]]\n");
-        return 1;
+        return super::usage::fail("", super::usage::MPILEUP, 1);
     }
     if fasta.is_none() && !noref {
         eprintln!(

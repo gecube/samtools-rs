@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::alnout::{AlnOut, OutOpts, ext_is_bam, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record, reg2bin};
-use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo};
+use crate::getopt::{HasArg::*, getopt_long, lo};
 use crate::posixre::Re;
 use crate::samin::{aux_parse, nt16};
 use crate::textin::{Kind, Lines, open_detect, text_reader};
@@ -342,13 +342,7 @@ fn aux_parse_c(s: &[u8], b: &mut Record, tags: Option<&HashSet<u16>>) -> Result<
 }
 
 fn usage(exit: i32) -> i32 {
-    let t = "Usage: samtools import [options] [file.fastq ...]\n";
-    if exit == 0 {
-        print!("{t}");
-    } else {
-        eprint!("{t}");
-    }
-    exit
+    crate::usage::print(&crate::usage::import(), exit == 0, exit)
 }
 
 const FQ_I1: usize = 0;
@@ -378,7 +372,7 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
     ]);
     let p = match getopt_long(args, "1:2:s:0:bhiT:r:R:o:O:u@:NUE", &longs) {
         Ok(p) => p,
-        Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => return usage(1),
+        Err(_) => return usage(1),
     };
     let s = |a: &[u8]| String::from_utf8_lossy(a).into_owned();
     let mut fns: [Option<String>; 6] = Default::default();

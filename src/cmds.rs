@@ -4,7 +4,7 @@
 use std::io::Write;
 
 use crate::bam::*;
-use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int};
+use crate::getopt::{HasArg::*, getopt_long, lo, parse_int};
 use crate::hts::{Bgzf, Compression, Format, detect_path, open_src};
 use crate::index::{IdxBuilder, Index, PushErr};
 use crate::out::open_out;
@@ -110,10 +110,7 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
     ];
     let p = match getopt_long(args, "@:O:", &longs) {
         Ok(p) => p,
-        Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => {
-            eprintln!("Usage: samtools flagstat [options] <in.bam>");
-            return 1;
-        }
+        Err(_) => return crate::usage::print(&crate::usage::flagstat(), false, 1),
     };
     let mut nthreads = 0;
     let mut fmt = b"default".to_vec();
@@ -130,13 +127,13 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
         } else if c == b'O' as i32 {
             fmt = a;
         } else if c == 1001 && !crate::hts::parse_verbosity(&a) {
-            eprintln!("Usage: samtools flagstat [options] <in.bam>");
-            return 1;
+            return crate::usage::print(&crate::usage::flagstat(), false, 1);
         }
     }
     if p.operands.len() != 1 {
-        eprintln!("Usage: samtools flagstat [options] <in.bam>");
-        return if p.operands.is_empty() { 0 } else { 1 };
+        // no file: the usage on stdout and success, as usage_exit(stdout, EXIT_SUCCESS)
+        let none = p.operands.is_empty();
+        return crate::usage::print(&crate::usage::flagstat(), none, if none { 0 } else { 1 });
     }
     let fname = arg_str(&p.operands[0]);
     let (mut rd, h) = match open_bam_or_cram(&fname, nthreads, None) {
@@ -272,10 +269,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
     let longs = [lo("threads", Required, b'@' as i32), lo("input-fmt", Required, 1000), lo("verbosity", Required, 1001)];
     let p = match getopt_long(args, "@:X", &longs) {
         Ok(p) => p,
-        Err(_) => {
-            eprintln!("Usage: samtools idxstats [options] <in.bam>");
-            return 1;
-        }
+        Err(_) => return crate::usage::print(&crate::usage::idxstats(), false, 1),
     };
     let mut nthreads = 0;
     let mut has_index_file = false;
@@ -288,14 +282,13 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
         } else if c == b'X' as i32 {
             has_index_file = true;
         } else if c == 1001 && !crate::hts::parse_verbosity(&a.unwrap_or_default()) {
-            eprintln!("Usage: samtools idxstats [options] <in.bam>");
-            return 1;
+            return crate::usage::print(&crate::usage::idxstats(), false, 1);
         }
     }
     let want = if has_index_file { 2 } else { 1 };
     if p.operands.len() != want {
-        eprintln!("Usage: samtools idxstats [options] <in.bam>");
-        return if p.operands.is_empty() { 0 } else { 1 };
+        let none = p.operands.is_empty();
+        return crate::usage::print(&crate::usage::idxstats(), none, if none { 0 } else { 1 });
     }
     let fname = arg_str(&p.operands[0]);
     let (rd0, h) = match open_bam_or_cram(&fname, 0, None) {
@@ -451,7 +444,7 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
         lo("min-shift", Required, b'm' as i32),
     ];
     let usage = || {
-        eprintln!("Usage: samtools index -M [-bc] [-m INT] <in1.bam> <in2.bam>...\n   or: samtools index [-bc] [-m INT] <in.bam> [out.index]");
+        eprint!("{}", crate::usage::INDEX);
     };
     let p = match getopt_long(args, "bcm:Mo:@:", &longs) {
         Ok(p) => p,
@@ -489,8 +482,7 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
     }
     let mut files: Vec<String> = p.operands.iter().map(|v| arg_str(v)).collect();
     if files.is_empty() {
-        usage();
-        return 0;
+        return crate::usage::print(crate::usage::INDEX, true, 0);
     }
     if files.len() == 2 && fn_idx.is_none() {
         let f2 = &files[1];
@@ -723,12 +715,10 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
 }
 
 pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
-    let p = match getopt_long(args, "vqu", &[]) {
+    // plain getopt(3): no long options, options end at the first file
+    let p = match crate::getopt::getopt_plain(args, "vqu") {
         Ok(p) => p,
-        Err(_) => {
-            eprintln!("Usage: samtools quickcheck [options] <input> [...]");
-            return 1;
-        }
+        Err(_) => return crate::usage::print(crate::usage::QUICKCHECK, false, 1),
     };
     let (mut verbose, mut quiet, mut unmapped) = (0, false, false);
     for (c, _) in p.opts {
@@ -740,8 +730,7 @@ pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
         }
     }
     if p.operands.is_empty() {
-        println!("Usage: samtools quickcheck [options] <input> [...]");
-        return 1;
+        return crate::usage::print(crate::usage::QUICKCHECK, true, 1);
     }
     if verbose >= 2 {
         eprintln!("verbosity set to {verbose}");

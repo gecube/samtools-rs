@@ -28,7 +28,8 @@ bytes the contract compares is ported from the C.
 | `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell`, `hts_log_warning` (hts_verbose) |
 | `out.rs` | bgzf.c writing: `bgzf_write` (BGZF_BLOCK_SIZE blocks), `bgzf_flush_try` (a record starts a new block when it does not fit), `bgzf_compress` (libdeflate at htslib's level map), `bgzf_close` (EOF block); with threads `bgzf_mt` / `bgzf_thread_pool` (blocks deflated on a pool, written in order; several files on one pool) |
 | `tpool.rs` | thread_pool.c, a pool with one process queue: `hts_tpool_init`, `hts_tpool_process_init`, `hts_tpool_dispatch2`, `hts_tpool_next_result_wait` (results in dispatch order), the `n_input` / `n_processing` / `n_output` counters (`hts_tpool_process_len`, `_sz`, `_empty`) |
-| `getopt.rs` | getopt_long with permutation, `strtol`, `parse_int_value` |
+| `getopt.rs` | getopt_long with permutation and the platform libc's error messages (opterr, `report_libc`: BSD on macOS, glibc elsewhere), getopt (quickcheck), `strtol`, `parse_int_value` |
+| `usage.rs`, `vcf/usage.rs` | the usage texts: bamtk.c and main.c `usage`, sam_opts.c `sam_global_opt_help`, and each command's usage function (bam2fq_usage and bamshuf.c's usage as functions, the others as the reference build prints them) |
 | `vcf/hdr.rs` | vcf.c `bcf_hdr_parse_line`, `bcf_hdr_register_hrec` (IDX, PASS replacement), `bcf_hrec_check`, `bcf_hdr_add_hrec`, `bcf_hdr_parse`, `bcf_hdr_parse_sample_line`, `bcf_hdr_format`, `bcf_hdr_dup`, `bcf_hdr_subset` |
 | `vcf/rec.rs` | vcf.c `bcf_enc_size`, `bcf_enc_int1`, `bcf_enc_vint`, `bcf_enc_vfloat`, `bcf_enc_vchar`, `bcf_dec_*`, `bcf_unpack`, `bcf1_sync`, `bcf_write1` body |
 | `vcf/text.rs` | vcf.c `vcf_parse` (`vcf_parse_filter`, `vcf_parse_info`, `vcf_parse_format_*` dict2/max3/alloc4/fill5/gt6/check7), dummy header lines, `get_rlen`, `vcf_format`, `bcf_fmt_array`, `bcf_fmt_array1`, `bcf_format_gt_v2`; `hts_str2int`, `hts_str2uint` |
@@ -181,6 +182,19 @@ bytes the contract compares is ported from the C.
   reader's Drop is hts_close's `[W::hts_close] ... probably truncated` when the last cram_read_container met the end
   without the EOF container (eof 2), from a pipe too; with `-@` htslib 1.25 has set eof to 1 by then (htslib#2238), so
   nothing unless not even the first container could be read, and next_slice_mt does the same.
+- Usage texts and option errors are the C's byte for byte: getopt's message as macOS libc prints it (the reference
+  platform: "samtools: invalid option -- Y", "bcftools: unrecognized option `--bogus'", "option `--o' is ambiguous",
+  "option `--no-PG' doesn't allow an argument", "option requires an argument -- o"; quickcheck's plain getopt
+  "quickcheck: illegal option -- Y"; view's own "samtools view: invalid option -- 'o'"; on Linux glibc's, named by
+  argv[0] as samtools and bcftools pass it, the command's name: "mpileup: invalid option -- 'z'", "view: option
+  '--output' requires an argument", "option '--o' is ambiguous; possibilities: '--output' '--output-fmt'", and
+  quickcheck's getopt permutes there), then the command's whole
+  usage on the stream and with the status the C picks (stdout and 0 for flagstat, idxstats, index, merge, fixmate,
+  faidx and import without arguments; quickcheck stdout and 1; view -?/--help the long help; bcftools 1, call 255,
+  mpileup's "Invalid option: '?'" without a usage). With no file and stdin a terminal, view, sort, collate, fastq
+  and bcftools view/query/index/sort/filter print the usage as the C does; the harness runs with stdin /dev/null.
+  `samtools help CMD` and `bcftools help CMD` run CMD alone. `samtools version`/`bcftools --version` stay the port's
+  own text. The usages of samtools coverage and mpileup and bcftools convert are not here.
 - `--verbosity N` sets hts_verbose as sam_global_opt does, in every command whose option table has it (view, sort,
   merge, cat, faidx, flagstat, idxstats, collate, fixmate, fastq, import, markdup; not index, reheader or quickcheck,
   which refuse it like the C: index's and quickcheck's getopt never reach parse_sam_global_opt). htslib's messages go

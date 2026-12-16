@@ -41,6 +41,7 @@ mod samin;
 mod sort;
 mod textin;
 mod tpool;
+mod usage;
 mod vcf;
 mod view;
 
@@ -82,8 +83,16 @@ fn main() {
         std::process::exit(vcf::cmd::main(rest));
     }
     if args.len() < 2 {
-        eprintln!("\nProgram: samtools (Tools for alignments in the SAM format)\nVersion: 1.25 (Rust port)\n\nUsage:   samtools <command> [options]\n");
-        std::process::exit(1);
+        std::process::exit(usage::print(usage::MAIN, false, 1));
+    }
+    // bamtk.c: "samtools help" prints the usage on stdout; "samtools help CMD [...]" runs "samtools CMD" alone, whose
+    // usage the command prints
+    let mut args = args;
+    if args[1].as_slice() == b"help" || args[1].as_slice() == b"--help" {
+        if args.len() == 2 {
+            std::process::exit(usage::print(usage::MAIN, true, 0));
+        }
+        args = vec![args[0].clone(), args[2].clone()];
     }
     let sub = &args[1..];
     let code = match args[1].as_slice() {

@@ -399,10 +399,11 @@ pub fn main_query(args: &[String]) -> i32 {
         o(b'o', "output", true),
         o(b'u', "allow-undef-tags", false),
         o(0, "verbosity", true),
+        o(b'h', "help", false),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
-        Err(e) => return fail1(&format!("query: {}\n", e)),
+        Err(e) => return super::usage::fail(&e, super::usage::QUERY, 1),
     };
     let (mut format, mut incl, mut excl, mut regions, mut targets, mut samples, mut out) =
         (String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new());
@@ -426,8 +427,17 @@ pub fn main_query(args: &[String]) -> i32 {
                     return fail(&m);
                 }
             }
+            "h" => return super::usage::fail("", super::usage::QUERY, 1),
             _ => {}
         }
+    }
+    // vcfquery.c checks the format before it opens anything: with no argument at all and the standard input a
+    // terminal, the usage
+    if !list && format.is_empty() {
+        if args.len() == 1 && rest.is_empty() && super::usage::stdin_is_tty() {
+            return super::usage::fail("", super::usage::QUERY, 1);
+        }
+        return fail("Error: Missing the --format option\n");
     }
     let fname = rest.first().cloned().unwrap_or_else(|| "-".into());
     let mut src = match Source::open(&fname, &regions, reg_file, &targets, tgt_file) {
@@ -446,10 +456,6 @@ pub fn main_query(args: &[String]) -> i32 {
         }
         let _ = bw.flush();
         return 0;
-    }
-    if format.is_empty() {
-        let _ = bw.flush();
-        return fail("Error: Missing the --format option\n");
     }
     let h = &src.r.header;
     let mut imap: Vec<usize> = (0..h.n_samples()).collect();
@@ -551,7 +557,7 @@ pub fn main_index(args: &[String]) -> i32 {
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
-        Err(e) => return fail1(&format!("index: {}\n", e)),
+        Err(e) => return super::usage::fail(&e, super::usage::INDEX, 1),
     };
     let (mut force, mut tbi) = (false, false);
     let mut min_shift = 14;
@@ -595,8 +601,11 @@ pub fn main_index(args: &[String]) -> i32 {
     if !(0..=30).contains(&min_shift) {
         return fail1(&format!("[E::main_vcfindex] expected min_shift in range [0,30] ({})\n", min_shift));
     }
-    let Some(fname) = rest.first().cloned() else {
-        return fail1("Usage: bcftools index [options] <in.bcf>|<in.vcf.gz>\n");
+    // no file: the standard input, unless it is a terminal
+    let fname = match rest.first() {
+        Some(f) => f.clone(),
+        None if super::usage::stdin_is_tty() => return super::usage::fail("", super::usage::INDEX, 1),
+        None => "-".to_string(),
     };
     if stats != 0 {
         return index_stats(&fname, stats);
@@ -738,10 +747,12 @@ pub fn main_sort(args: &[String]) -> i32 {
         o(0, "threads", true),
         o(b'v', "verbosity", true),
         o(b'W', "", false),
+        o(b'h', "help", false),
+        o(b'?', "", false),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
-        Err(e) => return fail1(&format!("sort: {}\n", e)),
+        Err(e) => return super::usage::fail(&e, super::usage::SORT, 1),
     };
     let (mut out, mut otype) = (String::new(), String::new());
     for (n, a) in ps {
@@ -753,8 +764,12 @@ pub fn main_sort(args: &[String]) -> i32 {
                     return fail(&m);
                 }
             }
+            "h" | "?" => return super::usage::fail("", super::usage::SORT, 1),
             _ => {}
         }
+    }
+    if rest.is_empty() && super::usage::stdin_is_tty() {
+        return super::usage::fail("", super::usage::SORT, 1);
     }
     let fname = rest.first().cloned().unwrap_or_else(|| "-".into());
     let mut r = match Reader::open(&fname) {
@@ -854,10 +869,12 @@ pub fn main_concat(args: &[String]) -> i32 {
         o(0, "threads", true),
         o(b'v', "verbose", true),
         o(b'v', "verbosity", true),
+        o(b'h', "", true),
+        o(b'?', "", false),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
-        Err(e) => return fail1(&format!("concat: {}\n", e)),
+        Err(e) => return super::usage::fail(&e, super::usage::CONCAT, 1),
     };
     let (mut out, mut otype, mut flist) = (String::new(), String::new(), String::new());
     let (mut naive, mut no_version, mut trust, mut overlaps) = (false, false, false, false);
@@ -893,6 +910,7 @@ pub fn main_concat(args: &[String]) -> i32 {
                 }
                 verbose = v != 0;
             }
+            "h" | "?" => return super::usage::fail("", super::usage::CONCAT, 1),
             _ => {}
         }
     }
@@ -902,7 +920,7 @@ pub fn main_concat(args: &[String]) -> i32 {
         files = l.into_iter().map(|x| String::from_utf8_lossy(&x).into_owned()).collect();
     }
     if files.is_empty() {
-        return fail1("Usage: bcftools concat [options] <A.vcf.gz> [<B.vcf.gz> [...]]\n");
+        return super::usage::fail("", super::usage::CONCAT, 1);
     }
     if remove_dups.is_some() && !overlaps {
         return fail("The -D option is supported only with -a\n");
@@ -1471,10 +1489,12 @@ pub fn main_filter(args: &[String]) -> i32 {
         o(b'T', "targets-file", true),
         o(0, "threads", true),
         o(b'v', "verbosity", true),
+        o(b'h', "", false),
+        o(b'?', "", false),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
-        Err(e) => return fail1(&format!("filter: {}\n", e)),
+        Err(e) => return super::usage::fail(&e, super::usage::FILTER, 1),
     };
     let (mut incl, mut excl, mut set_gt, mut soft, mut mode, mut out, mut otype, mut regions, mut targets) = (
         String::new(),
@@ -1507,8 +1527,12 @@ pub fn main_filter(args: &[String]) -> i32 {
                     return fail(&m);
                 }
             }
+            "h" | "?" => return super::usage::fail("", super::usage::FILTER, 1),
             _ => {}
         }
+    }
+    if rest.is_empty() && super::usage::stdin_is_tty() {
+        return super::usage::fail("", super::usage::FILTER, 1);
     }
     let fname = rest.first().cloned().unwrap_or_else(|| "-".into());
     let mut src = match Source::open(&fname, &regions, reg_file, &targets, tgt_file) {

@@ -12,9 +12,18 @@ use std::collections::{HashMap, HashSet};
 
 pub fn main(args: Vec<String>) -> i32 {
     if args.is_empty() {
-        eprint!("\nProgram: bcftools (Tools for variant calling and manipulating VCFs and BCFs)\nVersion: 1.25 (Rust port)\n\nUsage:   bcftools [--version|--version-only] [--help] <command> <argument>\n\nCommands: view query index sort concat filter convert\n\n");
-        return 1;
+        return super::usage::fail("", super::usage::MAIN, 1);
     }
+    // main.c: "bcftools help" prints the usage on stdout; "bcftools help CMD [...]" runs "bcftools CMD" alone
+    let mut args = args;
+    if matches!(args[0].as_str(), "help" | "--help" | "-h") {
+        if args.len() == 1 {
+            print!("{}", super::usage::MAIN);
+            return 0;
+        }
+        args = vec![args[1].clone()];
+    }
+    CMD.with(|c| *c.borrow_mut() = args[0].clone());
     match args[0].as_str() {
         "view" => main_view(&args),
         "query" => super::cmd2::main_query(&args),
@@ -36,8 +45,12 @@ pub fn main(args: Vec<String>) -> i32 {
             );
             0
         }
+        "--version-only" => {
+            println!("1.25+htslib-1.25");
+            0
+        }
         c => {
-            eprintln!("[main] unrecognized command '{}'", c);
+            eprintln!("[E::main] unrecognized command '{}'", c);
             1
         }
     }
@@ -78,7 +91,32 @@ pub const fn o(short: u8, long: &'static str, has_arg: bool) -> Opt {
     Opt { short, long, has_arg }
 }
 
-/// A getopt_long subset: (name, arg) pairs and the remaining arguments.
+/// A getopt_long subset: (name, arg) pairs and the remaining arguments. Long options match exactly or by an unambiguous
+/// prefix; an error is getopt's message as macOS libc prints it ("bcftools: unrecognized option `--bogus'"), with its
+/// newline, for the caller to print before the command's usage.
+/// macOS: BSD libc's getopt_long messages; elsewhere glibc's.
+const BSD: bool = cfg!(target_os = "macos");
+
+std::thread_local! {
+    /// argv[0] as bcftools' main passes it to a command (argv+1: the command's name), for glibc's messages.
+    static CMD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// A getopt_long message as the platform's C library words it: "bcftools: ..." (BSD), "view: ..." (glibc).
+fn libc_msg(m: &str) -> String {
+    if BSD { format!("bcftools: {m}\n") } else { CMD.with(|c| format!("{}: {m}\n", c.borrow())) }
+}
+
+/// An option in the platform's quotes: `--x' (BSD), '--x' (glibc).
+fn q(t: &str) -> String {
+    if BSD { format!("`{t}'") } else { format!("'{t}'") }
+}
+
+/// A short option in a message: Z (BSD), 'Z' (glibc).
+fn qc(c: char) -> String {
+    if BSD { c.to_string() } else { format!("'{c}'") }
+}
+
 pub fn getopt(args: &[String], opts: &[Opt]) -> Result<(Vec<(String, String)>, Vec<String>), String> {
     let mut out = Vec::new();
     let mut rest = Vec::new();
@@ -94,14 +132,46 @@ pub fn getopt(args: &[String], opts: &[Opt]) -> Result<(Vec<(String, String)>, V
                 Some((n, v)) => (n.to_string(), v.to_string(), true),
                 None => (a[2..].to_string(), String::new(), false),
             };
-            let Some(found) = opts.iter().rev().find(|x| x.long == name) else {
-                return Err(format!("unrecognized option '{}'", a));
+            let named = || opts.iter().rev().filter(|x| !x.long.is_empty());
+            let found = match named().find(|x| x.long == name) {
+                Some(x) => x,
+                None => {
+                    // several prefixes of one option (the same short option and argument) are not ambiguous
+                    let cands: Vec<&Opt> = named().filter(|x| x.long.starts_with(name.as_str())).collect();
+                    let Some(&first) = cands.last() else {
+                        return Err(libc_msg(&format!("unrecognized option {}", q(a))));
+                    };
+                    let same = |x: &&Opt| x.has_arg == first.has_arg && x.short == first.short && (x.short != 0 || x.long == first.long);
+                    if !cands.iter().all(same) {
+                        if BSD {
+                            return Err(libc_msg(&format!("option `--{}' is ambiguous", name)));
+                        }
+                        // glibc: the candidates in table order, the first and each later one that differs from it
+                        let mut list = String::new();
+                        let mut first: Option<&Opt> = None;
+                        for x in opts.iter().filter(|x| !x.long.is_empty() && x.long.starts_with(name.as_str())) {
+                            let differs = first.is_none_or(|f| x.has_arg != f.has_arg || x.short != f.short || (x.short == 0 && x.long != f.long));
+                            if differs {
+                                first.get_or_insert(x);
+                                list.push_str(&format!(" '--{}'", x.long));
+                            }
+                        }
+                        return Err(libc_msg(&format!("option '{}' is ambiguous; possibilities:{}", a, list)));
+                    }
+                    first
+                }
             };
+            // --write-index[=FMT] and --progress[=...] take an optional argument
+            if has && !found.has_arg && found.long != "write-index" && found.long != "progress" {
+                let n = if BSD { name.as_str() } else { found.long };
+                return Err(libc_msg(&format!("option {} doesn't allow an argument", q(&format!("--{n}")))));
+            }
             let key = if found.short != 0 { (found.short as char).to_string() } else { found.long.to_string() };
             let mut val = val;
             if found.has_arg && !has {
                 if i + 1 >= args.len() {
-                    return Err(format!("option '{}' requires an argument", a));
+                    let w = if BSD { a.clone() } else { format!("--{}", found.long) };
+                    return Err(libc_msg(&format!("option {} requires an argument", q(&w))));
                 }
                 i += 1;
                 val = args[i].clone();
@@ -115,13 +185,13 @@ pub fn getopt(args: &[String], opts: &[Opt]) -> Result<(Vec<(String, String)>, V
             let mut j = 1;
             while j < b.len() {
                 let Some(found) = opts.iter().rev().find(|x| x.short == b[j] && x.short != 0) else {
-                    return Err(format!("invalid option -- '{}'", b[j] as char));
+                    return Err(libc_msg(&format!("invalid option -- {}", qc(b[j] as char))));
                 };
                 if found.has_arg {
                     let mut val = a[j + 1..].to_string();
                     if val.is_empty() {
                         if i + 1 >= args.len() {
-                            return Err(format!("option requires an argument -- '{}'", b[j] as char));
+                            return Err(libc_msg(&format!("option requires an argument -- {}", qc(b[j] as char))));
                         }
                         i += 1;
                         val = args[i].clone();
@@ -290,17 +360,19 @@ fn overlap_span(rec: &mut Record, mode: u8) -> (i64, i64) {
 
 impl Source {
     pub fn open(fname: &str, regions: &str, reg_is_file: bool, targets: &str, tgt_is_file: bool) -> Result<Source, String> {
+        // view, query, filter and call name "-" so in their "Failed to read from" error
+        let shown = if fname == "-" { "standard input" } else { fname };
         let r = match Reader::open_sr(fname) {
             Ok(r) => r,
             Err((_, OpenErr::Empty)) | Err((_, OpenErr::Format)) => {
-                return Err(format!("Failed to read from {}: unknown file type", fname));
+                return Err(format!("Failed to read from {}: unknown file type", shown));
             }
             Err((_, OpenErr::Io(e))) => {
                 let m = match e.kind() {
                     std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
                     _ => e.to_string(),
                 };
-                return Err(format!("Failed to read from {}: {}", fname, m));
+                return Err(format!("Failed to read from {}: {}", shown, m));
             }
         };
         let mut s = Source {
@@ -320,15 +392,15 @@ impl Source {
         };
         if !regions.is_empty() {
             if s.r.comp != Comp::Bgzf {
-                return Err(format!("Failed to read from {}: not compressed with bgzip", fname));
+                return Err(format!("Failed to read from {}: not compressed with bgzip", shown));
             }
             let rs = if reg_is_file { read_region_file(regions) } else { parse_region_string(regions.as_bytes()) };
             let Some(rs) = rs else { return Err(format!("Failed to read the regions: {}", regions)) };
             let Some(ip) = find_index(fname, s.r.is_bcf) else {
-                return Err(format!("Failed to read from {}: could not load index", fname));
+                return Err(format!("Failed to read from {}: could not load index", shown));
             };
             let Some(l) = Loaded::load(&ip) else {
-                return Err(format!("Failed to read from {}: could not load index", fname));
+                return Err(format!("Failed to read from {}: could not load index", shown));
             };
             let names = l.tbx_names();
             s.idx = Some((l, names));
@@ -1466,6 +1538,10 @@ fn main_view(args: &[String]) -> i32 {
         o(b'o', "output", true),
         o(b'h', "header-only", false),
         o(b'H', "no-header", false),
+        // -I/--no-update and -n/--novel are refused, but listed in vcfview.c's order: glibc names every candidate of an
+        // ambiguous long option ("--no").
+        o(b'I', "no-update", false),
+        o(b'n', "novel", false),
         o(0, "no-version", false),
         o(b'r', "regions", true),
         o(b'R', "regions-file", true),
@@ -1492,7 +1568,7 @@ fn main_view(args: &[String]) -> i32 {
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
-        Err(e) => return fail1(&format!("view: {}\n", e)),
+        Err(e) => return super::usage::fail(&e, super::usage::VIEW, 1),
     };
     let (mut out, mut regions, mut targets, mut samples) = (String::new(), String::new(), String::new(), String::new());
     // -O and -l in the order given, as vcfview.c takes them: -l sets the level and makes the type compressed.
@@ -1542,6 +1618,7 @@ fn main_view(args: &[String]) -> i32 {
             "i" => incl = a,
             "e" => excl = a,
             "force-samples" => force = true,
+            "I" | "n" => return fail(&format!("bcftools view: -{n} is not supported by this port\n")),
             "threads" => n_threads = crate::getopt::strtol(a.as_bytes(), 10).0 as i32,
             "verbosity" => {
                 if let Err(m) = apply_verbosity(&a) {
@@ -1550,6 +1627,9 @@ fn main_view(args: &[String]) -> i32 {
             }
             _ => {}
         }
+    }
+    if rest.is_empty() && super::usage::stdin_is_tty() {
+        return super::usage::fail("", super::usage::VIEW, 1);
     }
     let fname = rest.first().cloned().unwrap_or_else(|| "-".into());
     let mut src = match Source::open(&fname, &regions, reg_file, &targets, tgt_file) {

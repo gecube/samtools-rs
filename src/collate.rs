@@ -6,7 +6,7 @@ use std::io;
 
 use crate::alnout::{AlnOut, OutOpts, ext_is_bam, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record};
-use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, parse_int};
+use crate::getopt::{HasArg::*, getopt_long, lo, parse_int};
 use crate::hts::{Bgzf, open_src};
 use crate::samin::AlnIn;
 use crate::out::BgzfOut;
@@ -183,10 +183,7 @@ impl Bin {
 }
 
 fn usage(n_files: i64, store: i64) -> i32 {
-    eprint!(
-        "Usage: samtools collate [options...] <in.bam> [<prefix>]\n\nOptions:\n      -O       Output to stdout\n      -o       Output file name (use prefix if not set)\n      -u       Uncompressed BAM output\n      -f       Fast (only primary alignments)\n      -r       Working reads stored (with -f) [{store}]\n      -l INT   Compression level [{DEF_CLEVEL}]\n      -n INT   Number of temporary files [{n_files}]\n      -T PREFIX\n               Write temporary files to PREFIX.nnnn.bam\n      --no-PG  do not add a PG line\n  <prefix> is required unless the -o or -O options are used.\n"
-    );
-    1
+    crate::usage::print(&crate::usage::collate(n_files, store), false, 1)
 }
 
 fn atoi(a: &[u8]) -> i64 {
@@ -206,7 +203,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
     let mut reference: Option<String> = None;
     let p = match getopt_long(args, "n:l:uOo:@:fr:T:", &longs) {
         Ok(p) => p,
-        Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => return usage(n_files, store),
+        Err(_) => return usage(n_files, store),
     };
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
@@ -259,8 +256,12 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
         prefix = Some(String::from_utf8_lossy(&ops[1]).into_owned());
     }
     if ops.is_empty() {
-        eprintln!("collate: no input filename specified.");
-        return usage(n_files, store);
+        // samtools collate alone on a terminal: the usage on stdout, without the message
+        let err = args.len() > 1 || !std::io::IsTerminal::is_terminal(&std::io::stdin());
+        if err {
+            eprintln!("collate: no input filename specified.");
+        }
+        return crate::usage::print(&crate::usage::collate(n_files, store), !err, 1);
     }
     if !(prefix.is_some() || is_stdout || output_file.is_some()) {
         return usage(n_files, store);

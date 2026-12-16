@@ -6,7 +6,7 @@ use std::io::Write;
 
 use crate::alnout::{AlnOut, OutOpts, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record, aux2i};
-use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo};
+use crate::getopt::{HasArg::*, getopt_long, lo};
 use crate::out::BgzfOut;
 use crate::posixre::Re;
 use crate::samin::AlnIn;
@@ -1105,8 +1105,7 @@ struct Tmp {
 }
 
 fn usage() -> i32 {
-    eprint!("\nUsage:  samtools markdup <input.bam> <output.bam>\n\n");
-    1
+    crate::usage::print(&crate::usage::markdup(), false, 1)
 }
 
 pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
@@ -1129,7 +1128,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     ]);
     let p = match getopt_long(args, "rsl:StT:O:@:f:d:cm:u", &longs) {
         Ok(p) => p,
-        Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => return usage(),
+        Err(_) => return usage(),
     };
     let s = |a: &[u8]| String::from_utf8_lossy(a).into_owned();
     let atoi = |a: &[u8]| crate::getopt::strtol(a, 10).0 as i32;

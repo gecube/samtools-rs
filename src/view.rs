@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use crate::bam::{Header, ReadErr, Record, skip_aux};
 use crate::expr::Filter;
-use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, longopt, parse_int};
+use crate::getopt::{GetoptError, HasArg::*, getopt_long_quiet, lo, longopt, parse_int};
 use crate::hts::Bgzf;
 use crate::index::Index;
 use crate::out::{BgzfOut, TextOut, open_out};
@@ -88,8 +88,7 @@ fn parse_aux_list(set: &mut Option<HashSet<u16>>, arg: &[u8]) -> bool {
 }
 
 fn usage_err() -> i32 {
-    eprintln!("Usage: samtools view [options] <in.bam>|<in.sam>|<in.cram> [region ...]");
-    1
+    crate::usage::print(&crate::usage::view_short(), false, 1)
 }
 
 enum Out {
@@ -355,6 +354,9 @@ pub fn sam_read1(r: &mut Bgzf, h: &Header, b: &mut Record) -> Result<bool, ReadE
 }
 
 pub fn main(args: &[Vec<u8>]) -> i32 {
+    if args.len() == 1 && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return crate::usage::print(&crate::usage::view_short(), true, 0);
+    }
     let longs = [
         lo("input-fmt", Required, longopt(b'-') + 1000),
         lo("input-fmt-option", Required, 1001),
@@ -388,17 +390,21 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         lo("uncompressed", No, b'u' as i32),
         lo("with-header", No, b'h' as i32),
     ];
-    let parsed = match getopt_long(args, "SbBcCt:h1Ho:O:q:f:F:G:ul:r:T:R:N:d:D:L:s:@:m:x:U:MXe:pPz:n", &longs) {
+    let parsed = match getopt_long_quiet(args, "SbBcCt:h1Ho:O:q:f:F:G:ul:r:T:R:N:d:D:L:s:@:m:x:U:MXe:pPz:n", &longs) {
         Ok(p) => p,
-        Err(GetoptError::Unknown(c, s)) => {
-            if c != 0 {
-                eprintln!("samtools view: invalid option -- '{}'", c as u8 as char);
-            } else {
-                eprintln!("samtools view: unrecognised option '{s}'");
-            }
+        // sam_view.c runs getopt_long with opterr = 0 and reports the error itself; '-?' is the long help
+        Err(GetoptError::Unknown(c, _)) if c == b'?' as i32 => return crate::usage::print(&crate::usage::view_long(), true, 0),
+        Err(GetoptError::Unknown(0, s)) => {
+            eprintln!("samtools view: unrecognised option '{s}'");
             return usage_err();
         }
-        Err(GetoptError::MissingArg) => return usage_err(),
+        // optopt: the option, or a long option's value, printed as one byte by %c
+        Err(GetoptError::Unknown(c, _) | GetoptError::MissingArg(c) | GetoptError::NoArgAllowed(c)) => {
+            let mut m = b"samtools view: invalid option -- '".to_vec();
+            m.extend_from_slice(&[c as u8, b'\'', b'\n']);
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), &m);
+            return usage_err();
+        }
     };
     let mut s = Settings {
         flag_on: 0,
@@ -570,10 +576,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             }
-            c if c == longopt(b'?') => {
-                eprintln!("Usage: samtools view [options] <in.bam>|<in.sam>|<in.cram> [region ...]");
-                return 0;
-            }
+            c if c == longopt(b'?') => return crate::usage::print(&crate::usage::view_long(), true, 0),
             1004 => {
                 if !crate::hts::parse_verbosity(&a) {
                     return usage_err();

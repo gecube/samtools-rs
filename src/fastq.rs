@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::Write;
 
 use crate::bam::{Header, Record};
-use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, longopt};
+use crate::getopt::{HasArg::*, getopt_long, lo, longopt};
 use crate::out::{BgzfOut, open_out};
 use crate::samin::AlnIn;
 
@@ -287,7 +287,7 @@ struct Opts {
 }
 
 fn usage(cmd: &str) {
-    eprintln!("Usage: samtools {cmd} [options...] <in.bam>");
+    eprint!("{}", crate::usage::fastq(cmd));
 }
 
 fn parse_long(a: &[u8], base: u32) -> Option<i64> {
@@ -358,7 +358,7 @@ fn parse_opts(args: &[Vec<u8>]) -> Result<Opts, i32> {
     ]);
     let p = match getopt_long(args, "0:1:2:o:f:F:G:niNOs:c:tT:v:@:d:D:U", &longs) {
         Ok(p) => p,
-        Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => {
+        Err(_) => {
             usage(&cmd);
             return Err(1);
         }
@@ -519,8 +519,7 @@ fn parse_opts(args: &[Vec<u8>]) -> Result<Opts, i32> {
         return Err(1);
     }
     if p.operands.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        usage(&cmd);
-        return Err(0);
+        return Err(crate::usage::print(&crate::usage::fastq(&cmd), true, 0));
     }
     o.fn_input = p.operands.first().map(|v| s(v)).unwrap_or_else(|| "-".into());
     Ok(o)

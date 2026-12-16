@@ -554,7 +554,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
     let (ps, rest) = match getopt(&argv[1..], OPTS) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("bcftools: {}", e);
+            eprint!("{}", e);
             return usage();
         }
     };

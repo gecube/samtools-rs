@@ -477,10 +477,7 @@ pub fn faidx_main(args: &[Vec<u8>]) -> i32 {
         lo("threads", Required, b'@' as i32),
         lo("verbosity", Required, 1003),
     ];
-    let usage = |to_err: bool| {
-        let m = "Usage: samtools faidx <file.fa|file.fa.gz> [<reg> [...]]";
-        if to_err { eprintln!("{m}") } else { println!("{m}") }
-    };
+    let usage = |to_err: bool| crate::usage::print(&crate::usage::faidx(), !to_err, 0);
     let p = match getopt_long(args, "ho:n:cr:fi@:", &longs) {
         Ok(p) => p,
         Err(_) => {

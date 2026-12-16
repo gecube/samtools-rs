@@ -154,13 +154,12 @@ pub fn main_convert(args: &[String]) -> i32 {
         o(0, "keep-duplicates", false),
         o(b'v', "verbosity", true),
         o(b'W', "write-index", false),
+        o(b'?', "", false),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
         Ok(x) => x,
-        Err(e) => {
-            eprintln!("convert: {}", e);
-            return fail1(USAGE);
-        }
+        // the getopt message comes formatted as the platform's libc words it, then the usage, as vcfconvert.c's usage()
+        Err(e) => return super::usage::fail(&e, USAGE, 1),
     };
     let mut a = Args {
         incl: false,
@@ -219,6 +218,7 @@ pub fn main_convert(args: &[String]) -> i32 {
             "H" => (mode, infname) = (Mode::Other("--haplegendsample2vcf"), Some(v)),
             "h" => (mode, a.out) = (Mode::Other("--haplegendsample"), v),
             "f" => a.fasta = Some(v),
+            "?" => return super::usage::fail("", USAGE, 1),
             "o" => a.out = v,
             "O" => match parse_otype(&v) {
                 Ok((m, l)) => {
@@ -265,8 +265,12 @@ fn open_vcf(a: &Args, infname: &str) -> Result<(Source, Option<Filter>), String>
     let mut src = match Source::open(infname, &a.regions, a.reg_file, &a.targets, a.tgt_file) {
         Ok(s) => s,
         Err(e) => {
+            // vcfconvert.c's "Failed to open %s" names stdin "-" (Source::open says "standard input")
             let e = match e.strip_prefix("Failed to read from ") {
-                Some(r) => format!("Failed to open {}", r),
+                Some(r) => match r.strip_prefix("standard input:") {
+                    Some(t) if infname == "-" => format!("Failed to open -:{}", t),
+                    _ => format!("Failed to open {}", r),
+                },
                 None => e,
             };
             return Err(format!("{}\n", e));

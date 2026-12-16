@@ -144,8 +144,19 @@ fn cat_detect(f: &str, stdin: &mut Option<Src>) -> std::io::Result<Format> {
 }
 
 pub fn cat_main(args: &[Vec<u8>]) -> i32 {
-    let longs = [lo("no-PG", No, 1), lo("verbosity", Required, 1002)];
-    let usage = || eprintln!("Usage: samtools cat [options] <in1.bam>  [... <inN.bam>]");
+    // SAM_OPT_GLOBAL_OPTIONS as bam_cat.c lists them (for getopt's messages); the port takes --verbosity of them
+    let longs = [
+        lo("input-fmt", Required, 2001),
+        lo("input-fmt-option", Required, 2002),
+        lo("output-fmt", Required, 2003),
+        lo("output-fmt-option", Required, 2004),
+        lo("reference", Required, 2005),
+        lo("threads", Required, 2006),
+        lo("write-index", No, 2007),
+        lo("verbosity", Required, 1002),
+        lo("no-PG", No, 1),
+    ];
+    let usage = || eprint!("{}", crate::usage::cat());
     let p = match getopt_long(args, "h:o:b:r:p:qf", &longs) {
         Ok(p) => p,
         Err(_) => {
@@ -188,6 +199,10 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
                     usage();
                     return 1;
                 }
+            }
+            2001..=2007 => {
+                eprintln!("samtools cat: option not supported by this port");
+                return 1;
             }
             _ => {
                 eprintln!("samtools cat: CRAM options are not supported by this port");
@@ -335,12 +350,11 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
 
 pub fn reheader_main(args: &[Vec<u8>]) -> i32 {
     let longs = [lo("help", No, b'h' as i32), lo("in-place", No, b'i' as i32), lo("no-PG", No, b'P' as i32), lo("command", Required, b'c' as i32)];
-    let usage = || {
-        eprintln!("Usage: samtools reheader [-P] in.header.sam in.bam > out.bam\n   or  samtools reheader [-P] -i in.header.sam file.cram");
-    };
+    let usage = || eprint!("{}", crate::usage::REHEADER);
     let p = match getopt_long(args, "hiPc:", &longs) {
         Ok(p) => p,
         Err(_) => {
+            eprintln!("Invalid option '?'");
             usage();
             return 1;
         }
@@ -350,10 +364,7 @@ pub fn reheader_main(args: &[Vec<u8>]) -> i32 {
         match *c as u8 {
             b'P' => no_pg = true,
             b'i' => inplace = true,
-            b'h' => {
-                usage();
-                return 0;
-            }
+            b'h' => return crate::usage::print(crate::usage::REHEADER, true, 0),
             _ => {
                 eprintln!("samtools reheader: -c is not supported by this port");
                 return 1;

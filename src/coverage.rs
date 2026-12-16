@@ -2,7 +2,7 @@
 //! (bam_mplp_*, without overlap detection), as a table or as a histogram.
 
 use crate::bam::{Header, Record, cigar_type};
-use crate::getopt::{GetoptError, HasArg, getopt_long, lo};
+use crate::getopt::{GetoptError, HasArg, getopt_long_quiet, lo};
 use crate::index::Index;
 use crate::numfmt::c_fmt;
 use crate::region::{HTS_POS_MAX, parse_region};
@@ -455,7 +455,8 @@ pub fn coverage_main(args: &[Vec<u8>]) -> i32 {
         lo("min-depth", HasArg::Required, 3),
     ];
     let short = "Ao:l:q:Q:hHw:r:b:md:D";
-    let parsed = match getopt_long(args, short, &longs) {
+    // opterr = 0: bam_coverage reports a bad option itself.
+    let parsed = match getopt_long_quiet(args, short, &longs) {
         Ok(p) => p,
         Err(e) => {
             match e {
@@ -469,17 +470,10 @@ pub fn coverage_main(args: &[Vec<u8>]) -> i32 {
                         err(&format!("invalid option -- '{}'", c as u8 as char));
                     }
                 }
-                GetoptError::MissingArg => {
-                    // the option without its argument is the last word: BSD getopt_long leaves its value in optopt
-                    let last = args.last().cloned().unwrap_or_default();
-                    let c = if let Some(name) = last.strip_prefix(b"--") {
-                        let name = name.split(|&c| c == b'=').next().unwrap_or(name);
-                        longs.iter().find(|l| l.name.as_bytes() == name).or_else(|| longs.iter().find(|l| l.name.as_bytes().starts_with(name)))
-                            .map(|l| l.val).unwrap_or(0)
-                    } else {
-                        last.last().copied().unwrap_or(0) as i32
-                    };
+                // getopt's optopt: the short option, or the long option's value
+                GetoptError::MissingArg(c) | GetoptError::NoArgAllowed(c) => {
                     if c != b'?' as i32 {
+                        let last = args.last().cloned().unwrap_or_default();
                         if c != 0 {
                             err(&format!("invalid option -- '{}'", c as u8 as char));
                         } else if last.starts_with(b"--") {

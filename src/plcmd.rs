@@ -1303,10 +1303,8 @@ pub fn mpileup_main(args: &[Vec<u8>]) -> i32 {
     };
     let parsed = match getopt_long(args, "Af:r:l:q:Q:RC:Bd:b:o:EG:6OsxXaM", &longs) {
         Ok(p) => p,
-        Err(e) => {
-            crate::getopt::report_libc(args, &longs, &e);
-            return usage(&conf);
-        }
+        // getopt_long has printed its message
+        Err(_) => return usage(&conf),
     };
     let mut file_list: Option<String> = None;
     let mut use_orphan = false;
