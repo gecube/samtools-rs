@@ -1339,7 +1339,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     }
     // sam_idx_save at the end of bam_mark_duplicates: the index of the written file.
     if ret == 0 && param.write_index {
-        if let Some(idx) = crate::alnout::auto_index(&fn_out, true) {
+        if let Some(idx) = crate::alnout::auto_index(&fn_out, true, true) {
             if crate::alnout::save_index("markdup: error, writing index failed", &fn_out, &idx, nthreads).is_err() {
                 return 1;
             }
@@ -1513,7 +1513,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
         eprintln!("samtools markdup: error writing header.\n");
         return 1;
     }
-    if param.write_index && crate::alnout::auto_index(&param.out_fn, out.is_bgzf()).is_none() {
+    if param.write_index && crate::alnout::auto_index(&param.out_fn, out.is_bgzf(), true).is_none() {
         return 1;
     }
     // Read groups: RG IDs in header order, numbered from 1.

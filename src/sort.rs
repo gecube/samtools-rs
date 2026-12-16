@@ -526,6 +526,9 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         }
         None => ".".to_string(),
     };
+    // bam_sort's stat(tmpprefix) leaves errno ENOENT when the prefix does not exist (<out>.tmp, not "." for
+    // stdout): print_error_errno's suffix below depends on it on Linux; macOS has ENOENT from an earlier lookup.
+    let enoent = cfg!(target_os = "macos") || std::fs::metadata(&prefix).is_err();
     if std::fs::metadata(&prefix).map(|m| m.is_dir()).unwrap_or(false) {
         if !prefix.ends_with('/') {
             prefix.push('/');
@@ -626,17 +629,17 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         eprintln!("samtools sort: failed to write header to \"{fnout}\"");
         return fail(&tmp);
     }
-    // write_buffer (one block in memory) fails to bam_sort_core_ext's "failed to create" with errno still ENOENT
-    // on macOS and 0 on Linux (print_error_errno then adds nothing); bam_merge_simple fails without a message.
+    // write_buffer (one block in memory) fails to bam_sort_core_ext's "failed to create", with the errno suffix
+    // when errno is still ENOENT (`enoent`); bam_merge_simple fails without a message.
     let single_failed = |single: bool| {
-        if single && cfg!(target_os = "macos") {
+        if single && enoent {
             eprintln!("samtools sort: failed to create \"{fnout}\": No such file or directory");
         } else if single {
             eprintln!("samtools sort: failed to create \"{fnout}\"");
         }
     };
     let idx = if write_index {
-        match crate::alnout::auto_index(&fnout, sink.is_bgzf()) {
+        match crate::alnout::auto_index(&fnout, sink.is_bgzf(), enoent) {
             Some(i) => Some(i),
             None => {
                 let _ = sink.close();
@@ -1287,7 +1290,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     }
     // auto_index: no message of merge's own when there is no index to write (standard output).
     let out_idx = if write_index {
-        match crate::alnout::auto_index(&fnout, sink.is_bgzf()) {
+        match crate::alnout::auto_index(&fnout, sink.is_bgzf(), true) {
             Some(i) => Some(i),
             None => {
                 let _ = sink.close();

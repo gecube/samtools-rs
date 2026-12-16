@@ -46,7 +46,7 @@ pub fn split_idx(path: &str) -> (&str, Option<&str>) {
 /// 14 CSI) for an output written with --write-index. "x.bam##idx##NAME" names it (BAI when NAME ends in .bai), else
 /// it is the output's name plus ".csi". None for standard output (no message: the command fails quietly), and, after
 /// sam_idx_init's refusal as samtools prints it, for an output that is not BGZF (plain SAM).
-pub fn auto_index(fn_out: &str, bgzf: bool) -> Option<(String, i32)> {
+pub fn auto_index(fn_out: &str, bgzf: bool, enoent: bool) -> Option<(String, i32)> {
     if fn_out.is_empty() || fn_out == "-" {
         return None;
     }
@@ -55,9 +55,10 @@ pub fn auto_index(fn_out: &str, bgzf: bool) -> Option<(String, i32)> {
         (file, None) => (format!("{file}.csi"), 14),
     };
     if !bgzf {
-        // errno is still ENOENT from an earlier failed lookup when sam_idx_init refuses on macOS; it is 0 on
-        // Linux, where print_error_errno adds no suffix.
-        if cfg!(target_os = "macos") {
+        // print_error_errno adds strerror(errno) when errno is set. `enoent`: the caller's errno is still ENOENT
+        // from an earlier failed lookup (always on macOS; on Linux after sort's stat of its absent temp prefix, and
+        // in merge), else 0 and no suffix.
+        if enoent {
             eprintln!("samtools auto_index: failed to open index \"{name}\" for writing: No such file or directory");
         } else {
             eprintln!("samtools auto_index: failed to open index \"{name}\" for writing");

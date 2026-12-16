@@ -701,7 +701,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
     // auto_index after the header; standard output has none, and view fails without a message of its own.
     let mut out_idx = None;
     if write_index && !s.is_count && ret == 0 {
-        out_idx = crate::alnout::auto_index(fn_out.as_deref().unwrap_or("-"), !matches!(out, Out::Sam(_)));
+        out_idx = crate::alnout::auto_index(fn_out.as_deref().unwrap_or("-"), !matches!(out, Out::Sam(_)), cfg!(target_os = "macos"));
         match &out_idx {
             Some((_, ms)) => {
                 let mut c = crate::alnout::IdxCheck::new(&h, *ms, matches!(out, Out::Bam(..)));
