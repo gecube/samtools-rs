@@ -50,6 +50,9 @@ struct Step {
     n_pe: i32,
     pes: [PeStat; 4],
     hits: Vec<Vec<Hit>>,
+    sam: Vec<Vec<u8>>,
+    tot_len: i64,
+    n_seq: usize,
 }
 
 /// Slots written by several threads, each slot by one.
@@ -62,6 +65,13 @@ impl<T> Slots<T> {
     unsafe fn get(&self, i: usize) -> &mut T {
         assert!(i < self.1);
         unsafe { &mut *self.0.add(i) }
+    }
+
+    /// SAFETY: each index in i..i + n is taken by one thread only.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn slice(&self, i: usize, n: usize) -> &mut [T] {
+        assert!(i + n <= self.1);
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(i), n) }
     }
 }
 
@@ -205,27 +215,20 @@ fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
     }
 }
 
-/// Step 2: the batch's SAM, written out a megabyte at a time (the C writes each fragment's lines with fwrite).
-fn write_step(opt: &Opt, idx: &Idx, s: &Step, rg_id: &[u8], out: &mut Vec<u8>, w: &mut dyn Write) -> i64 {
-    let mut tot_len = 0i64;
-    for k in 0..s.seg_off.len() {
-        if out.len() >= 1 << 20 {
-            // write errors are ignored as the C ignores fwrite's; SIGPIPE ends a closed pipe
-            let _ = w.write_all(out);
-            out.clear();
-        }
-        let seg_st = s.seg_off[k] as usize;
-        let seg_en = seg_st + s.seg_cnt[k] as usize;
-        let hits = &s.hits[seg_st..seg_en];
+/// The SAM lines of fragments (start, count) of seqs/hits, appended to out (the output loop of worker_pipeline's
+/// step 2).
+fn fmt_frags(opt: &Opt, idx: &Idx, seqs: &[BSeq], all_hits: &[Vec<Hit>], frags: impl Iterator<Item = (usize, usize)>, rg_id: &[u8], out: &mut Vec<u8>) {
+    for (seg_st, cnt) in frags {
+        let seg_en = seg_st + cnt;
+        let hits = &all_hits[seg_st..seg_en];
         for i in seg_st..seg_en {
-            let t = &s.seqs[i];
+            let t = &seqs[i];
             let mut mate_qlen = 0;
             if seg_en - seg_st > 1 {
                 let mate_idx = if i != seg_en - 1 { i + 1 } else { seg_st };
-                mate_qlen = s.seqs[mate_idx].seq.len() as i32;
+                mate_qlen = seqs[mate_idx].seq.len() as i32;
             }
-            tot_len += t.seq.len() as i64;
-            let hi = &s.hits[i];
+            let hi = &all_hits[i];
             if !hi.is_empty() {
                 let mut n_sec = 0;
                 for (j, h) in hi.iter().enumerate() {
@@ -254,7 +257,37 @@ fn write_step(opt: &Opt, idx: &Idx, s: &Step, rg_id: &[u8], out: &mut Vec<u8>, w
             }
         }
     }
-    tot_len
+}
+
+/// The batch's SAM formatted on the mapping threads, in chunks of fragments that keep their order; each chunk's reads
+/// and hits are freed once formatted. The writer then only writes (the C formats and writes on one thread).
+fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBuf]) {
+    const FRAGS: usize = 1024;
+    let n_frag = s.seg_off.len();
+    let n_chunk = n_frag.div_ceil(FRAGS);
+    s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
+    s.n_seq = s.seqs.len();
+    s.sam = (0..n_chunk).map(|_| Vec::new()).collect();
+    let sam = Slots(s.sam.as_mut_ptr(), n_chunk);
+    let seqs = Slots(s.seqs.as_mut_ptr(), s.seqs.len());
+    let hits = Slots(s.hits.as_mut_ptr(), s.hits.len());
+    let (seg_off, seg_cnt) = (&s.seg_off, &s.seg_cnt);
+    kt_for(bufs, n_chunk, |c, _| {
+        let (f0, f1) = (c * FRAGS, ((c + 1) * FRAGS).min(n_frag));
+        let r0 = seg_off[f0] as usize;
+        let r1 = seg_off[f1 - 1] as usize + seg_cnt[f1 - 1] as usize;
+        // SAFETY: the reads r0..r1 (fragments f0..f1) and chunk c are touched by this item only.
+        let (sq, ht, out) = unsafe { (seqs.slice(r0, r1 - r0), hits.slice(r0, r1 - r0), sam.get(c)) };
+        out.reserve(sq.iter().map(|t| t.name.len() + 2 * t.seq.len() + 160).sum());
+        let frags = (f0..f1).map(|f| (seg_off[f] as usize - r0, seg_cnt[f] as usize));
+        fmt_frags(opt, idx, sq, ht, frags, rg_id, out);
+        for x in sq.iter_mut() {
+            *x = BSeq::default();
+        }
+        for x in ht.iter_mut() {
+            *x = Vec::new();
+        }
+    });
 }
 
 /// worker_pipeline step 0: a batch, with fragments and sub-batches as the C sets them.
@@ -267,7 +300,7 @@ fn read_step(opt: &Opt, fps: &mut [BSeqFile]) -> Option<Step> {
         bseq_read(&mut fps[0], opt.mb_size, frag_mode, MIN_READ_CNT, opt.max_mb_size)?
     };
     let n_seq = seqs.len();
-    let mut s = Step { seqs: Vec::new(), seg_off: Vec::new(), seg_cnt: Vec::new(), sb_off: Vec::new(), sb_cnt: Vec::new(), n_pe: 0, pes: [PeStat { failed: true, ..Default::default() }; 4], hits: Vec::new() };
+    let mut s = Step { seqs: Vec::new(), seg_off: Vec::new(), seg_cnt: Vec::new(), sb_off: Vec::new(), sb_cnt: Vec::new(), n_pe: 0, pes: [PeStat { failed: true, ..Default::default() }; 4], hits: Vec::new(), sam: Vec::new(), tot_len: 0, n_seq: 0 };
     let mut j = 0usize;
     for i in 1..=n_seq {
         if i == n_seq || !frag_mode || !qname_same(&seqs[i - 1].name, &seqs[i].name) {
@@ -350,22 +383,24 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
         }
     }
     let mut bufs: Vec<WorkBuf> = (0..nt).map(|_| WorkBuf::default()).collect();
-    let write = |s: Step, buf: &mut Vec<u8>, out: &mut dyn Write| {
-        buf.clear();
-        let tot = write_step(opt, idx, &s, rg_id, buf, out);
-        let _ = out.write_all(buf);
+    // Step 2: the batch's SAM, formatted by fmt_step; write errors are ignored as the C ignores fwrite's, and SIGPIPE
+    // ends a closed pipe
+    let write = |s: Step, out: &mut dyn Write| {
+        for b in &s.sam {
+            let _ = out.write_all(b);
+        }
         if crate::VERBOSE >= 3 {
-            eprintln!("[M::worker_pipeline::{:.3}*{:.2}] mapped {} bp in {} sequences", realtime(), percent_cpu(), tot, s.seqs.len());
+            eprintln!("[M::worker_pipeline::{:.3}*{:.2}] mapped {} bp in {} sequences", realtime(), percent_cpu(), s.tot_len, s.n_seq);
         }
     };
     // As kt_pipeline with min(-t, 3) workers: at most that many batches in memory. One: read, map, write in turn;
     // two: the next batch read while one is mapped and written; three: reading, mapping and writing overlap.
     let depth = nt.min(3);
     if depth == 1 {
-        let mut buf: Vec<u8> = Vec::with_capacity(1 << 21);
         while let Some(mut s) = read_step(opt, &mut fps) {
             map_step(opt, idx, &mut s, &mut bufs);
-            write(s, &mut buf, &mut *out);
+            fmt_step(opt, idx, &mut s, rg_id, &mut bufs);
+            write(s, &mut *out);
         }
         let _ = out.flush();
         return 0;
@@ -380,10 +415,10 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
             }
         });
         if depth == 2 {
-            let mut buf: Vec<u8> = Vec::with_capacity(1 << 21);
             for mut s in rx_r {
                 map_step(opt, idx, &mut s, &mut bufs);
-                write(s, &mut buf, &mut *out);
+                fmt_step(opt, idx, &mut s, rg_id, &mut bufs);
+                write(s, &mut *out);
             }
             let _ = out.flush();
             return;
@@ -392,14 +427,14 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
         let out = &mut out;
         let write = &write;
         let writer = sc.spawn(move || {
-            let mut buf: Vec<u8> = Vec::with_capacity(1 << 21);
             for s in rx_w {
-                write(s, &mut buf, &mut **out);
+                write(s, &mut **out);
             }
             let _ = out.flush();
         });
         for mut s in rx_r {
             map_step(opt, idx, &mut s, &mut bufs);
+            fmt_step(opt, idx, &mut s, rg_id, &mut bufs);
             if tx_w.send(s).is_err() {
                 break;
             }
