@@ -1386,8 +1386,18 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     tmpprefix.push_str(&format!("samtools.{}.{}.tmp", std::process::id(), t));
     param.prefix = tmpprefix;
     param.out_fn = fn_out.clone();
-    let mut ret = mark_duplicates(&mut param, &mut rd, &mut out, nthreads);
-    let closed = if ret == 0 { out.close_index() } else { out.close().map(|_| false) };
+    let mut q = crate::alnout::RecQueue::new(&out, nthreads);
+    let mut ret = mark_duplicates(&mut param, &mut rd, &mut out, &mut q);
+    // The records still queued, as close would write them.
+    let flushed = q.flush(&mut out);
+    let closed = if flushed.is_err() {
+        let _ = out.close();
+        Err(())
+    } else if ret == 0 {
+        out.close_index()
+    } else {
+        out.close().map(|_| false)
+    };
     let indexed = match closed {
         Ok(i) => i,
         Err(()) => {
@@ -1553,7 +1563,7 @@ fn move_umi_to_tag(p: &Param, b: &mut Record) -> Result<(), ()> {
     Ok(())
 }
 
-fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads: usize) -> i32 {
+fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut crate::alnout::RecQueue) -> i32 {
     let mut h: Header = match rd.read_header() {
         Ok(h) => h,
         Err(()) => {
@@ -1663,7 +1673,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
         }
         1
     };
-    let write_rec = |st: &mut State, node: usize, tmp: &mut Option<Tmp>, out: &mut AlnOut, h: &Header| -> Result<(), ()> {
+    let write_rec = |st: &mut State, node: usize, tmp: &mut Option<Tmp>, out: &mut AlnOut, q: &mut crate::alnout::RecQueue, h: &Header| -> Result<(), ()> {
         let p = st.p;
         let rg = st.kl.nodes[node].read_group;
         if p.dc && st.kl.nodes[node].b.flag & FDUP == 0 {
@@ -1680,7 +1690,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
                 t.buf.clear();
                 r.map_err(|_| eprintln!("samtools markdup: error, writing temp output failed on final write.\n"))?;
             }
-        } else if out.write(h, &st.kl.nodes[node].b).is_err() {
+        } else if q.write(out, h, &mut st.kl.nodes[node].b).is_err() {
             eprintln!("samtools markdup: error, writing output failed on final write.\n");
             return Err(());
         }
@@ -1765,7 +1775,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
             if st_chain(&mut st, rq, &mut dup_list).is_err() {
                 return fail(&tmp);
             }
-            if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, &h).is_err() {
+            if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, &h).is_err() {
                 return fail(&tmp);
             }
             if st.kl.nodes[rq].pair_key.single == 0 {
@@ -1779,7 +1789,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
             st.kl.shift();
         }
         in_read = st.kl.pushp();
-        st.kl.nodes[in_read].b = Record::default();
+        crate::alnout::RecQueue::renew(&mut st.kl.nodes[in_read].b);
     }
     // write_out_end_of_list: the last slot is a fresh, empty record.
     loop {
@@ -1791,7 +1801,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
             if st_chain(&mut st, rq, &mut dup_list).is_err() {
                 return fail(&tmp);
             }
-            if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, &h).is_err() {
+            if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, &h).is_err() {
                 return fail(&tmp);
             }
         }
@@ -1847,7 +1857,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
                 {
                     b.aux_del(s);
                 }
-                if out.write(&h, &b).is_err() {
+                if q.write(out, &h, &mut b).is_err() {
                     eprintln!("samtools markdup: error, writing final output failed.\n");
                     return 1;
                 }

@@ -528,3 +528,138 @@ impl OutOpts {
         }
     }
 }
+
+/// Records for an AlnOut written as `AlnOut::write` one by one would, a BAM output's records written by a thread of
+/// their own while the caller goes on: the BGZF writer moves to that thread, which turns each part of QUEUE_PART
+/// records into BAM bytes and cuts its blocks from them with the same code (the blocks compressed on the -@ threads
+/// as before, the on-the-fly index given each record's entry in order), so the file and its index are unchanged.
+/// Other outputs, or fewer than two threads, write each record at once. A record BAM cannot hold is written by
+/// `write` after what is queued, so its error comes where it would. `flush` (the writer back in the AlnOut) before
+/// anything else is written to the output or it is closed.
+pub struct RecQueue {
+    on: bool,
+    cur: Vec<Record>,
+    writer: Option<QueueWriter>,
+    /// Records of written parts, their buffers given back for reading into.
+    spare: Vec<Record>,
+}
+
+struct QueueWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<Record>>,
+    back: std::sync::mpsc::Receiver<Vec<Record>>,
+    thread: std::thread::JoinHandle<(BgzfOut, io::Result<()>)>,
+}
+
+/// Records per part handed to the writer.
+const QUEUE_PART: usize = 1024;
+/// Parts waiting for the writer before the caller waits.
+const QUEUE_DEPTH: usize = 8;
+
+impl RecQueue {
+    pub fn new(out: &AlnOut, threads: usize) -> Self {
+        RecQueue { on: threads >= 2 && matches!(out, AlnOut::Bam(..)), cur: Vec::new(), writer: None, spare: Vec::new() }
+    }
+
+    /// Writes `b`, or queues it and leaves an empty record in its place.
+    #[inline]
+    pub fn write(&mut self, out: &mut AlnOut, h: &Header, b: &mut Record) -> Result<(), ()> {
+        if !self.on {
+            return out.write(h, b);
+        }
+        if !b.bam_writable() {
+            self.flush(out)?;
+            return out.write(h, b);
+        }
+        let fresh = self.fresh();
+        self.cur.push(std::mem::replace(b, fresh));
+        if self.cur.len() >= QUEUE_PART {
+            self.send(out)?;
+        }
+        Ok(())
+    }
+
+    /// `*b = Record::default()`, keeping its buffer.
+    #[inline]
+    pub fn renew(b: &mut Record) {
+        let mut data = std::mem::take(&mut b.data);
+        data.clear();
+        *b = Record { data, ..Record::default() };
+    }
+
+    #[inline]
+    fn fresh(&mut self) -> Record {
+        match self.spare.pop() {
+            Some(mut r) => {
+                Self::renew(&mut r);
+                r
+            }
+            None => Record::default(),
+        }
+    }
+
+    fn send(&mut self, out: &mut AlnOut) -> Result<(), ()> {
+        if self.writer.is_none() {
+            self.writer = Some(Self::start(out)?);
+        }
+        let wr = self.writer.as_ref().unwrap();
+        while let Ok(mut done) = wr.back.try_recv() {
+            if self.spare.len() < QUEUE_PART * QUEUE_DEPTH {
+                self.spare.append(&mut done);
+            }
+        }
+        let part = std::mem::replace(&mut self.cur, Vec::with_capacity(QUEUE_PART));
+        // A writer that stopped has failed: its error comes back from flush.
+        wr.tx.send(part).map_err(|_| ())
+    }
+
+    /// The BGZF writer moved to a thread, after what `AlnOut::write` has buffered.
+    fn start(out: &mut AlnOut) -> Result<QueueWriter, ()> {
+        let AlnOut::Bam(w, buf) = out else { return Err(()) };
+        if !buf.is_empty() {
+            let r = w.write_bam_records(buf);
+            buf.clear();
+            r.map_err(|_| ())?;
+        }
+        let mut w = std::mem::replace(w, BgzfOut::new(Box::new(io::sink()), Some(0), 0));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Record>>(QUEUE_DEPTH);
+        let (btx, back) = std::sync::mpsc::sync_channel::<Vec<Record>>(QUEUE_DEPTH + 2);
+        let thread = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            for part in rx {
+                bytes.clear();
+                let otf = w.otf_on();
+                for b in &part {
+                    if otf {
+                        w.otf_record(b.tid, b.pos, b.endpos(), b.flag & crate::bam::BAM_FUNMAP == 0);
+                    }
+                    // bam_writable was checked when the record was queued.
+                    let _ = b.write_bam(&mut bytes);
+                }
+                if let Err(e) = w.write_bam_records(&bytes) {
+                    return (w, Err(e));
+                }
+                let _ = btx.try_send(part);
+            }
+            (w, Ok(()))
+        });
+        Ok(QueueWriter { tx, back, thread })
+    }
+
+    /// Writes what is queued; the BGZF writer is back in `out`.
+    pub fn flush(&mut self, out: &mut AlnOut) -> Result<(), ()> {
+        let mut r = Ok(());
+        if !self.cur.is_empty() {
+            r = self.send(out);
+        }
+        if let Some(wr) = self.writer.take() {
+            drop(wr.tx);
+            let (w, res) = wr.thread.join().map_err(|_| ())?;
+            if let AlnOut::Bam(slot, _) = out {
+                *slot = w;
+            }
+            r = r.and(res.map_err(|_| ()));
+        }
+        self.cur.clear();
+        r
+    }
+}
