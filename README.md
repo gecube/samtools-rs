@@ -40,8 +40,9 @@ depends on timing; NOTES.md). On a 10M-read CRAM 3.1 (Apple M4 Pro, medians of 3
 0.82 s against samtools' 1.03, `view -u -@ 1` 4.42 s against 4.96, `view -u` without `-@` 5.48 s against 4.87, and
 GenACGT's `collate -@ 8 | fastq` 58 s against 69 (NOTES.md has the table).
 
-`minibwa map` runs at the C's speed or faster: on a 200 Mb synthetic genome with a million read pairs, at `-t 1` and
-`-t 8` (NOTES.md has the numbers, `minibwa` section). `minibwa index` builds the C's index with libsais (ported) by
+`minibwa map` gives the C's SAM byte for byte at well under half its CPU time and about half its wall time at `-t 8`
+and 12 (five million pairs on a 150 Mb genome), with `--mem`/`--profile` settings that trade memory for speed, down to
+less memory than the C (NOTES.md and docs/GENACGT.md have the numbers). `minibwa index` builds the C's index with libsais (ported) by
 default, and with `-l` by a low-memory builder of its own (the C's is GPL'd), faster than the C's `-l`.
 
 Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge, cat and reheader), SAM text or FASTQ/FASTA, output is

@@ -51,18 +51,18 @@ bytes the contract compares is ported from the C.
 | `cram/bz2.rs`, `cram/md5.rs` | bzip2 blocks through the platform libbz2 (`BZ2_bzBuffToBuffDecompress`); MD5 for the slice reference checksums |
 | `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfsort.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
 | `minibwa/main.rs` | minibwa r429 (lh3/minibwa 18bd00a) main.c: `main`, `usage`, `version` |
-| `minibwa/mapmain.rs` | map-main.c `main_map` (both option passes), `mb_map_file`, `worker_pipeline` (batches and fragments, "/1" "/2" trimming, sub-batches, per-batch insert sizes, output loop), `worker_for_se_batch`, `worker_for_pe`, `mb_insert_hdr`, `set_ins_size`, `yes_or_no`, `usage_map`; map-algo.c `mb_idx_load`; kthread.c `kt_for`/`kt_pipeline` as threads and channels |
+| `minibwa/mapmain.rs` | map-main.c `main_map` (both option passes), `mb_map_file`, `worker_pipeline` (batches and fragments, "/1" "/2" trimming, sub-batches, per-batch insert sizes, output loop), `worker_for_se_batch` (with apple-speed's sub-batch SA lookup), `worker_for_pe`, `mb_insert_hdr`, `set_ins_size`, `yes_or_no`, `usage_map`; map-algo.c `mb_idx_load`; kthread.c `kt_for`/`kt_pipeline` as threads and channels |
 | `minibwa/index.rs` | index.c `main_index`, `mb_bwt_libsais`, `sa_to_bwt` |
 | `minibwa/libsais.rs` | libsais.c/libsais64.c as minibwa bundles them: `libsais` (8-bit text, one thread) through `libsais_main_8u`, and of `libsais_main_32s_recursion` the 6k and 1k variants (the 4k and 2k ones fall back to 1k) |
 | `minibwa/bwtlow.rs` | `index -l`: the port's own blockwise BWT builder (bwtgen.c is GPL-2 and not ported); `mb_bwt_gen_sa`'s samples by LF walks from the block starts |
-| `minibwa/bwt.rs` | bwt.c: `mb_bwt_init_from_raw` (as an encoder fed in order), `mb_bwt_rank11/1a/2a`, `mb_bwt_extend`, `mb_bwt_smem_batch` (its queue and prefetches), `bwt_invPsi`, `mb_bwt_sa_batch`, `mb_bwt_count_kmer`, `mb_bwt_cache`, `mb_bwt_load`, `mb_bwt_save` |
+| `minibwa/bwt.rs` | bwt.c: `mb_bwt_init_from_raw` (as an encoder fed in order), `mb_bwt_rank11/1a/2a` (`rank_half`, `rank1a_core`), `mb_bwt_extend`, `mb_bwt_smem_batch` (its queue and prefetches; `se_forward`, `se_forward_end`, `se_text_base` and stages 7 to 9), `bwt_invPsi`, `mb_bwt_sa_batch`, `mb_bwt_count_kmer`, `mb_bwt_cache`, `mb_bwt_load`, `mb_bwt_save` |
 | `minibwa/l2b.rs` | l2bit.c: `l2b_import`, `l2b_format_seq` (the seeded base for ambiguous ones), `l2b_add_seq`, `l2b_save`, `l2b_load`, `l2b_save_pac`, `l2b_intv2cid`, `l2b_getseq`, `l2b_getambi` |
-| `minibwa/kseq.rs` | kseq.h (kstream, `ks_getuntil2`, `kseq_read`) over zlib's gzread; bseq.c `mb_bseq_read`, `mb_bseq_read_frag`, `kseq2bseq`, `mb_qname_same` |
+| `minibwa/kseq.rs` | kseq.h (kstream, `ks_getuntil2`, `kseq_read`) over zlib's gzread, made here or ahead on a thread; bseq.c `mb_bseq_read`, `mb_bseq_read_frag`, `kseq2bseq`, `mb_qname_same` |
 | `minibwa/ketopt.rs` | ketopt.h (argument permutation included: it shows in @PG CL) |
 | `minibwa/opt.rs` | options.c (`mb_opt_init`, `mb_opt_preset`, `mb_opt_adap`), minibwa.h flags |
-| `minibwa/seed.rs` | seed.c: `mb_seed_intv_batch`, `mb_seed_sort_dedup`, `mb_anchor`, `process_batch`, `mb_anchor_dedup`, `mb_anchor_sort` |
+| `minibwa/seed.rs` | seed.c: `mb_seed_intv_batch`, `mb_seed_sort_dedup`, `mb_anchor_rows`, `mb_anchor_sa` (`mb_anchor`), `process_batch`, `mb_anchor_dedup`, `mb_anchor_sort` |
 | `minibwa/lchain.rs` | lchain.c: `mb_lchain_dp`, `comput_sc`, `mb_chain_backtrack`, `mb_chain_bk_end`, `compact_a` |
-| `minibwa/hit.rs` | map-algo.c: `mb_gen_hit`, `mb_hit_set_coor`, `mb_cal_mblen`, `mb_cal_high_cov`, `mb_split_hit`, `mb_sync_hits`, `mb_set_parent`, `mb_set_sam_pri`, `mb_select_sub`, `mb_hit_sort`, `mb_filter_hits`, `mb_squeeze_a`, `mb_set_mapq`, `mb_set_inv_mapq`, `mb_map_sai` |
+| `minibwa/hit.rs` | map-algo.c: `mb_gen_hit`, `mb_hit_set_coor`, `mb_cal_mblen`, `mb_cal_high_cov`, `mb_split_hit`, `mb_sync_hits`, `mb_set_parent`, `mb_set_sam_pri`, `mb_select_sub`, `mb_hit_sort`, `mb_filter_hits`, `mb_squeeze_a`, `mb_set_mapq`, `mb_set_inv_mapq`, `mb_map_sai_sa` (`mb_map_sai`) |
 | `minibwa/align.rs` | align.c: `mb_align_skeleton`, `mb_align1`, `mb_align1_inv`, `mb_align_pair`, `mm_test_zdrop`, `mb_fix_cigar`, `mm_update_cigar_eqx`, `mb_update_extra`, `mb_append_cigar`, `mm_fix_bad_ends`, `mm_filter_bad_seeds(_alt)`, `mb_max_stretch`, `mb_update_dp_max` |
 | `minibwa/ksw2.rs`, `minibwa/simd.rs` | ksw2_extz2_sse.c, ksw2_extd2_sse.c, ksw2_ll_sse.c and ksw2.h (`ksw_backtrack`, `ksw_apply_zdrop`, `ksw_gen_nt4_mat`); s2n-lite.h, the C's mapping of the SSE intrinsics to NEON |
 | `minibwa/pe.rs` | pe.c: `mb_pestat`, `mb_pair_hits`, `mb_pair_score`, `mb_matesw`, `mb_matesw_core`, `mb_matesw_align`, `mb_ungap`, `mb_hit_sum_score`, `mb_pair` |
@@ -281,17 +281,53 @@ bytes the contract compares is ported from the C.
   as the fallback. They compute every 16-byte block the C computes, those outside the band included (their values feed
   the band's edges), on the C's buffer layout. A test checks the scalar lanes against NEON on random alignments; the
   x86-64 code type-checks (no x86-64 Mac at hand to run it).
+- `map` carries six changes of gecube/minibwa `apple-speed` (on r429 18bd00a), each of which leaves the SAM byte for
+  byte as r429's: the SA rows of a whole sub-batch looked up in one `sa_batch` call (03ac5f6); rank by popcount over
+  a half block, NEON `cnt` on aarch64, instead of the byte table (d3809d0; a test checks it against counting); a
+  size-1 interval extended forward by reading the reference text after an SA walk instead of a rank per base
+  (09857f7, the idea of the rejected lh3/minibwa#79); that SA value reused for its anchors (5f9eaa5, `SA_KNOWN`);
+  11-mers instead of 10-mers in the interval cache (7a68968, 96 MB more); and the M runs of `update_extra` scored in
+  integers, eight matching bases at once (9a9d154). Each was checked against r429's SAM (minus @PG) on 1M pairs of
+  the 150 Mb perf genome at `-t` 1, 4 and 12, 2M pairs without `-K`, the corpus mb inputs at `-t` 1, 4 and 12, and
+  hts-conformance slice 7.
 - The SMEM search (`mb_bwt_smem_batch`), the batched suffix-array lookup and the FM-index rank keep the C's prefetches
   (`prfm` on aarch64, `_mm_prefetch` on x86-64). The radix sorts are ksort.h's, as is (they are not stable, and equal
   keys end in their order).
-- Threads: a reader thread cuts the batches exactly as the C (`-K`; insert sizes are estimated per batch), the mapping
-  runs on `-t` threads over the C's sub-batches and then over the pairs, and a writer thread formats and writes; up to
-  three batches are in flight, as in kt_pipeline. Within a batch the threads only change who maps which read, not any
-  read's result, so the output is the same for every `-t` (the @PG CL aside). Scratch buffers (DP matrices, anchors,
-  chains) are kept per thread across reads. The system allocator is used: in a `sample` profile of `map -t 8` on a
-  200 Mb genome, malloc and free took about 1% of the samples, too little to pay for a new crate (mimalloc). The
-  writer flushes every megabyte of SAM and at most three batches are in flight (fewer for `-t` 1 and 2), which keeps
-  the port's peak memory at the C's.
+- Threads: with `-t` 2 or more each read file is decompressed on a thread of its own, which makes the gzread calls
+  the C's kstream makes, in the same sizes (16 kB) and order, so zlib returns the same bytes and stops at the same
+  place on a damaged stream, and parsed (kseq_read, kseq2bseq) on another, ahead of the batches; kseq2bseq's warning
+  is printed when the batch takes the record, where the C prints it. A batch thread cuts the batches from those
+  records exactly as the C (`-K`; insert sizes are estimated per batch), the mapping runs on `-t` threads over the
+  C's sub-batches, then over the pairs, then formats the SAM in chunks of 1024 fragments (freeing each chunk's reads
+  and hits), and a writer thread writes the chunks in order; up to three batches are in flight, as in kt_pipeline.
+  `-t 1` reads, maps, formats and writes in turn on one thread, as the C does. Within a batch the threads only change
+  who maps which read, not any read's result, so the output is the same for every `-t` (the @PG CL aside). Scratch
+  buffers (DP matrices, anchors, chains, the sub-batch's SA rows) are kept per thread across reads. The system
+  allocator is used: in a `sample` profile of `map -t 8` on a 200 Mb genome, malloc and free took about 1% of the
+  samples, too little to pay for a new crate (mimalloc).
+- Memory settings (opt.rs `MemOpt`; port-only `map` options, matched only when spelled out so that the C's
+  abbreviations such as `--k` for `--kalloc` keep their meaning, and left out of the C's usage text): `--kcache`
+  (k-mer interval cache length, 0 to 12; 4^k intervals of 32 bytes: 10 is r429's 32 MB, 11 apple-speed's 128 MB, 12
+  512 MB; independent of the genome's size), `--inflight` (batches in memory, 1 to 3; the C has 3 from `-t 3` on),
+  `--fmt-chunk` (fragments per SAM chunk formatted on the mapping threads and streamed to the writer, which puts
+  them back in order; before formatting a batch the mapping waits until the writer is done with the one before, so
+  about a batch of SAM at most waits for a slow output; 0 formats on the writer as the C), `--read-ahead` (bytes per
+  read file decompressed and parsed ahead on two threads of its own; 0 reads on the batch thread as the C) and
+  `--out-buf` (bytes the formatting writer gathers per write). `--mem=0..3` sets them all (default 2), `--profile
+  small|medium|large|max|auto` picks them for a class of Mac from one table (opt.rs `PROFILES`; auto reads
+  hw.memsize and hw.perflevel0.physicalcpu, and names its pick on stderr only above the default verbosity); an
+  option given overrides `--mem`, which overrides `--profile`. Every setting gives r429's SAM: checked at each level
+  and at extreme values (`--kcache=0/9/12`, `--fmt-chunk=1/7`, `--read-ahead=1/100k/64m`, `--inflight=1/2`,
+  `--out-buf=1`) on the perf and corpus inputs. `scripts/minibwa-tune.zsh` runs a grid of them, checks that the SAM
+  never changes and suggests `PROFILES` lines.
+- Buffers that pass between threads (SAM chunks, decompressed chunks, record batches, a batch's read and hit
+  arrays) are handed back and reused rather than freed: macOS's malloc kept freed large blocks resident ("Malloc
+  Large (empty)" in vmmap, 0.3 to 0.7 GB in a run on the perf genome).
+- Not the C's at `-t` 2 and more, before and after the changes above (found while checking them): kt_pipeline's
+  workers (two at `-t 2`, three beyond) each call the read step again after one of them got no batch, so the C reads
+  past the end once per worker. On well-formed input that reads nothing; on a FASTQ record that fails to parse, or
+  paired files of different lengths, the C prints the warning again and, after a bad record, maps the records that
+  follow it as one more batch. The port stops at the first empty read step, as the C does at `-t 1`.
 - `index`, default: libsais ported (Apache-2.0, bundled with minibwa; its notice is in THIRD_PARTY_NOTICES.md), one
   thread, the 32-bit index while the doubled genome fits as in the C and 64-bit past it. An SA-IS written for the port
   first was correct but 2.3 times slower than libsais.
@@ -329,3 +365,41 @@ bytes the contract compares is ported from the C.
   | `map -t 8 -Y -R`, corpus pe150 (5 runs) | 0.35 / 1.49 / 182 | 0.34 / 1.50 / 191 |
   | `map -t 8 -Y -R`, 1M pairs of 150 bp on the 200 Mb genome (5 runs) | 4.39 / 30.64 / 1666 | 4.22 / 29.72 / 1516 |
   | `map -t 1 -Y -R`, same reads (3 runs) | 29.86 / 29.76 / 1086 | 29.39 / 29.29 / 1073 |
+
+  Those were r429 against the port of r429. After the six apple-speed changes, the input threads and the formatting
+  on the mapping threads (`map -t N -Y -K 50m -R`, the hts-conformance perf genome of 150 Mb indexed by C r429; 1M
+  and all 5M pairs of 150 bp; the four programs run in turn, rotating, medians of 5; the Mac was shared, load 5 to
+  40; wall s / CPU s / peak RSS MB). "port before" is 3579061, "port after" the default settings before the memory
+  work below:
+
+  | run | C r429 | C apple-speed | port before | port after |
+  |---|---|---|---|---|
+  | 1M, `-t 1` | 14.23 / 14.20 / 583 | 6.43 / 6.08 / 672 | 13.74 / 13.67 / 677 | 5.69 / 5.61 / 774 |
+  | 1M, `-t 8` | 2.11 / 15.27 / 882 | 1.68 / 7.11 / 791 | 2.31 / 15.65 / 872 | 1.22 / 8.22 / 1147 |
+  | 1M, `-t 12` | 2.14 / 16.25 / 761 | 1.74 / 7.38 / 789 | 2.26 / 15.89 / 840 | 1.20 / 8.45 / 1157 |
+  | 5M, `-t 1` | 72.43 / 71.57 / 575 | 29.64 / 29.10 / 671 | 69.30 / 68.10 / 835 | 28.17 / 26.68 / 1297 |
+  | 5M, `-t 8` | 9.71 / 78.24 / 920 | 5.77 / 33.94 / 830 | 9.03 / 74.14 / 1511 | 5.08 / 38.67 / 1858 |
+  | 5M, `-t 12` | 9.78 / 81.75 / 824 | 6.46 / 35.12 / 825 | 11.97 / 79.88 / 1161 | 4.88 / 41.23 / 1635 |
+
+  The C apple-speed build is bound at `-t 8` and 12 by its one reader (gzip and parsing of both files) and its one
+  writer; the port's CPU at `-t 8`/12 is a little above its `-t 1` CPU only because more cores run at once (E cores,
+  clocks): the work is the same. Then the memory: the .l2b read without a copy of the file and the packed SA
+  (163e433, cherry-picked), the buffers handed back instead of freed, and the `--mem` levels (same runs, load 14 to
+  52; C r429 alongside):
+
+  | run | C r429 | `--mem=0` | `--mem=1` | `--mem=2` (default) | `--mem=3` |
+  |---|---|---|---|---|---|
+  | 1M, `-t 1` | 15.74 / 15.29 / 572 | 6.55 / 6.17 / 515 | 6.50 / 6.21 / 516 | 6.30 / 6.04 / 611 | 6.17 / 5.98 / 611 |
+  | 1M, `-t 8` | 2.86 / 16.59 / 862 | 2.03 / 7.27 / 660 | 1.36 / 7.41 / 847 | 1.33 / 7.38 / 899 | 1.52 / 7.54 / 945 |
+  | 1M, `-t 12` | 2.57 / 16.22 / 785 | 1.80 / 7.52 / 601 | 1.28 / 7.69 / 765 | 1.27 / 7.62 / 928 | 1.34 / 7.78 / 989 |
+  | 5M, `-t 1` | 86.60 / 80.77 / 570 | 32.16 / 29.63 / 515 | 30.14 / 29.14 / 517 | 28.61 / 27.84 / 613 | 34.21 / 29.46 / 613 |
+  | 5M, `-t 8` | 10.78 / 80.80 / 906 | 7.84 / 34.72 / 703 | 7.36 / 36.11 / 920 | 5.59 / 35.06 / 956 | 5.29 / 34.89 / 1018 |
+  | 5M, `-t 12` | 10.25 / 81.86 / 853 | 8.24 / 36.11 / 669 | 5.77 / 37.59 / 900 | 4.92 / 36.13 / 1032 | 4.52 / 35.88 / 1128 |
+
+  `--mem=0` maps in less memory than C r429 at every `-t` and still at about half its CPU. With `--read-ahead` the
+  batch thread keeps up, so all of the in-flight batches are whole at once: most of what `--mem=1` and up hold over
+  `--mem=0` is that, not the read-ahead buffers themselves. One setting at a time around the default (5M pairs,
+  3 runs, load 31 to 42; wall / CPU / RSS) is in docs/GENACGT.md. On a real index what scales with the genome is the
+  BWT, the packed SA and the .l2b (the C's sizes, the SA at 5 bytes per value instead of 8 for GRCh38: about 1.2 GB
+  under the C there); the k-mer cache does not (32/128/512 MB for `--kcache` 10/11/12); the batches, the read-ahead
+  and the SAM chunks scale with `-K` and the read length, and the per-thread scratch with `-t` (a few MB each).

@@ -141,15 +141,74 @@ minibwa map -t N -Y [-K 50m] -R '@RG\tID:...\tSM:...' [-H kitcard.txt] REF.fa R1
 for byte, with or without `-l`, so either program can map with an index the other built; the SAM is the C's byte for
 byte for every `-t` (only the @PG CL line differs when `-t` does, as in the C).
 
-It is about as fast as the C, not faster: the work is the same FM-index search and SIMD alignment, ported as they are.
-Measured with synthetic data on an Apple M4 Pro (the C and the port run alternately, medians; wall / CPU / peak memory):
+`map` is faster than the C at the same output: it carries six speedups of the FM-index search, the suffix-array
+lookups and the alignment scoring (from gecube/minibwa `apple-speed`, each of which keeps r429's SAM byte for byte),
+reads the two FASTQ files on threads of their own, and formats the SAM on the mapping threads. `index` is the C's.
+Measured on an Apple M4 Pro (14 cores, 24 GB) that was in use by other work (load 14 to 52), the programs run in turn,
+medians of 5; wall / CPU / peak memory:
 
 | | minibwa r429 | samtools-rs |
 |---|---|---|
 | `index`, 200 Mb genome | 11.9 s / 11.5 s / 2.3 GB | 11.2 s / 11.0 s / 2.3 GB |
 | `index -l`, 200 Mb genome | 116 s / 116 s / 560 MB | 100 s / 103 s / 518 MB |
-| `map -t 8 -Y -R`, 1M pairs of 150 bp on that genome | 4.39 s / 30.6 s / 1.67 GB | 4.22 s / 29.7 s / 1.52 GB |
-| `map -t 1 -Y -R`, same reads | 29.9 s / 29.8 s / 1.09 GB | 29.4 s / 29.3 s / 1.07 GB |
+| `map -t 12 -Y -K 50m -R`, 5M pairs of 150 bp, 150 Mb genome | 10.3 s / 81.9 s / 853 MB | 4.9 s / 36.1 s / 1032 MB |
+| `map -t 8 -Y -K 50m -R`, same | 10.8 s / 80.8 s / 906 MB | 5.6 s / 35.1 s / 956 MB |
+| `map -t 1 -Y -K 50m -R`, same | 86.6 s / 80.8 s / 570 MB | 28.6 s / 27.8 s / 613 MB |
+
+### Memory and speed settings
+
+None of these changes the SAM: every level, profile and value gives r429's output byte for byte (checked on the
+synthetic sets and hts-conformance slice 7). They trade memory for wall time.
+
+`--mem=0..3` sets everything at once (default 2):
+
+| `map ... -K 50m`, 5M pairs, 150 Mb genome | `-t 1` | `-t 8` | `-t 12` |
+|---|---|---|---|
+| minibwa r429 | 86.6 s / 80.8 s / 570 MB | 10.8 s / 80.8 s / 906 MB | 10.3 s / 81.9 s / 853 MB |
+| `--mem=0` (r429's cache and reading, below the C's memory) | 32.2 s / 29.6 s / 515 MB | 7.8 s / 34.7 s / 703 MB | 8.2 s / 36.1 s / 669 MB |
+| `--mem=1` | 30.1 s / 29.1 s / 517 MB | 7.4 s / 36.1 s / 920 MB | 5.8 s / 37.6 s / 900 MB |
+| `--mem=2` (default) | 28.6 s / 27.8 s / 613 MB | 5.6 s / 35.1 s / 956 MB | 4.9 s / 36.1 s / 1032 MB |
+| `--mem=3` | 34.2 s / 29.5 s / 613 MB | 5.3 s / 34.9 s / 1018 MB | 4.5 s / 35.9 s / 1128 MB |
+
+(1M pairs: NOTES.md. At `-t 1` only `--kcache` matters; the 34 s of `--mem=3` there is the shared machine.)
+
+Each setting has its own option, which overrides `--mem` (and `--mem` overrides `--profile`). Spell them out in full:
+they are the port's own, and minibwa's abbreviations of its own long options keep their meaning. One at a time around
+the default, 5M pairs, 3 runs each (load 31 to 42, so differences under about 5% are noise):
+
+| option | values (default) | memory | what it buys | `-t 8` | `-t 12` |
+|---|---|---|---|---|---|
+| (default) | | | | 4.8 s / 34.6 s / 934 MB | 4.7 s / 35.8 s / 1033 MB |
+| `--kcache` | 0, 8..12 (11) | 4^k x 32 B: 10 = 32 MB (r429), 11 = 128 MB, 12 = 512 MB; not the genome's size | a rank step saved per backward pass of the seed search | 10: 5.1 s / 35.4 s / 845 MB; 12: 5.3 s / 33.7 s / 1339 MB | 10: 5.2 s / 36.7 s / 928 MB; 12: 5.1 s / 34.6 s / 1405 MB |
+| `--read-ahead` | bytes per read file, 0 = as the C (8m) | the buffers themselves are small; with it the in-flight batches fill up (about +90 MB here) | gunzip and parsing off the batch thread, two threads per file | 0: 7.3 s / 34.4 s / 848 MB; 2m: 5.7 s / 926 MB; 32m: 4.8 s / 1007 MB | 0: 8.0 s / 35.0 s / 902 MB; 2m: 5.6 s / 919 MB; 32m: 4.3 s / 1095 MB |
+| `--fmt-chunk` | fragments per chunk, 0 = the writer formats as the C (1024) | about a batch of SAM at most, if the output is slow | SAM formatting on the mapping threads | 0: 5.0 s / 1070 MB; 256: 4.95 s / 937 MB; 4096: 4.8 s / 971 MB | 0: 5.6 s / 1034 MB; 256: 4.9 s / 980 MB; 4096: 5.1 s / 976 MB |
+| `--inflight` | 1..3 batches in memory (3) | one `-K` batch: about 100 to 200 MB at `-K 50m` | reading, mapping and writing overlap | 2: 6.7 s / 33.5 s / 840 MB | 2: 6.5 s / 34.8 s / 841 MB |
+| `--out-buf` | bytes per write when the writer formats (1m) | itself | fewer writes | | |
+
+Profiles (`--profile NAME`, or `--profile auto`, which picks by the Mac's memory and performance cores; with the
+default verbosity it prints nothing extra) set the same values for a class of Mac. They are one table in
+src/minibwa/opt.rs (`PROFILES`), a starting point from the measurements above, to be retuned:
+
+| profile | auto picks it from | settings | as measured above |
+|---|---|---|---|
+| `small` | under 24 GB | `--mem=0` | below r429's memory |
+| `medium` | 24 GB | `--mem=1` | |
+| `large` | 36 GB, 8 performance cores | `--mem=2` | |
+| `max` | 64 GB, 10 performance cores | `--mem=3` | |
+
+On a real genome the index dominates: the BWT and the .l2b are the C's sizes, and the sampled suffix array is kept
+in 5 bytes per value for GRCh38 instead of the C's 8 (about 1.2 GB less), so even the default maps below the C's
+memory there. The k-mer cache does not grow with the genome; the batches (`-K`), the read-ahead and the SAM chunks
+grow with `-K` and read length, the per-thread scratch with `-t` (a few MB per thread).
+
+`scripts/minibwa-tune.zsh` runs a grid of these on your own index and reads with GenACGT's arguments, checks that
+every run's SAM (minus @PG) hashes the same as the first, and prints wall, CPU and peak memory per setting, with
+suggested `PROFILES` lines (the fastest setting per `-t`, and the leanest within 5% of it):
+
+```
+scripts/minibwa-tune.zsh -b bin/minibwa -x GRCh38.fa -1 R1.fq.gz -2 R2.fq.gz -t "8 12" -n 3 \
+    kcache=10,11 read-ahead=0,8m,32m fmt-chunk=0,1024 inflight=2,3
+```
 
 Options outside GenACGT's are ported too (presets, scoring, pairing, `-b cs|ds|MD`, ...) but checked only on the
 synthetic sets; `map --meth`, `-f` (PAF), `--chain-only`, `index --meth` and the subcommands other than `index`, `map`
