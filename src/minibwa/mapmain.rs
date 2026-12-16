@@ -32,6 +32,14 @@ pub fn idx_load(prefix: &[u8]) -> Option<Idx> {
     Some(Idx { l2b, bwt })
 }
 
+impl Idx {
+    /// The l2b sequence when the BWT's text is it and its reverse complement (always without --meth, which the port
+    /// does not take), as minibwa apple-speed 09857f7 sets bwt->pac in mb_idx_load.
+    pub fn text(&self) -> Option<&[u64]> {
+        (self.bwt.seq_len == self.l2b.tot_len * 2).then_some(self.l2b.pac.as_slice())
+    }
+}
+
 struct Step {
     seqs: Vec<BSeq>,
     seg_off: Vec<i32>,
@@ -125,7 +133,7 @@ fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
         if b.sai.len() < n {
             b.sai.resize_with(n, Vec::new);
         }
-        crate::seed::seed_intv_batch(&idx.bwt, &qs, opt.min_len, opt.max_sub_occ, &mut b.sai[..n], &mut b.smem);
+        crate::seed::seed_intv_batch(&idx.bwt, idx.text(), &qs, opt.min_len, opt.max_sub_occ, &mut b.sai[..n], &mut b.smem);
         drop(qs);
         // the SA rows of all reads looked up at once (apple-speed 03ac5f6)
         b.rows.clear();

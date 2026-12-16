@@ -56,8 +56,9 @@ fn as_k<T>(a: &mut [Sai]) -> &mut [T] {
     unsafe { std::slice::from_raw_parts_mut(a.as_mut_ptr() as *mut T, a.len()) }
 }
 
-/// mb_seed_intv_batch: SMEMs, then sub-SMEMs inside the long ones with few occurrences, for a batch of queries.
-pub fn seed_intv_batch(bwt: &Bwt, seqs: &[&[u8]], min_len: i32, max_sub_occ: i32, v: &mut [Vec<Sai>], s: &mut Vec<SmemEntry>) {
+/// mb_seed_intv_batch: SMEMs, then sub-SMEMs inside the long ones with few occurrences, for a batch of queries; pac as
+/// in Bwt::smem_batch.
+pub fn seed_intv_batch(bwt: &Bwt, pac: Option<&[u64]>, seqs: &[&[u8]], min_len: i32, max_sub_occ: i32, v: &mut [Vec<Sai>], s: &mut Vec<SmemEntry>) {
     const MAX_BATCH: usize = 50;
     let n_seq = seqs.len();
     for x in v.iter_mut() {
@@ -70,7 +71,7 @@ pub fn seed_intv_batch(bwt: &Bwt, seqs: &[&[u8]], min_len: i32, max_sub_occ: i32
         for j in i..en {
             s.push(SmemEntry::new(min_len, 1, 0, seqs[j].len() as i32, seqs[j].as_ptr(), j));
         }
-        bwt.smem_batch(s, v);
+        bwt.smem_batch(pac, s, v);
         i = en;
     }
     let nv: Vec<usize> = v.iter().map(|x| x.len()).collect();
@@ -87,13 +88,13 @@ pub fn seed_intv_batch(bwt: &Bwt, seqs: &[&[u8]], min_len: i32, max_sub_occ: i32
             let ml = if half as i64 > min_len as i64 { half as i32 } else { min_len };
             s.push(SmemEntry::new(ml, (p.size + 1) as i32, st as i32, en as i32, seqs[i].as_ptr(), i));
             if s.len() == MAX_BATCH {
-                bwt.smem_batch(s, v);
+                bwt.smem_batch(pac, s, v);
                 s.clear();
             }
         }
     }
     if !s.is_empty() {
-        bwt.smem_batch(s, v);
+        bwt.smem_batch(pac, s, v);
         s.clear();
     }
 }

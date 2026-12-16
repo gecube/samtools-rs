@@ -517,9 +517,83 @@ impl Bwt {
         }
     }
 
+    /// se_forward (apple-speed 09857f7, the idea of lh3/minibwa#79): the start of a forward pass, or its next base.
+    /// With the text at hand (text: the BWT's text is the l2b sequence and its reverse complement), a size-1 interval
+    /// extends forward by a base iff its one occurrence in the text is followed by that base, so instead of a rank per
+    /// base the occurrence is found by an SA walk (stages 7 and 8; p.x[1] holds the row, p.info the steps) and the
+    /// text is read (stage 9). The interval is the same: x[0] does not change in a forward extension of size 1. Only
+    /// x[1] differs: it ends as the text position.
+    #[inline(always)]
+    fn se_forward(&self, text: bool, s: &mut SmemEntry) {
+        // SAFETY: s.i < s.en is inside the query.
+        if text && s.p.size == 1 && s.min_occ == 1 && s.i < s.en && unsafe { *s.q.add(s.i as usize) } < 4 {
+            let k = s.p.x[0];
+            s.p.x[1] = k;
+            s.p.info = 0;
+            if k & ((1u64 << self.sa_bit) - 1) == 0 {
+                prefetch(self.sa.as_ptr().wrapping_add((k >> self.sa_bit) as usize));
+                s.stage = 8;
+            } else {
+                self.block_prefetch(k);
+                s.stage = 7;
+            }
+        } else {
+            self.block_prefetch(s.p.x[1]); // prefetch for the forward pass
+            self.block_prefetch(s.p.x[1] + s.p.size);
+            s.stage = 4;
+        }
+    }
+
+    /// se_text_base: T[t] of the BWT's text, t < seq_len: the l2b sequence, then its reverse complement.
+    #[inline(always)]
+    fn se_text_base(&self, pac: &[u64], t: u64) -> u8 {
+        let half = self.seq_len >> 1;
+        let u = if t < half { t } else { self.seq_len - 1 - t };
+        let c = crate::l2b::get0(pac, u);
+        if t < half { c } else { 3 - c }
+    }
+
+    #[inline(always)]
+    fn se_text_prefetch(&self, pac: &[u64], t: u64) {
+        let half = self.seq_len >> 1;
+        if t < self.seq_len {
+            prefetch(pac.as_ptr().wrapping_add(((if t < half { t } else { self.seq_len - 1 - t }) >> 5) as usize));
+        }
+    }
+
+    /// se_forward_end: the forward pass can't extend s.p at s.i < s.en: the SMEM is saved and the second backward
+    /// pass starts.
+    #[inline(always)]
+    fn se_forward_end(&self, s: &mut SmemEntry, v: &mut [Vec<Sai>]) {
+        // SAFETY: indices inside the query, as in the C.
+        let q = |i: i32| unsafe { *s.q.add(i as usize) };
+        s.p.info = (s.x as u64) << 32 | s.i as u32 as u64;
+        v[s.v].push(s.p);
+        let pre_len = self.pre_len as i32;
+        if q(s.i) > 3 {
+            // if N, skip it and move back to stage 1
+            s.x = s.i + 1;
+            s.stage = 1;
+        } else if !self.pre.is_empty() && s.i - s.x - 1 >= pre_len {
+            s.kmer = 0;
+            for _ in 0..pre_len {
+                s.kmer = s.kmer << 2 | q(s.i) as u32;
+                s.i -= 1;
+            }
+            prefetch(self.pre.as_ptr().wrapping_add(s.kmer as usize));
+            s.stage = 5;
+        } else {
+            let c = q(s.i);
+            s.i -= 1;
+            self.set_intv(c, &mut s.p);
+            s.stage = 6;
+        }
+    }
+
     /// mb_bwt_smem_batch: the SMEM searches of a[] interleaved through a round-robin queue; each appends its
-    /// intervals to v[entry.v].
-    pub fn smem_batch(&self, a: &mut [SmemEntry], v: &mut [Vec<Sai>]) {
+    /// intervals to v[entry.v]. pac: the l2b sequence when the BWT's text is it and its reverse complement (the
+    /// forward passes then read the text past a size-1 interval), else None.
+    pub fn smem_batch(&self, pac: Option<&[u64]>, a: &mut [SmemEntry], v: &mut [Vec<Sai>]) {
         let n = a.len();
         let cap = crate::util::roundup32(n as u32) as usize;
         let mut tq = vec![0i32; cap];
@@ -535,6 +609,8 @@ impl Bwt {
         }
         let pre_len = self.pre_len as i32;
         let has_pre = !self.pre.is_empty();
+        let text = pac.is_some();
+        let sa_mask = (1u64 << self.sa_bit) - 1;
         while count > 0 {
             let idx = tq[front] as usize;
             front = (front + 1) & (cap - 1);
@@ -585,10 +661,8 @@ impl Bwt {
                 s.stage += 1;
             } else if s.stage == 3 {
                 if s.i < s.x {
-                    self.block_prefetch(s.p.x[1]);
-                    self.block_prefetch(s.p.x[1] + s.p.size);
                     s.i = s.x + s.min_len;
-                    s.stage = 4;
+                    self.se_forward(text, s);
                 } else {
                     self.se_one_step_back(s);
                 }
@@ -604,30 +678,12 @@ impl Bwt {
                         self.extend(&s.p, &mut ok, false);
                     }
                     if c >= 0 && (ok[c as usize].size as i64) >= s.min_occ as i64 {
+                        // stay in the forward pass
                         s.p = ok[c as usize];
                         s.i += 1;
-                        self.block_prefetch(s.p.x[1]);
-                        self.block_prefetch(s.p.x[1] + s.p.size);
+                        self.se_forward(text, s);
                     } else {
-                        s.p.info = (s.x as u64) << 32 | s.i as u32 as u64;
-                        v[s.v].push(s.p);
-                        if c < 0 {
-                            s.x = s.i + 1;
-                            s.stage = 1;
-                        } else if has_pre && s.i - s.x - 1 >= pre_len {
-                            s.kmer = 0;
-                            for _ in 0..pre_len {
-                                s.kmer = s.kmer << 2 | q(s.i) as u32;
-                                s.i -= 1;
-                            }
-                            prefetch(self.pre.as_ptr().wrapping_add(s.kmer as usize));
-                            s.stage = 5;
-                        } else {
-                            let c = q(s.i);
-                            s.i -= 1;
-                            self.set_intv(c, &mut s.p);
-                            s.stage = 6;
-                        }
+                        self.se_forward_end(s, v);
                     }
                 }
             } else if s.stage == 6 {
@@ -636,6 +692,41 @@ impl Bwt {
                     s.stage = 1;
                 } else {
                     self.se_one_step_back(s);
+                }
+            } else if s.stage == 7 {
+                // SA walk of the size-1 interval's row, one step per turn
+                let k = self.inv_psi(s.p.x[1]);
+                s.p.x[1] = k;
+                s.p.info += 1;
+                if k & sa_mask == 0 {
+                    prefetch(self.sa.as_ptr().wrapping_add((k >> self.sa_bit) as usize));
+                    s.stage = 8;
+                } else {
+                    self.block_prefetch(k);
+                }
+            } else if s.stage == 8 {
+                // the occurrence, as mb_bwt_sa gets it
+                let pos = s.p.info.wrapping_add(self.sa[(s.p.x[1] >> self.sa_bit) as usize]);
+                s.p.x[1] = pos;
+                self.se_text_prefetch(pac.unwrap(), pos + (s.i - s.x) as u64);
+                s.stage = 9;
+            } else if s.stage == 9 {
+                // forward pass on the text
+                let pac = pac.unwrap();
+                let mut t = s.p.x[1] + (s.i - s.x) as u64;
+                while s.i < s.en && t < self.seq_len {
+                    if q(s.i) != self.se_text_base(pac, t) {
+                        break;
+                    }
+                    s.i += 1;
+                    t += 1;
+                }
+                if s.i == s.en {
+                    s.p.info = (s.x as u64) << 32 | s.i as u32 as u64;
+                    v[s.v].push(s.p);
+                    push_back = false; // finished
+                } else {
+                    self.se_forward_end(s, v);
                 }
             }
             if push_back {
