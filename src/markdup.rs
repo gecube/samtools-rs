@@ -48,6 +48,61 @@ struct Key {
 #[derive(PartialEq, Eq, Hash)]
 struct HKey(i64, i8, i32, i8, i32, i32, i64, i8, i32);
 
+/// The read hashes' hasher (FxHash's multiply-rotate): the maps are never iterated, so the hash function decides
+/// nothing but speed, and SipHash was a tenth of markdup's time.
+#[derive(Default, Clone, Copy)]
+struct KeyHasher(u64);
+
+impl KeyHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            self.add(u64::from_le_bytes(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.add(v);
+    }
+    #[inline]
+    fn write_i8(&mut self, v: i8) {
+        self.add(v as u8 as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.add(v as u32 as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, v: i64) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.add(v as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type KeyMap<V> = HashMap<HKey, V, std::hash::BuildHasherDefault<KeyHasher>>;
+
 fn hkey(k: &Key) -> HKey {
     if k.single != 0 {
         HKey(k.this_coord, k.orientation, k.this_ref, k.single, k.barcode, k.read_group, 0, 0, 0)
@@ -572,8 +627,8 @@ struct Check {
 struct State<'a> {
     p: &'a Param,
     kl: KList,
-    pair_hash: HashMap<HKey, usize>,
-    single_hash: HashMap<HKey, usize>,
+    pair_hash: KeyMap<usize>,
+    single_hash: KeyMap<usize>,
     dup_hash: HashMap<Vec<u8>, DupMap>,
     stats: Vec<Stats>,
     warn_bc: i64,
@@ -1560,8 +1615,8 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
     let mut st = State {
         p,
         kl: KList::new(),
-        pair_hash: HashMap::new(),
-        single_hash: HashMap::new(),
+        pair_hash: KeyMap::default(),
+        single_hash: KeyMap::default(),
         dup_hash: HashMap::new(),
         stats: vec![Stats::default(); num_groups + 1],
         warn_bc: 0,
