@@ -1,7 +1,7 @@
 //! seed.c: SMEM and sub-SMEM seeding in batches, seed deduplication, and seed intervals to anchors (batched SA
 //! lookups), sorted by target position with contained anchors removed.
 
-use crate::bwt::{Bwt, Sai, SmemEntry};
+use crate::bwt::{Bwt, Sai, SmemEntry, SA_KNOWN};
 use crate::l2b::L2b;
 use crate::radix::{radix_sort, RKey};
 
@@ -217,7 +217,8 @@ fn process_batch(bwt: &Bwt, l2b: &L2b, aux: &[(i64, i64)], m: usize, b: &[(i64, 
     }
 }
 
-/// mb_anchor_rows (apple-speed 03ac5f6): the SA rows mb_anchor_sa looks up for u, in its order, appended to rows.
+/// mb_anchor_rows (apple-speed 03ac5f6): the SA rows mb_anchor_sa looks up for u, in its order, appended to rows; an
+/// SA value the batch SMEM search already found is given as SA_KNOWN | value (5f9eaa5).
 /// It sorts and deduplicates u, which mb_anchor_sa then expects. The rows of a whole sub-batch go to one sa_batch
 /// call, whose interleaved LF walks hide more memory latency than the few rows of one read.
 pub fn anchor_rows(u: &mut Vec<Sai>, max_occ: i32, rows: &mut Vec<u64>) {
@@ -229,7 +230,9 @@ pub fn anchor_rows(u: &mut Vec<Sai>, max_occ: i32, rows: &mut Vec<u64>) {
     for i in 1..=u.len() {
         if i == u.len() || u[i].x[0] != u[i0].x[0] || u[i].size != u[i0].size {
             let q = &u[i0];
-            if q.size <= max_occ as u64 {
+            if q.size == 1 && q.x[1] & SA_KNOWN != 0 {
+                rows.push(q.x[1]);
+            } else if q.size <= max_occ as u64 {
                 rows.extend((0..q.size).map(|j| q.x[0] + j));
             } else {
                 let mut n = 0i32;

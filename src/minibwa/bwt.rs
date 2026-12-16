@@ -5,6 +5,9 @@ use crate::util::prefetch;
 use std::io::{self, Read, Write};
 
 pub const MAGIC: &[u8; 4] = b"MBW\x02";
+/// MB_SA_KNOWN (apple-speed 5f9eaa5): in Sai::x[1] of a size-1 SMEM from the batch search, x[1] ^ SA_KNOWN is the SA
+/// value of x[0].
+pub const SA_KNOWN: u64 = 1 << 63;
 const CNT_SHIFT: u32 = 56;
 const CNT_MASK: u64 = (1u64 << CNT_SHIFT) - 1;
 
@@ -522,7 +525,7 @@ impl Bwt {
     /// extends forward by a base iff its one occurrence in the text is followed by that base, so instead of a rank per
     /// base the occurrence is found by an SA walk (stages 7 and 8; p.x[1] holds the row, p.info the steps) and the
     /// text is read (stage 9). The interval is the same: x[0] does not change in a forward extension of size 1. Only
-    /// x[1] differs: it ends as the text position.
+    /// x[1] differs: it ends as the text position, flagged SA_KNOWN so that the anchors do not look it up again.
     #[inline(always)]
     fn se_forward(&self, text: bool, s: &mut SmemEntry) {
         // SAFETY: s.i < s.en is inside the query.
@@ -707,13 +710,13 @@ impl Bwt {
             } else if s.stage == 8 {
                 // the occurrence, as mb_bwt_sa gets it
                 let pos = s.p.info.wrapping_add(self.sa[(s.p.x[1] >> self.sa_bit) as usize]);
-                s.p.x[1] = pos;
+                s.p.x[1] = pos | SA_KNOWN; // kept with the SMEM, so that its SA is not looked up again (5f9eaa5)
                 self.se_text_prefetch(pac.unwrap(), pos + (s.i - s.x) as u64);
                 s.stage = 9;
             } else if s.stage == 9 {
                 // forward pass on the text
                 let pac = pac.unwrap();
-                let mut t = s.p.x[1] + (s.i - s.x) as u64;
+                let mut t = (s.p.x[1] ^ SA_KNOWN) + (s.i - s.x) as u64;
                 while s.i < s.en && t < self.seq_len {
                     if q(s.i) != self.se_text_base(pac, t) {
                         break;

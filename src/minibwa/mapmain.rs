@@ -2,7 +2,7 @@
 //! threads, pair, write) of mb_map_file. Batches are cut exactly as the C cuts them (insert sizes are estimated per
 //! batch); within a batch the work is spread over threads, which does not change any read's result.
 
-use crate::bwt::{Bwt, Sai};
+use crate::bwt::{Bwt, Sai, SA_KNOWN};
 use crate::format::{escape, fmt_sam, sam_hdr};
 use crate::hit::{map_sai, Hit, MapBuf};
 use crate::ketopt::{ketopt, Ketopt, LongOpt, NO_ARG, OPT_ARG, REQ_ARG};
@@ -74,6 +74,7 @@ struct WorkBuf {
     smem: Vec<crate::bwt::SmemEntry>,
     rows: Vec<u64>,
     row_off: Vec<usize>,
+    unknown: Vec<u64>,
     z: Vec<(u64, u64)>,
 }
 
@@ -144,7 +145,19 @@ fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
             crate::seed::anchor_rows(&mut b.sai[k], oa.max_occ, &mut b.rows);
         }
         b.row_off.push(b.rows.len());
-        idx.bwt.sa_batch(&mut b.rows, &mut b.z);
+        // only the rows whose SA value the SMEM search has not found (apple-speed 5f9eaa5)
+        b.unknown.clear();
+        b.unknown.extend(b.rows.iter().filter(|&&r| r & SA_KNOWN == 0));
+        idx.bwt.sa_batch(&mut b.unknown, &mut b.z);
+        let mut m = 0;
+        for r in b.rows.iter_mut() {
+            if *r & SA_KNOWN != 0 {
+                *r ^= SA_KNOWN;
+            } else {
+                *r = b.unknown[m];
+                m += 1;
+            }
+        }
         for (k, &r) in ids.iter().enumerate() {
             let t = &seqs[r];
             let oa = opt.adap(t.seq.len() as i32);
