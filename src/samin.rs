@@ -16,13 +16,13 @@ pub enum AlnIn {
 }
 
 /// The text under a SAM reader: plain or gzip through Lines, BGZF through Bgzf (virtual offsets for an index).
-enum Text {
+pub(crate) enum Text {
     Lines(Lines),
     Bgzf(Bgzf),
 }
 
 impl Text {
-    fn getline(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
+    pub(crate) fn getline(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
         match self {
             Text::Lines(l) => l.getline(line),
             Text::Bgzf(b) => b.getline(line),

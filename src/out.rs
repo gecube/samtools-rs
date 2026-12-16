@@ -63,21 +63,43 @@ type DJob = (usize, Vec<u8>, Vec<u8>);
 /// (sink, the data buffer back, the block, its length)
 type DRes = (usize, Vec<u8>, Vec<u8>, io::Result<usize>);
 
+/// What the writer thread of a Deflater is given, in order.
+enum WMsg {
+    /// A new file (its index is the count of files added before it).
+    Add(Box<dyn Write + Send>),
+    /// A compressed block of a file: the buffer and its length; the buffer goes back for reuse.
+    Block(usize, Vec<u8>, usize),
+    /// The end of a file: its EOF block, a flush, and the file closed; the result goes back.
+    Finish(usize),
+}
+
 /// BGZF blocks compressed on a pool of threads and written in order to their files, as htslib's BGZF writers on a
 /// thread pool (bgzf_mt / bgzf_thread_pool) do; the files sharing one pool get their blocks in the order they gave
-/// them. The calling thread writes the compressed blocks.
+/// them. As htslib's bgzf_mt_writer, a thread of its own writes the compressed blocks to the files; a write error is
+/// reported by a later call for that file.
 pub struct Deflater {
     pool: Pool<DJob, DRes>,
-    sinks: Vec<Option<Box<dyn Write + Send>>>,
-    /// A write error of each sink, reported on its next call.
-    errs: Vec<Option<io::Error>>,
+    /// The number of files added.
+    nsinks: usize,
+    /// A write error of each sink, reported on its next call (set here or by the writer thread).
+    errs: Arc<Mutex<Vec<Option<io::Error>>>>,
     inflight: usize,
     max_inflight: usize,
     spare: Vec<Vec<u8>>,
     blocks: Vec<Vec<u8>>,
+    tx: Option<std::sync::mpsc::SyncSender<WMsg>>,
+    /// Block buffers back from the writer thread.
+    back: std::sync::mpsc::Receiver<Vec<u8>>,
+    /// Results of Finish.
+    done: std::sync::mpsc::Receiver<io::Result<()>>,
+    writer: Option<std::thread::JoinHandle<()>>,
 }
 
 pub type SharedDeflater = Arc<Mutex<Deflater>>;
+
+fn lock_errs(e: &Mutex<Vec<Option<io::Error>>>) -> MutexGuard<'_, Vec<Option<io::Error>>> {
+    e.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 impl Deflater {
     /// A pool of `threads` compressing at a zlib-style `level` as htslib maps it (htslib_level).
@@ -87,21 +109,67 @@ impl Deflater {
             let r = deflate_block(lvl, &src, &mut dst);
             (sink, src, dst, r)
         });
+        let max_inflight = 4 * threads.max(1);
+        let errs: Arc<Mutex<Vec<Option<io::Error>>>> = Arc::default();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WMsg>(2 * max_inflight);
+        let (btx, back) = std::sync::mpsc::channel();
+        let (dtx, done) = std::sync::mpsc::channel();
+        let werrs = errs.clone();
+        let writer = std::thread::spawn(move || {
+            let mut sinks: Vec<Option<Box<dyn Write + Send>>> = Vec::new();
+            let mut failed: Vec<bool> = Vec::new();
+            for m in rx {
+                match m {
+                    WMsg::Add(w) => {
+                        sinks.push(Some(w));
+                        failed.push(false);
+                    }
+                    WMsg::Block(sink, blk, n) => {
+                        if !failed[sink]
+                            && let Some(w) = sinks[sink].as_mut()
+                            && let Err(e) = w.write_all(&blk[..n])
+                        {
+                            failed[sink] = true;
+                            lock_errs(&werrs)[sink] = Some(e);
+                        }
+                        let _ = btx.send(blk);
+                    }
+                    WMsg::Finish(sink) => {
+                        let r = match sinks[sink].take() {
+                            Some(mut w) if !failed[sink] => w.write_all(&BGZF_EOF).and_then(|_| w.flush()),
+                            _ => Ok(()),
+                        };
+                        let _ = dtx.send(r);
+                    }
+                }
+            }
+        });
         Arc::new(Mutex::new(Deflater {
             pool,
-            sinks: Vec::new(),
-            errs: Vec::new(),
+            nsinks: 0,
+            errs,
             inflight: 0,
-            max_inflight: 4 * threads.max(1),
+            max_inflight,
             spare: Vec::new(),
             blocks: Vec::new(),
+            tx: Some(tx),
+            back,
+            done,
+            writer: Some(writer),
         }))
     }
 
+    fn send(&mut self, m: WMsg) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(m);
+        }
+    }
+
     fn add_sink(&mut self, w: Box<dyn Write + Send>) -> usize {
-        self.sinks.push(Some(w));
-        self.errs.push(None);
-        self.sinks.len() - 1
+        lock_errs(&self.errs).push(None);
+        self.send(WMsg::Add(w));
+        self.nsinks += 1;
+        self.nsinks - 1
     }
 
     /// A data buffer for a new block.
@@ -109,26 +177,27 @@ impl Deflater {
         self.spare.pop().unwrap_or_else(|| Vec::with_capacity(BLOCK))
     }
 
-    /// Writes the oldest block in flight to its file.
+    /// Hands the oldest block in flight to the writer thread.
     fn write_one(&mut self) {
         let Some((sink, mut src, blk, r)) = self.pool.next_result_wait() else { return };
         self.inflight -= 1;
-        if self.errs[sink].is_none() {
-            let w = r.and_then(|n| match self.sinks[sink].as_mut() {
-                Some(w) => w.write_all(&blk[..n]),
-                None => Ok(()),
-            });
-            if let Err(e) = w {
-                self.errs[sink] = Some(e);
+        match r {
+            Ok(n) => self.send(WMsg::Block(sink, blk, n)),
+            Err(e) => {
+                let mut errs = lock_errs(&self.errs);
+                if errs[sink].is_none() {
+                    errs[sink] = Some(e);
+                }
+                drop(errs);
+                self.blocks.push(blk);
             }
         }
         src.clear();
         self.spare.push(src);
-        self.blocks.push(blk);
     }
 
     fn take_err(&mut self, sink: usize) -> io::Result<()> {
-        match self.errs[sink].take() {
+        match lock_errs(&self.errs)[sink].take() {
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -136,6 +205,7 @@ impl Deflater {
 
     /// Queues `data` as the next block of `sink`.
     fn submit(&mut self, sink: usize, data: Vec<u8>) -> io::Result<()> {
+        self.blocks.extend(self.back.try_iter());
         let blk = self.blocks.pop().unwrap_or_default();
         self.pool.dispatch((sink, data, blk));
         self.inflight += 1;
@@ -150,10 +220,22 @@ impl Deflater {
         while self.inflight > 0 {
             self.write_one();
         }
+        self.send(WMsg::Finish(sink));
+        let r = if self.tx.is_some() { self.done.recv().unwrap_or(Ok(())) } else { Ok(()) };
         self.take_err(sink)?;
-        match self.sinks[sink].take() {
-            Some(mut w) => w.write_all(&BGZF_EOF).and_then(|_| w.flush()),
-            None => Ok(()),
+        r
+    }
+}
+
+impl Drop for Deflater {
+    /// The blocks in flight are written; files not finished are closed (flushed) without their EOF block.
+    fn drop(&mut self) {
+        while self.inflight > 0 {
+            self.write_one();
+        }
+        self.tx = None;
+        if let Some(t) = self.writer.take() {
+            let _ = t.join();
         }
     }
 }

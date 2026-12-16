@@ -6,12 +6,12 @@ use crate::alnout::{AlnOut, OutOpts, ext_is_bam, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record, reg2bin};
 use crate::getopt::{HasArg::*, getopt_long, lo};
 use crate::posixre::Re;
-use crate::samin::{aux_parse, nt16};
-use crate::textin::{Kind, Lines, open_detect, text_reader};
+use crate::samin::{Text, aux_parse, nt16};
+use crate::textin::{Kind, open_detect, text_reader};
 
 /// One FASTQ (or FASTA) input with htslib's fastq_state options.
 pub struct FastqIn {
-    lines: Option<Lines>,
+    lines: Option<Text>,
     kind: Kind,
     nprefix: u8,
     pub casava: bool,
@@ -23,6 +23,11 @@ pub struct FastqIn {
     regex: Option<Re>,
     name: Vec<u8>,
     line: Vec<u8>,
+    /// Buffers kept between records (comment, sequence, qualities, read name).
+    comment: Vec<u8>,
+    seq: Vec<u8>,
+    qual: Vec<u8>,
+    qn: Vec<u8>,
     /// FASTA: the '>' line read while looking for the end of the previous sequence.
     pending: Option<Vec<u8>>,
     fasta_eof: bool,
@@ -34,10 +39,17 @@ pub enum FqErr {
 }
 
 impl FastqIn {
-    pub fn open(path: &str) -> std::io::Result<FastqIn> {
-        let (kind, compressed, src) = open_detect(path)?;
+    /// `threads`: the -@ pool, which decompresses a BGZF input as htslib's reader on the pool does.
+    pub fn open(path: &str, threads: usize) -> std::io::Result<FastqIn> {
+        let (kind, compressed, mut src) = open_detect(path)?;
         let lines = match kind {
-            Kind::Fastq | Kind::Fasta | Kind::Empty | Kind::Other | Kind::Sam | Kind::Cram => Some(text_reader(src, compressed)?),
+            Kind::Fastq | Kind::Fasta | Kind::Empty | Kind::Other | Kind::Sam | Kind::Cram => {
+                // A BGZF file goes through htslib's BGZF reader (libdeflate, blocks on the pool); plain gzip
+                // through zlib's stream, as in hts_open.
+                let h = src.peek(18)?;
+                let bgzf = compressed && h.len() >= 18 && h[3] & 4 != 0 && &h[12..16] == b"BC\x02\x00";
+                Some(if bgzf { Text::Bgzf(crate::hts::Bgzf::new(src, threads)) } else { Text::Lines(text_reader(src, compressed)?) })
+            }
             Kind::Bam => None,
         };
         Ok(FastqIn {
@@ -53,6 +65,10 @@ impl FastqIn {
             regex: Re::new(b"^[^:]+:[^:]+:[^:]+:[^:]+:[^:]+:[^:]+:[^:]+:([^:#/]+)"),
             name: Vec::new(),
             line: Vec::new(),
+            comment: Vec::new(),
+            seq: Vec::new(),
+            qual: Vec::new(),
+            qn: Vec::new(),
             pending: None,
             fasta_eof: false,
         })
@@ -130,14 +146,14 @@ impl FastqIn {
                     return Err(FqErr::Eof);
                 }
                 match self.getline() {
-                    Ok(true) => self.name = self.line.clone(),
+                    Ok(true) => std::mem::swap(&mut self.name, &mut self.line),
                     Ok(false) => return Err(FqErr::Eof),
                     Err(()) => return Err(FqErr::Bad),
                 }
             }
         } else {
             match self.getline() {
-                Ok(true) => self.name = self.line.clone(),
+                Ok(true) => std::mem::swap(&mut self.name, &mut self.line),
                 Ok(false) => return Err(FqErr::Eof),
                 Err(()) => return Err(FqErr::Bad),
             }
@@ -172,9 +188,12 @@ impl FastqIn {
         while i < l && isspace(self.name[i]) {
             i += 1;
         }
-        let mut comment: Vec<u8> = self.name[i..].to_vec();
+        let mut comment = std::mem::take(&mut self.comment);
+        comment.clear();
+        comment.extend_from_slice(&self.name[i..]);
         // Sequence lines up to the '+' line (FASTA: up to the next '>' or EOF).
-        let mut seq = Vec::new();
+        let mut seq = std::mem::take(&mut self.seq);
+        seq.clear();
         loop {
             match self.getline() {
                 Ok(true) => {}
@@ -196,9 +215,9 @@ impl FastqIn {
             }
             seq.extend_from_slice(&self.line);
         }
-        let mut qual: Option<Vec<u8>> = None;
+        let mut q = std::mem::take(&mut self.qual);
+        q.clear();
         if !fasta {
-            let mut q = Vec::with_capacity(seq.len());
             let mut remainder = seq.len();
             loop {
                 match self.getline() {
@@ -217,7 +236,6 @@ impl FastqIn {
             for x in q.iter_mut() {
                 *x = x.wrapping_sub(b'!');
             }
-            qual = Some(q);
         }
         let mut flag: u16 = 4;
         let pflag: u16 = 8 | 1;
@@ -229,7 +247,9 @@ impl FastqIn {
             }
             name_l -= 2;
         }
-        let mut name: Vec<u8> = self.name[name_start.min(name_l)..name_l].to_vec();
+        let mut name = std::mem::take(&mut self.qn);
+        name.clear();
+        name.extend_from_slice(&self.name[name_start.min(name_l)..name_l]);
         let mut umi_seq: Vec<u8> = Vec::new();
         if !self.umi.is_empty()
             && let Some(re) = &self.regex
@@ -257,24 +277,31 @@ impl FastqIn {
                     }
                     let mut nn = full[..nl].to_vec();
                     nn.extend_from_slice(&full[eo..]);
-                    name = nn[name_start.min(nn.len())..].to_vec();
+                    name.clear();
+                    name.extend_from_slice(&nn[name_start.min(nn.len())..]);
                 }
             }
         }
         // bam_set1
-        let lqn = if name.is_empty() { 1 } else { name.len() };
-        let qn: Vec<u8> = if name.is_empty() { b"*".to_vec() } else { name };
+        if name.is_empty() {
+            name.push(b'*');
+        }
+        let lqn = name.len();
+        let qn = &name;
         if lqn > 254 {
             hts_err!("[E::bam_set1] Query name too long");
             return Err(FqErr::Bad);
         }
         let nuls = 4 - lqn % 4;
-        *b = Record { tid: -1, pos: -1, mtid: -1, mpos: -1, ..Default::default() };
+        let mut data = std::mem::take(&mut b.data);
+        data.clear();
+        data.reserve(lqn + nuls + seq.len().div_ceil(2) + seq.len() + 64);
+        *b = Record { tid: -1, pos: -1, mtid: -1, mpos: -1, data, ..Default::default() };
         b.bin = reg2bin(-1, 0, 14, 5) as u16;
         b.flag = flag;
         b.l_extranul = (nuls - 1) as u8;
         b.l_qname = (lqn + nuls) as u16;
-        b.data.extend_from_slice(&qn);
+        b.data.extend_from_slice(qn);
         b.data.extend(std::iter::repeat_n(0u8, nuls));
         b.l_qseq = seq.len() as i32;
         let mut k = 0;
@@ -285,10 +312,13 @@ impl FastqIn {
         if k < seq.len() {
             b.data.push(nt16(seq[k]) << 4);
         }
-        match &qual {
-            Some(q) => b.data.extend_from_slice(q),
-            None => b.data.extend(std::iter::repeat_n(0xffu8, seq.len())),
+        if fasta {
+            b.data.extend(std::iter::repeat_n(0xffu8, seq.len()));
+        } else {
+            b.data.extend_from_slice(&q);
         }
+        self.qn = name;
+        self.qual = q;
         let mut ok = true;
         if !umi_seq.is_empty() {
             b.aux_append(self.umi[0], b'Z', &umi_seq);
@@ -332,6 +362,8 @@ impl FastqIn {
                 ok = false;
             }
         }
+        self.seq = seq;
+        self.comment = comment;
         if ok { Ok(()) } else { Err(FqErr::Bad) }
     }
 }
@@ -468,7 +500,7 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
     let mut ret = 0;
     for (i, f) in fns.iter().enumerate() {
         let Some(f) = f else { continue };
-        let mut fq = match FastqIn::open(f) {
+        let mut fq = match FastqIn::open(f, nthreads) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("{f}: {e}");

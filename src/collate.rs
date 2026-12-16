@@ -356,8 +356,9 @@ fn bamshuf(
             }
         }
     };
-    // With -@ the temporary files share the thread pool (hts_set_opt(fpt[i], HTS_OPT_THREAD_POOL)).
-    let pool = if nthreads > 0 { Some(crate::out::Deflater::shared(nthreads, Some(1))) } else { None };
+    // With -@ the temporary files share the thread pool (hts_set_opt(fpt[i], HTS_OPT_THREAD_POOL)). Without it they
+    // are compressed on one thread beside the reading (the same blocks: only where the work is done differs).
+    let pool = Some(crate::out::Deflater::shared(nthreads.max(1), Some(1)));
     for _ in 0..n_files {
         loop {
             let path = format!("{pre}.{counter:04}.bam");
