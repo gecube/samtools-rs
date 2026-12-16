@@ -49,6 +49,14 @@ pub fn fmt_2f(d: f64) -> String {
     String::from_utf8_lossy(&b[..(n.max(0) as usize).min(b.len() - 1)]).into_owned()
 }
 
+/// C printf of one double with the given format (one conversion: "%.3g", "%7.2f", ...) through libc.
+pub fn c_fmt(fmt: &std::ffi::CStr, d: f64) -> String {
+    let mut b = [0u8; 400];
+    // SAFETY: the format takes exactly one double; a fixed-point double is at most ~312 bytes plus the width.
+    let n = unsafe { snprintf(b.as_mut_ptr(), b.len(), fmt.as_ptr().cast(), d) };
+    String::from_utf8_lossy(&b[..(n.max(0) as usize).min(b.len() - 1)]).into_owned()
+}
+
 /// htslib kstring.c kputd(): fast %g-like formatting with its own rounding.
 pub fn put_kputd(out: &mut Vec<u8>, mut d: f64) {
     if d == 0.0 {

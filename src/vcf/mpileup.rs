@@ -551,7 +551,7 @@ impl RefCache {
 
 // ---------------------------------------------------------------- BAM input with an index iterator
 
-enum ItState {
+pub(crate) enum ItState {
     Rest(u64),
     Chunks { tid: i32, beg: i64, end: i64, off: Vec<(u64, u64)>, i: isize, curr_off: u64 },
     Finished,
@@ -559,10 +559,10 @@ enum ItState {
     Cram,
 }
 
-struct InFile {
-    rd: Rd,
-    it: Option<ItState>,
-    idx: Option<Index>,
+pub(crate) struct InFile {
+    pub(crate) rd: Rd,
+    pub(crate) it: Option<ItState>,
+    pub(crate) idx: Option<Index>,
 }
 
 fn read1(rd: &mut Rd, h: &Header, b: &mut Record) -> i32 {
@@ -575,7 +575,7 @@ fn read1(rd: &mut Rd, h: &Header, b: &mut Record) -> i32 {
 
 impl InFile {
     /// sam_itr_next / sam_read1
-    fn next(&mut self, h: &Header, b: &mut Record) -> i32 {
+    pub(crate) fn next(&mut self, h: &Header, b: &mut Record) -> i32 {
         let rd = match &mut self.rd {
             Rd::Bam(_) | Rd::Sam(_) => &mut self.rd,
             Rd::Cram(c) => {
@@ -651,7 +651,7 @@ impl InFile {
 }
 
 /// sam_itr_querys
-fn itr_querys(idx: &Index, h: &mut Header, reg: &[u8]) -> Option<ItState> {
+pub(crate) fn itr_querys(idx: &Index, h: &mut Header, reg: &[u8]) -> Option<ItState> {
     match crate::view::query_region(idx, h, reg)? {
         crate::view::Iter::Rest(off) => Some(ItState::Rest(off)),
         crate::view::Iter::Finished => Some(ItState::Finished),

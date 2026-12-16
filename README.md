@@ -17,6 +17,7 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 | 5 | bcftools `mpileup`, `call` (GenACGT's arguments: gVCF, ploidy, `-R` panels, `-V indels`), and `mpileup-call` (both in one process) | 820 / 820 |
 | 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `sort`, `collate` \| `fastq`, `fixmate`, `markdup`, bcftools `mpileup` \| `call` | 5,534 / 5,534 |
 | 7 | minibwa r429 (`0.7-r429-dirty`, GenACGT's aligner): `index` (default, `-l`, `-b`), `map` (GenACGT's arguments: `-t`, `-Y`, `-R`, `-H`, `-K`; paired files, one file, stdin) | 75 / 75 |
+| 8 | `coverage` (GenACGT's arguments: `-r` per contig, `--reference` for CRAM, `view -u \| coverage -`; the table, the histogram `-m`/`-A`/`-D`/`-w`, `-q`, `-Q`, `-l`, `-d`, `--min-depth`, `--ff`/`--rf`, `-H`, `-o`, `-b`, several inputs) | 7,220 / 7,220 |
 
 The build gives three binaries: `samtools` and `bcftools` (one program under two names), and `minibwa`, a port of the
 short-read aligner GenACGT ships, whose index and SAM are the C's byte for byte. BGZF output (BAM, compressed VCF,

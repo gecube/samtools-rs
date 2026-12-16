@@ -17,6 +17,7 @@ mod bam;
 mod catrh;
 mod cmds;
 mod collate;
+mod coverage;
 mod cram;
 mod expr;
 mod faidx;
@@ -100,6 +101,7 @@ fn main() {
         b"fastq" | b"fasta" | b"bam2fq" => fastq::fastq_main(sub),
         b"import" => import::import_main(sub),
         b"markdup" => markdup::markdup_main(sub),
+        b"coverage" => coverage::coverage_main(sub),
         b"version" | b"--version" => {
             println!(
                 "samtools 1.25 (samtools-rs {})\nA Rust port of samtools 1.25's command-line interface, its output checked against \

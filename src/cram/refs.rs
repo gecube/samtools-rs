@@ -94,7 +94,8 @@ impl Inner {
         let fa_path = path.strip_suffix(".fai").filter(|_| path.len() > 4).unwrap_or(path);
         let Some(r) = fai_load(fa_path) else {
             hts_err!("[E::refs_load_fai] Failed to open reference file '{fa_path}'");
-            if is_err {
+            // hopen of the .fai fails after the FASTA itself opened: perror(fai_fn); a missing FASTA stops earlier
+            if is_err && std::path::Path::new(fa_path).exists() {
                 eprintln!("{fa_path}.fai: No such file or directory");
             }
             return Err(());

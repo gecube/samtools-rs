@@ -35,7 +35,7 @@ use crate::tpool::Pool;
 use io::{Block, COMPRESSION_HEADER, Container, Input, ReadCont, read_container};
 use slice::{CompHdr, ContInfo, Ctx, Packed, Slice};
 
-pub use slice::{ALL_FIELDS, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_RNAME, SAM_RNEXT, SAM_SEQ};
+pub use slice::{ALL_FIELDS, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_QUAL, SAM_RNAME, SAM_RNEXT, SAM_SEQ};
 
 /// cram_range: refid -2 none, -1 unmapped.
 #[derive(Clone, Copy)]
