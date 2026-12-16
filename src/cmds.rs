@@ -533,11 +533,23 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
 }
 
 /// sam_index_build3 for BAM with a BAI.
-pub fn build_index_pub(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
-    build_index(fname, fn_idx, nthreads)
+/// The index being built: BAI, or CSI (hts_idx_init with HTS_FMT_CSI).
+enum AnyIdx {
+    Bai(IdxBuilder),
+    Csi(crate::vcf::csi::Index),
+}
+
+/// A BAI (min_shift 0) or CSI (min_shift > 0, its levels from the longest reference as sam_idx_init and
+/// sam_index_build3 set them) of a BAM or BGZF SAM file, written to `fn_idx`; sam_index_build3's return codes.
+pub fn build_index_as(fname: &str, fn_idx: &str, min_shift: i32, nthreads: usize) -> i32 {
+    build_index_ms(fname, Some(fn_idx), min_shift, nthreads)
 }
 
 fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
+    build_index_ms(fname, fn_idx, 0, nthreads)
+}
+
+fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: usize) -> i32 {
     if is_cram_path(fname) {
         // sam_index_build3 -> cram_index_build: the .crai is created first, so it is left behind on failure too.
         let Ok(src) = open_src(fname) else { return -2 };
@@ -595,7 +607,13 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
         Rd::Sam(s) => s.first_off,
         _ => tell(&mut rd),
     };
-    let mut idx = IdxBuilder::new(h.names.len(), last_tell);
+    let mut idx = if min_shift > 0 {
+        let max_len = h.lens.iter().map(|&l| l as i64).max().unwrap_or(0);
+        let (ms, nl) = crate::vcf::csi::adjust_csi(max_len, min_shift, 0);
+        AnyIdx::Csi(crate::vcf::csi::Index::new(h.names.len(), last_tell, ms, nl))
+    } else {
+        AnyIdx::Bai(IdxBuilder::new(h.names.len(), last_tell))
+    };
     let mut b = Record::default();
     loop {
         // A failure here leaves errno at ENOENT (from hts_open, macOS) unless threads ran (-5: samtools index adds it).
@@ -607,7 +625,15 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
         }
         let off = tell(&mut rd);
         last_tell = off;
-        if let Err(e) = idx.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0) {
+        let pushed = match &mut idx {
+            AnyIdx::Bai(i) => i.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0),
+            // csi's push prints htslib's message itself.
+            AnyIdx::Csi(i) => match i.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0) {
+                Ok(()) => Ok(()),
+                Err(()) => return fail,
+            },
+        };
+        if let Err(e) = pushed {
             match e {
                 PushErr::Unsorted(tid, a, c) => {
                     hts_err!("[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}", tid + 1, a + 1, c + 1)
@@ -632,13 +658,21 @@ fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
     // htslib's bgzf_tell after the EOF read is still the offset after the last record (the EOF
     // marker block does not move block_address); noodles' virtual position has moved past the
     // EOF block by then, so use the offset taken after the last record.
-    idx.finish(last_tell);
-    let bytes = idx.bai_bytes();
     let out = match fn_idx {
         Some(p) => p.to_string(),
         None => format!("{fname}.bai"),
     };
-    match std::fs::write(&out, &bytes) {
+    let written = match &mut idx {
+        AnyIdx::Bai(i) => {
+            i.finish(last_tell);
+            std::fs::write(&out, i.bai_bytes())
+        }
+        AnyIdx::Csi(i) => {
+            i.finish(last_tell);
+            crate::vcf::csi::write_index_file(&out, &i.csi_bytes(&[]))
+        }
+    };
+    match written {
         Ok(()) => 0,
         Err(_) => -4,
     }

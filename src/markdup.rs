@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use crate::alnout::{AlnOut, OutOpts, global_longs, parse_out_fmt, split_idx};
+use crate::alnout::{AlnOut, OutOpts, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record, aux2i};
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo};
 use crate::out::BgzfOut;
@@ -1339,15 +1339,10 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     }
     // sam_idx_save at the end of bam_mark_duplicates: the index of the written file.
     if ret == 0 && param.write_index {
-        let (file, idx) = split_idx(&fn_out);
-        let idx_name = idx.map(|s| s.to_string()).unwrap_or_else(|| format!("{file}.csi"));
-        if !idx_name.ends_with(".bai") {
-            eprintln!("samtools markdup: CSI index output is not supported by this port");
-            return 1;
-        }
-        if crate::cmds::build_index_pub(file, Some(&idx_name), nthreads) != 0 {
-            eprintln!("samtools markdup: error, writing index failed");
-            return 1;
+        if let Some(idx) = crate::alnout::auto_index(&fn_out, true) {
+            if crate::alnout::save_index("markdup: error, writing index failed", &fn_out, &idx, nthreads).is_err() {
+                return 1;
+            }
         }
     }
     ret
@@ -1518,7 +1513,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
         eprintln!("samtools markdup: error writing header.\n");
         return 1;
     }
-    if param.write_index && (param.out_fn.is_empty() || param.out_fn == "-") {
+    if param.write_index && crate::alnout::auto_index(&param.out_fn, out.is_bgzf()).is_none() {
         return 1;
     }
     // Read groups: RG IDs in header order, numbered from 1.

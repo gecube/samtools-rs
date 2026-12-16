@@ -407,7 +407,7 @@ fn bin_maxpos(min_shift: i32, n_lvls: i32) -> i64 {
 }
 
 /// hts_adjust_csi_settings
-fn adjust_csi(max_len_in: i64, min_shift: i32, n_lvls: i32) -> (i32, i32) {
+pub(crate) fn adjust_csi(max_len_in: i64, min_shift: i32, n_lvls: i32) -> (i32, i32) {
     const MAX_N_LVLS: i32 = 9;
     let max_len = max_len_in + 256;
     if max_len <= bin_maxpos(min_shift, MAX_N_LVLS) {

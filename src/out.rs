@@ -246,6 +246,15 @@ impl BgzfOut {
         self.write_all(b)
     }
 
+    /// bgzf_raw_write: bytes (whole BGZF blocks) written as they are after what is staged; single-threaded only.
+    pub fn write_raw(&mut self, b: &[u8]) -> io::Result<()> {
+        self.emit()?;
+        match &mut self.inner {
+            Inner::St(Some(w), ..) => w.write_all(b),
+            _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        }
+    }
+
     /// Ends the current block (bgzf_flush after the header).
     pub fn flush_block(&mut self) -> io::Result<()> {
         self.emit()

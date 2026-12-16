@@ -368,23 +368,22 @@ fn scan_int(s: &[u8]) -> Option<i64> {
     Some(v as i32 as i64)
 }
 
+/// bcf_get_version on a ##fileformat value: "VCFv" anywhere, then strtol of the major and of what follows the next
+/// '.'; each must have digits and be in 0..1000. Otherwise a warning and 4.2. As (major << 16) | minor.
 fn version_of(v: &[u8]) -> i32 {
-    if !v.starts_with(b"VCFv") {
-        return VCF42;
-    }
-    let rest = &v[4..];
-    let Some(dot) = rest.iter().position(|&c| c == b'.') else { return VCF42 };
-    let num = |s: &[u8]| -> i32 {
-        let mut n = 0i32;
-        for &c in s {
-            if !c.is_ascii_digit() {
-                break;
-            }
-            n = n.wrapping_mul(10).wrapping_add((c - b'0') as i32);
-        }
-        n
+    let num = |s: &[u8]| -> Option<i32> {
+        let (n, k) = strtoll(s);
+        (k > 0 && (0..1000).contains(&n)).then_some(n as i32)
     };
-    (num(&rest[..dot]) << 16) | num(&rest[dot + 1..])
+    let parsed = v.windows(4).position(|w| w == b"VCFv").and_then(|p| {
+        let major = &v[p + 4..];
+        let dot = major.iter().position(|&c| c == b'.')?;
+        Some((num(major)? << 16) | num(&major[dot + 1..])?)
+    });
+    parsed.unwrap_or_else(|| {
+        crate::hts::hts_log_warning("bcf_get_version", "Couldn't get VCF version, considering as 4.2");
+        VCF42
+    })
 }
 
 impl Header {
@@ -415,6 +414,15 @@ impl Header {
             return None;
         }
         self.id_vals[id as usize].as_ref()?.hrec[hl].map(|i| &self.hrecs[i])
+    }
+    /// bcf_hdr_get_hrec(hdr, type, "ID", id, NULL) for FILTER/INFO/FORMAT/contig: the record the dictionary holds.
+    pub fn get_hrec_by_id(&self, hl: usize, id: &[u8]) -> Option<&Hrec> {
+        if hl == HL_CTG {
+            let &i = self.ctg_dict.get(id)?;
+            return self.ctg_vals.get(i)?.as_ref()?.hrec[0].map(|r| &self.hrecs[r]);
+        }
+        let &i = self.id_dict.get(id)?;
+        self.id_vals.get(i)?.as_ref()?.hrec[hl].map(|r| &self.hrecs[r])
     }
     pub fn id_defined(&self, id: i32) -> bool {
         id >= 0 && (id as usize) < self.id_vals.len() && self.id_vals[id as usize].is_some()
@@ -818,7 +826,112 @@ impl Header {
         if !h.parse_sample_line(&text[p..]) {
             return None;
         }
+        h.check_sanity();
         Some(h)
+    }
+
+    /// bcf_hdr_check_sanity (vcf.c, end of bcf_hdr_parse): a warning for each reserved INFO/FORMAT tag declared with
+    /// another Number or Type than the specification's, once per tag in the life of the process.
+    fn check_sanity(&self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // (name, Number as written, its BCF_VL_*, the version it is defined in, its BCF_HT_*)
+        type Tag = (&'static str, &'static str, u32, i32, u32);
+        const INFO: [Tag; 21] = [
+            ("AD", "R", VL_R, VCF42, HT_INT),
+            ("ADF", "R", VL_R, VCF42, HT_INT),
+            ("ADR", "R", VL_R, VCF42, HT_INT),
+            ("AC", "A", VL_A, VCF42, HT_INT),
+            ("AF", "A", VL_A, VCF42, HT_REAL),
+            ("CIGAR", "A", VL_A, VCF42, HT_STR),
+            ("AA", "1", VL_FIXED, VCF42, HT_STR),
+            ("AN", "1", VL_FIXED, VCF42, HT_INT),
+            ("BQ", "1", VL_FIXED, VCF42, HT_REAL),
+            ("DB", "0", VL_FIXED, VCF42, HT_FLAG),
+            ("DP", "1", VL_FIXED, VCF42, HT_INT),
+            ("END", "1", VL_FIXED, VCF42, HT_INT),
+            ("H2", "0", VL_FIXED, VCF42, HT_FLAG),
+            ("H3", "0", VL_FIXED, VCF42, HT_FLAG),
+            ("MQ", "1", VL_FIXED, VCF42, HT_REAL),
+            ("MQ0", "1", VL_FIXED, VCF42, HT_INT),
+            ("NS", "1", VL_FIXED, VCF42, HT_INT),
+            ("SB", "4", VL_FIXED, VCF42, HT_INT),
+            ("SOMATIC", "0", VL_FIXED, VCF42, HT_FLAG),
+            ("VALIDATED", "0", VL_FIXED, VCF42, HT_FLAG),
+            ("1000G", "0", VL_FIXED, VCF42, HT_FLAG),
+        ];
+        const VCF45: i32 = 0x040005;
+        const FMT: [Tag; 27] = [
+            ("AD", "R", VL_R, VCF42, HT_INT),
+            ("ADF", "R", VL_R, VCF42, HT_INT),
+            ("ADR", "R", VL_R, VCF42, HT_INT),
+            ("EC", "A", VL_A, VCF42, HT_INT),
+            ("GL", "G", VL_G, VCF42, HT_REAL),
+            ("GP", "G", VL_G, VCF42, HT_REAL),
+            ("PL", "G", VL_G, VCF42, HT_INT),
+            ("PP", "G", VL_G, VCF42, HT_INT),
+            ("DP", "1", VL_FIXED, VCF42, HT_INT),
+            ("LEN", "1", VL_FIXED, VCF42, HT_INT),
+            ("FT", "1", VL_FIXED, VCF42, HT_STR),
+            ("GQ", "1", VL_FIXED, VCF42, HT_INT),
+            ("GT", "1", VL_FIXED, VCF42, HT_STR),
+            ("HQ", "2", VL_FIXED, VCF42, HT_INT),
+            ("MQ", "1", VL_FIXED, VCF42, HT_INT),
+            ("PQ", "1", VL_FIXED, VCF42, HT_INT),
+            ("PS", "1", VL_FIXED, VCF42, HT_INT),
+            ("PSL", "P", VL_P, VCF44, HT_STR),
+            ("PSO", "P", VL_P, VCF44, HT_INT),
+            ("PSQ", "P", VL_P, VCF44, HT_INT),
+            ("LGL", "LG", VL_LG, VCF45, HT_INT),
+            ("LGP", "LG", VL_LG, VCF45, HT_INT),
+            ("LPL", "LG", VL_LG, VCF45, HT_INT),
+            ("LPP", "LG", VL_LG, VCF45, HT_INT),
+            ("LEC", "LA", VL_LA, VCF45, HT_INT),
+            ("LAD", "LR", VL_LR, VCF45, HT_INT),
+            ("LADF", "LR", VL_LR, VCF45, HT_INT),
+        ];
+        static INFO_WARNED: [AtomicBool; 21] = [const { AtomicBool::new(false) }; 21];
+        static FMT_WARNED: [AtomicBool; 27] = [const { AtomicBool::new(false) }; 27];
+        const TYPES: [&str; 4] = ["Flag", "Integer", "Float", "String"];
+        // atoi of the Number as written: 0 for the letters.
+        let atoi = |s: &str| s.parse::<u32>().unwrap_or(0);
+        if !self.hrecs.iter().any(|r| r.typ == HL_GEN as i32 && r.key == b"fileformat") {
+            crate::hts::hts_log_warning("bcf_hdr_get_version", "No version string found, assuming VCFv4.2");
+        }
+        let version = self.version;
+        for (hl, tags, warned) in [(HL_INFO, &INFO[..], &INFO_WARNED[..]), (HL_FMT, &FMT[..], &FMT_WARNED[..])] {
+            for (i, &(name, num_str, number, tag_version, typ)) in tags.iter().enumerate() {
+                if warned[i].load(Ordering::Relaxed) {
+                    continue;
+                }
+                let id = self.id(name.as_bytes());
+                let info = self.id_info(id, hl);
+                if id < 0 || info & 0xf == 0xf {
+                    continue;
+                }
+                let (len, n) = (length_of(info), number_of(info));
+                let mut w = false;
+                if len != number {
+                    w = if hl == HL_INFO {
+                        len != VL_VAR
+                    } else {
+                        (version < VCF44 && len != VL_VAR) || (version >= VCF44 && version >= tag_version)
+                    };
+                } else if len == VL_FIXED && n != atoi(num_str) {
+                    w = true;
+                }
+                if w {
+                    warned[i].store(true, Ordering::Relaxed);
+                    crate::hts::hts_log_warning("bcf_hdr_check_sanity", &format!("{} should be declared as Number={}", name, num_str));
+                }
+                if type_of(info) != typ {
+                    crate::hts::hts_log_warning(
+                        "bcf_hdr_check_sanity",
+                        &format!("{} should be declared as Type={}", name, TYPES[typ as usize]),
+                    );
+                    warned[i].store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// bcf_hdr_format (is_bcf keeps the IDX keys).

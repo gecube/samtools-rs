@@ -858,21 +858,34 @@ pub fn main_concat(args: &[String]) -> i32 {
         Err(e) => return fail1(&format!("concat: {}\n", e)),
     };
     let (mut out, mut otype, mut flist) = (String::new(), String::new(), String::new());
-    let (mut naive, mut no_version) = (false, false);
+    let (mut naive, mut no_version, mut trust, mut overlaps) = (false, false, false, false);
+    // --naive's view of -O: whether one was given, and the type it last named (FT_VCF by default).
+    let (mut explicit, mut naive_type) = (false, 'v');
+    let mut verbose = true;
     for (n, a) in ps {
         match n.as_str() {
             "o" => out = a,
-            "O" => otype = a,
+            "O" => {
+                match parse_otype(&a) {
+                    Ok((Some(c), _)) => naive_type = c,
+                    Ok(_) => {}
+                    Err(e) => return fail(&e),
+                }
+                explicit = true;
+                otype = a
+            }
             "f" => flist = a,
-            "n" | "naive-force" => naive = true,
+            "n" => naive = true,
+            "naive-force" => (naive, trust) = (true, true),
+            "a" => overlaps = true,
             "no-version" => no_version = true,
-            // args->verbose (strtol base 0): 0 or 1 only. Its progress lines (file names and timings) are not
-            // printed by the port either way.
+            // args->verbose (strtol base 0): 0 or 1 only; 1 (the default) prints --naive's progress lines.
             "v" => {
                 let (v, k) = crate::getopt::strtol(a.as_bytes(), 0);
                 if (k == 0 && !a.is_empty()) || (k != 0 && k != a.len()) || !(0..=1).contains(&v) {
                     return fail("Error: currently only --verbose 0 or --verbose 1 is supported\n");
                 }
+                verbose = v != 0;
             }
             _ => {}
         }
@@ -886,7 +899,11 @@ pub fn main_concat(args: &[String]) -> i32 {
         return fail1("Usage: bcftools concat [options] <A.vcf.gz> [<B.vcf.gz> [...]]\n");
     }
     if naive {
-        return concat_naive(&files, &out);
+        if overlaps {
+            return fail("The option --naive cannot be combined with --allow-overlaps\n");
+        }
+        let ot = explicit.then_some((naive_type == 'v' || naive_type == 'z', naive_type == 'z' || naive_type == 'b'));
+        return concat_naive(&files, &out, trust, ot, verbose);
     }
     let mut h: Option<Header> = None;
     let mut w: Option<Writer> = None;
@@ -938,52 +955,364 @@ pub fn main_concat(args: &[String]) -> i32 {
     0
 }
 
-/// --naive: the compressed data of each file after the first's header, copied as it is.
-fn concat_naive(files: &[String], out: &str) -> i32 {
-    let dst = match crate::out::open_out(if out.is_empty() || out == "-" { None } else { Some(out) }) {
-        Ok(d) => d,
-        Err(e) => return fail(&format!("{}: {}\n", out, e)),
+/// hts_open's message for a file it cannot open, as htslib prints it.
+fn hts_open_error(fname: &str, e: &std::io::Error) {
+    let m = e.to_string();
+    let m = match m.find(" (os error ") {
+        Some(i) => m[..i].to_string(),
+        None => m,
     };
-    let mut bw = std::io::BufWriter::with_capacity(1 << 20, dst);
-    let mut first_hdr: Option<Vec<u8>> = None;
-    for (i, fname) in files.iter().enumerate() {
+    warn(&format!("[E::hts_open_format] Failed to open file \"{}\" : {}", fname, m));
+}
+
+/// _check_hrecs (vcfconcat.c): each FILTER/INFO/FORMAT/contig line of hdr0 must be in hdr at the same IDX.
+fn naive_check_hrecs(hdr0: &Header, hdr: &Header, fname0: &str, fname: &str) -> Result<(), String> {
+    for hrec0 in &hdr0.hrecs {
+        let hl = hrec0.typ as usize;
+        if hrec0.typ < 0 || !matches!(hl, HL_FLT | HL_INFO | HL_FMT | HL_CTG) {
+            continue;
+        }
+        let Some(itag) = hrec0.find_key(b"ID") else { continue };
+        let id = &hrec0.vals[itag];
+        let typ = match hl {
+            HL_FLT => "FILTER",
+            HL_INFO => "INFO",
+            HL_FMT => "FORMAT",
+            _ => "contig",
+        };
+        let ids = String::from_utf8_lossy(id);
+        let Some(hrec) = hdr.get_hrec_by_id(hl, id) else {
+            return Err(format!("Cannot use --naive, incompatible headers, the tag {}/{} not present in {}\n", typ, ids, fname));
+        };
+        let (Some(idx0), Some(idx)) = (hrec0.find_key(b"IDX"), hrec.find_key(b"IDX")) else {
+            return Err(format!("fixme: unexpected IDX<0 for {}/{} in {} or {}\n", typ, ids, fname0, fname));
+        };
+        if hrec0.vals[idx0] != hrec.vals[idx] {
+            return Err(format!(
+                "Cannot use --naive, use --naive-force instead: different order the tag {}/{} in {} vs {}\n",
+                typ, ids, fname0, fname
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// naive_concat_check_headers (vcfconcat.c): the same samples in the same order, every file BGZF-compressed, and the
+/// FILTER/INFO/FORMAT/contig lines at the same dictionary index both ways, so the records need no translation.
+fn naive_check_headers(files: &[String]) -> Result<(), String> {
+    eprint!("Checking the headers of {} files.\n", files.len());
+    let mut hdr0: Option<Header> = None;
+    for fname in files {
         let r = match Reader::open(fname) {
             Ok(r) => r,
-            Err(_) => return fail(&format!("Failed to open {}\n", fname)),
+            Err((None, OpenErr::Io(e))) => {
+                hts_open_error(fname, &e);
+                return Err(format!("Failed to open: {}\n", fname));
+            }
+            Err((_, OpenErr::Empty)) | Err((_, OpenErr::Format)) => {
+                warn("[E::bcf_hdr_read] Input is not detected as bcf or vcf format");
+                return Err(format!("Failed to parse header: {}\n", fname));
+            }
+            Err(_) => return Err(format!("Failed to parse header: {}\n", fname)),
         };
-        if r.comp != Comp::Bgzf {
-            return fail(&format!("The file is not BGZF compressed: {}\n", fname));
-        }
-        let hdr = r.header.format(r.is_bcf);
-        let off = r.header_end();
-        if off & 0xffff != 0 {
-            return fail(&format!(
-                "[naive_concat] Error: the header is not terminated at the BGZF block boundary in {}\n",
+        let Some(h0) = &hdr0 else {
+            hdr0 = Some(r.header);
+            continue;
+        };
+        let hdr = &r.header;
+        if h0.n_samples() != hdr.n_samples() {
+            return Err(format!(
+                "Cannot concatenate, different number of samples: {} vs {} in {} vs {}\n",
+                h0.n_samples(),
+                hdr.n_samples(),
+                files[0],
                 fname
             ));
         }
-        let Ok(raw) = std::fs::read(fname) else { return fail(&format!("Failed to read {}\n", fname)) };
-        let hstart = (off >> 16) as usize;
-        match &first_hdr {
-            None => {
-                let _ = bw.write_all(&raw[..hstart.min(raw.len())]);
-                first_hdr = Some(hdr);
+        if h0.samples != hdr.samples {
+            return Err(format!("Cannot concatenate, different samples in {} vs {}\n", files[0], fname));
+        }
+        if r.comp != Comp::Bgzf {
+            return Err("The --naive option works only for compressed BCFs or VCFs, sorry :-/\n".into());
+        }
+        naive_check_hrecs(h0, hdr, &files[0], fname)?;
+        naive_check_hrecs(hdr, h0, fname, &files[0])?;
+    }
+    eprint!("Done, the headers are compatible.\n");
+    Ok(())
+}
+
+/// One input read as bgzf_read_block and bgzf_raw_read read it.
+struct NaiveIn {
+    f: std::io::BufReader<std::fs::File>,
+    dec: libdeflater::Decompressor,
+}
+
+impl NaiveIn {
+    /// The next block whole (None at the end of the file), as bgzf_raw_read takes it: the 18-byte header checked,
+    /// then BSIZE+1 bytes. Err is the message (without its file name) of naive_concat's loop.
+    fn raw_block(&mut self, buf: &mut Vec<u8>) -> Result<bool, String> {
+        buf.clear();
+        buf.resize(18, 0);
+        let n = read_up_to(&mut self.f, &mut buf[..18]);
+        if n == 0 {
+            return Ok(false);
+        }
+        let h = &buf[..];
+        let ok = n == 18
+            && h[0] == 31
+            && h[1] == 139
+            && h[2] == 8
+            && (h[3] & 4) != 0
+            && u16::from_le_bytes([h[10], h[11]]) == 6
+            && h[12] == b'B'
+            && h[13] == b'C'
+            && u16::from_le_bytes([h[14], h[15]]) == 2;
+        if !ok {
+            return Err("Could not parse the header of a bgzf block".into());
+        }
+        let nblock = u16::from_le_bytes([h[16], h[17]]) as usize + 1;
+        if nblock < 18 {
+            return Err(format!("malformed:{}", nblock));
+        }
+        buf.resize(nblock, 0);
+        let k = read_up_to(&mut self.f, &mut buf[18..]);
+        if 18 + k != nblock {
+            return Err(format!("short:{}", nblock));
+        }
+        Ok(true)
+    }
+
+    /// bgzf_read_block: the next block decompressed (empty at the end of the file); None on an error.
+    fn read_block(&mut self, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Option<()> {
+        out.clear();
+        if !self.raw_block(raw).ok()? {
+            return Some(());
+        }
+        let n = raw.len();
+        if n < 26 {
+            return None;
+        }
+        let isize = u32::from_le_bytes([raw[n - 4], raw[n - 3], raw[n - 2], raw[n - 1]]) as usize;
+        if isize > 65536 {
+            return None;
+        }
+        let xlen = u16::from_le_bytes([raw[10], raw[11]]) as usize;
+        let start = 12 + xlen;
+        if start > n - 8 {
+            return None;
+        }
+        out.resize(isize, 0);
+        let k = self.dec.deflate_decompress(&raw[start..n - 8], out).ok()?;
+        if k != isize || libdeflater::crc32(out) != u32::from_le_bytes([raw[n - 8], raw[n - 7], raw[n - 6], raw[n - 5]]) {
+            return None;
+        }
+        Some(())
+    }
+}
+
+fn read_up_to(f: &mut impl std::io::Read, buf: &mut [u8]) -> usize {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    n
+}
+
+/// --naive and --naive-force (naive_concat, vcfconcat.c): after the header check (not with --naive-force), the first
+/// file's header and the data each file's header block shares are compressed anew; the rest of every file is copied
+/// block by block as it is, without its EOF blocks. `otype` is -O's (VCF, compressed) when one was given.
+fn concat_naive(files: &[String], out: &str, trust: bool, otype: Option<(bool, bool)>, verbose: bool) -> i32 {
+    if !trust && let Err(e) = naive_check_headers(files) {
+        return fail(&e);
+    }
+    let path = if out.is_empty() || out == "-" { None } else { Some(out) };
+    let sink: Box<dyn Write + Send> = match path {
+        None => Box::new(crate::out::RawStdout::new()),
+        Some(p) => match std::fs::File::create(p) {
+            Ok(f) => Box::new(f),
+            Err(e) => return fail(&format!("{}: {}\n", out, e)),
+        },
+    };
+    let mut bw = crate::out::BgzfOut::new(Box::new(HFile::new(sink, path)), None, 0);
+    // error(): bcftools exits without closing its output, so what hFILE still buffers is lost.
+    let die = |bw: crate::out::BgzfOut, m: String| {
+        std::mem::forget(bw);
+        fail(&m)
+    };
+    let (mut raw, mut blk) = (Vec::new(), Vec::new());
+    let mut file_types = 0;
+    for (i, fname) in files.iter().enumerate() {
+        let t0 = std::time::Instant::now();
+        if verbose {
+            eprint!("Concatenating {}", fname);
+        }
+        let f = match std::fs::File::open(fname) {
+            Ok(f) => f,
+            Err(e) => {
+                hts_open_error(fname, &e);
+                return die(bw, format!("\nFailed to open: {}\n", fname));
             }
-            Some(fh) => {
-                if *fh != hdr {
-                    return fail(&format!("Different headers in {} and {}\n", files[0], fname));
+        };
+        let mut inp = NaiveIn { f: std::io::BufReader::with_capacity(1 << 16, f), dec: libdeflater::Decompressor::new() };
+        // hts_open's detection: BGZF by the block header, VCF by the decompressed text, anything else is "BCF" here.
+        let mut head = [0u8; 18];
+        let n = read_up_to(&mut inp.f, &mut head);
+        let bgzf = n >= 18 && head[0] == 0x1f && head[1] == 0x8b && head[3] & 4 != 0 && &head[12..16] == b"BC\x02\x00";
+        if !bgzf {
+            return die(bw, "\nThe --naive option works only for compressed BCFs or VCFs\n".into());
+        }
+        {
+            use std::io::Seek;
+            let _ = inp.f.seek(std::io::SeekFrom::Start(0));
+        }
+        let first = inp.read_block(&mut raw, &mut blk);
+        let is_vcf = blk.starts_with(b"##fileformat=VCF");
+        file_types |= if is_vcf { 1 } else { 2 };
+        if file_types == 3 {
+            return die(bw, "\nThe --naive option works only for compressed files of the same type, all BCFs or all VCFs\n".into());
+        }
+        if let Some((ovcf, ogz)) = otype {
+            if ovcf != is_vcf {
+                return die(bw, "\nThe --naive option works only for the output of the same type, all BCFs or all VCFs\n".into());
+            }
+            if !ogz {
+                return die(bw, "\nThe --naive option works only for the output of the same compression type\n".into());
+            }
+        }
+        if first.is_none() || blk.is_empty() {
+            return die(bw, format!("\nFailed to read {}: Undefined error: 0\n", fname));
+        }
+        // nskip: where the data start in the current block (blk); blk empties where bgzf resets a block read to its end.
+        let mut nskip;
+        if !is_vcf {
+            // bgzf_read of the magic and length, then of the header text, across blocks.
+            let mut hdr: Vec<u8> = Vec::new();
+            let mut pos = 0usize;
+            let take = |want: usize, inp: &mut NaiveIn, raw: &mut Vec<u8>, blk: &mut Vec<u8>, pos: &mut usize, dst: &mut Vec<u8>| -> bool {
+                let mut need = want;
+                while need > 0 {
+                    if *pos >= blk.len() {
+                        if inp.read_block(raw, blk).is_none() || blk.is_empty() {
+                            return false;
+                        }
+                        *pos = 0;
+                    }
+                    let k = need.min(blk.len() - *pos);
+                    dst.extend_from_slice(&blk[*pos..*pos + k]);
+                    *pos += k;
+                    need -= k;
+                }
+                true
+            };
+            if !take(9, &mut inp, &mut raw, &mut blk, &mut pos, &mut hdr) {
+                return die(bw, format!("\nFailed to read the BCF header in {}\n", fname));
+            }
+            if &hdr[..5] != b"BCF\x02\x02" {
+                return die(bw, format!("\nInvalid BCF magic string in {}\n", fname));
+            }
+            let l = u32::from_le_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) as usize;
+            if !take(l, &mut inp, &mut raw, &mut blk, &mut pos, &mut hdr) {
+                return die(bw, format!("\nFailed to read the BCF header in {}\n", fname));
+            }
+            if i == 0 && bw.write_all(&hdr).is_err() {
+                return die(bw, format!("\nFailed to write {} bytes to {}\n", 9, out));
+            }
+            if pos >= blk.len() {
+                blk.clear();
+                pos = 0;
+            }
+            nskip = pos;
+        } else {
+            // print_vcf_gz_header: up to the first line that does not start with '#'.
+            let mut tmp: Vec<u8> = Vec::new();
+            if blk[0] != b'#' {
+                return die(bw, format!("Could not parse the header, expected '#', found '{}'\n", blk[0] as char));
+            }
+            nskip = 1;
+            let mut err = false;
+            loop {
+                if blk[nskip] == b'\n' {
+                    nskip += 1;
+                    if nskip >= blk.len() {
+                        tmp.extend_from_slice(&blk[..nskip]);
+                        if inp.read_block(&mut raw, &mut blk).is_none() {
+                            err = true;
+                            break;
+                        }
+                        if blk.is_empty() {
+                            break;
+                        }
+                        nskip = 0;
+                    }
+                    if blk[nskip] != b'#' {
+                        tmp.extend_from_slice(&blk[..nskip]);
+                        break;
+                    }
+                }
+                nskip += 1;
+                if nskip >= blk.len() {
+                    tmp.extend_from_slice(&blk);
+                    if inp.read_block(&mut raw, &mut blk).is_none() {
+                        err = true;
+                        break;
+                    }
+                    if blk.is_empty() {
+                        break;
+                    }
+                    nskip = 0;
                 }
             }
+            if err {
+                return die(bw, format!("\nError reading {}\n", fname));
+            }
+            if i == 0 && bw.write_all(&tmp).is_err() {
+                return die(bw, format!("Failed to write {} bytes\n", tmp.len()));
+            }
         }
-        let _ = i;
-        let mut body = &raw[hstart.min(raw.len())..];
-        if body.len() >= 28 && body[body.len() - 28..] == crate::hts::BGZF_EOF {
-            body = &body[..body.len() - 28];
+        if blk.len() > nskip && bw.write_all(&blk[nskip..]).is_err() {
+            return die(bw, "\nError: -1\n".into());
         }
-        let _ = bw.write_all(body);
+        if bw.flush_block().is_err() {
+            return die(bw, "\nError: -1\n".into());
+        }
+        loop {
+            match inp.raw_block(&mut raw) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(e) => {
+                    let m = if let Some(n) = e.strip_prefix("malformed:") {
+                        format!(
+                            "\nError: malformed bgzf block in {}: block size {} out of valid range [18,{}]\n",
+                            fname, n, 0x10000
+                        )
+                    } else if let Some(n) = e.strip_prefix("short:") {
+                        format!("\nCould not read {} bytes: {}\n", n, fname)
+                    } else {
+                        format!("\nCould not parse the header of a bgzf block: {}\n", fname)
+                    };
+                    return die(bw, m);
+                }
+            }
+            if raw.len() == 28 && raw[..] == crate::hts::BGZF_EOF {
+                continue;
+            }
+            if bw.write_raw(&raw).is_err() {
+                return die(bw, format!("\nWrite failed, wrote -1 instead of {} bytes.\n", raw.len()));
+            }
+        }
+        if verbose {
+            eprint!("\t{:.6} seconds\n", t0.elapsed().as_secs_f64());
+        }
     }
-    let _ = bw.write_all(&crate::hts::BGZF_EOF);
-    let _ = bw.flush();
+    if bw.finish().is_err() {
+        return fail(&format!("Error: {}\n", "Input/output error"));
+    }
     0
 }
 

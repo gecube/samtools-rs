@@ -126,7 +126,6 @@ pub struct Reader {
     blk_off0: i64,
     next_tell: u64,
     last_end: u64,
-    hdr_end: u64,
     err: Option<io::ErrorKind>,
     pending: Option<Vec<u8>>,
     line: Vec<u8>,
@@ -183,7 +182,6 @@ impl Reader {
             blk_off0: 0,
             next_tell: 0,
             last_end: 0,
-            hdr_end: 0,
             err: None,
             pending: None,
             line: Vec::new(),
@@ -226,7 +224,6 @@ impl Reader {
         if peek.len() >= 3 && &peek[..3] == b"BCF" {
             r.is_bcf = true;
             let res = r.read_bcf_header();
-            r.hdr_end = r.last_end;
             return match res {
                 Ok(()) => Ok(r),
                 Err(e) => Err((Some(r), e)),
@@ -236,7 +233,6 @@ impl Reader {
             return Err((Some(r), OpenErr::Format));
         }
         let res = r.read_vcf_header();
-        r.hdr_end = r.last_end;
         if res.is_ok() && name != "-" {
             // vcf_hdr_read: contigs named by a tabix/CSI index next to the file but missing from the header are added.
             if let Some(ip) = super::csi::find_index(name, false) {
@@ -256,10 +252,6 @@ impl Reader {
             Ok(()) => Ok(r),
             Err(e) => Err((Some(r), e)),
         }
-    }
-
-    pub fn header_end(&self) -> u64 {
-        self.hdr_end
     }
 
     fn peek(&mut self, n: usize) -> &[u8] {
@@ -612,14 +604,14 @@ impl Reader {
 /// when bytes reach the fd, and flush() a no-op (bgzf_flush only hwrite()s). The buffer goes out when the HFile is
 /// dropped; a command that ends with error(), as bcftools' exit() does, forgets its writer and loses what is left,
 /// as the C tool does.
-struct HFile {
+pub(crate) struct HFile {
     inner: Box<dyn Write + Send>,
     buf: Vec<u8>,
     cap: usize,
 }
 
 impl HFile {
-    fn new(inner: Box<dyn Write + Send>, path: Option<&str>) -> HFile {
+    pub(crate) fn new(inner: Box<dyn Write + Send>, path: Option<&str>) -> HFile {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let md = match path {
             Some(p) => std::fs::metadata(p).ok(),

@@ -42,6 +42,160 @@ pub fn split_idx(path: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// auto_index (samtools sam_utils.c), called after the header is written: the index file and its min_shift (0 BAI,
+/// 14 CSI) for an output written with --write-index. "x.bam##idx##NAME" names it (BAI when NAME ends in .bai), else
+/// it is the output's name plus ".csi". None for standard output (no message: the command fails quietly), and, after
+/// sam_idx_init's refusal as samtools prints it, for an output that is not BGZF (plain SAM).
+pub fn auto_index(fn_out: &str, bgzf: bool) -> Option<(String, i32)> {
+    if fn_out.is_empty() || fn_out == "-" {
+        return None;
+    }
+    let (name, min_shift) = match split_idx(fn_out) {
+        (_, Some(idx)) => (idx.to_string(), if idx.ends_with(".bai") { 0 } else { 14 }),
+        (file, None) => (format!("{file}.csi"), 14),
+    };
+    if !bgzf {
+        // errno is still ENOENT from an earlier failed lookup when sam_idx_init refuses.
+        eprintln!("samtools auto_index: failed to open index \"{name}\" for writing: No such file or directory");
+        return None;
+    }
+    Some((name, min_shift))
+}
+
+/// sam_idx_save, after the output is closed: the index built from the file as written, which gives the offsets
+/// htslib's on-the-fly index records (the header ends a block; the end is the last block's end). `msg` is the
+/// command's message on failure ("merge: writing index failed" for sort too, "markdup: error, writing index failed").
+pub fn save_index(msg: &str, fn_out: &str, idx: &(String, i32), nthreads: usize) -> Result<(), ()> {
+    let (file, _) = split_idx(fn_out);
+    // Threads only for BAM: the threaded BGZF SAM reader's offsets are not the ones htslib's writer indexes.
+    let bam = matches!(crate::hts::detect_path(file), Ok((crate::hts::Format::Bam, _)));
+    if crate::cmds::build_index_as(file, &idx.0, idx.1, if bam { nthreads } else { 0 }) != 0 {
+        eprintln!("samtools {msg}");
+        return Err(());
+    }
+    Ok(())
+}
+
+/// hts_idx_push's checks, made as each record is written with --write-index (sam_write1 pushes it to the index on
+/// the fly); the index itself is built from the file afterwards (save_index). The checks need no offsets.
+pub struct IdxCheck {
+    maxpos: i64,
+    csi: bool,
+    seen: Vec<bool>,
+    last_tid: i32,
+    last_coor: i64,
+    n_no_coor: u64,
+    /// The function whose message names the read: bam_write_idx1 (BAM) or sam_write1 (BGZF SAM).
+    func: &'static str,
+    /// A threaded BGZF writer (bgzf_idx_push): only the range is checked at once; the rest of hts_idx_push runs as
+    /// blocks are written, so its failure has no "cannot be indexed" message and also fails the close.
+    pub mt: bool,
+    pub deferred_failed: bool,
+}
+
+impl IdxCheck {
+    pub fn new(h: &Header, min_shift: i32, bam: bool) -> IdxCheck {
+        let (ms, nl) = if min_shift > 0 {
+            let max_len = h.lens.iter().map(|&l| l as i64).max().unwrap_or(0);
+            let max_len = max_len + 256;
+            let mut nl = 0;
+            while max_len > 1i64 << (min_shift + nl * 3) && nl < 9 {
+                nl += 1;
+            }
+            (min_shift, nl)
+        } else {
+            (14, 5)
+        };
+        IdxCheck {
+            maxpos: 1i64 << (ms + nl * 3),
+            csi: min_shift > 0,
+            seen: vec![false; h.names.len()],
+            last_tid: -1,
+            last_coor: 0xffff_ffff,
+            n_no_coor: 0,
+            func: if bam { "bam_write_idx1" } else { "sam_write1" },
+            mt: false,
+            deferred_failed: false,
+        }
+    }
+
+    /// The record just written; Err after htslib's messages when the index cannot take it.
+    pub fn push(&mut self, h: &Header, b: &Record) -> Result<(), ()> {
+        match self.check(b.tid, b.pos, b.endpos()) {
+            Ok(()) => return Ok(()),
+            Err(false) if self.mt => {
+                self.deferred_failed = true;
+                return Err(());
+            }
+            Err(_) => {}
+        }
+        let (name, len) = if b.tid >= 0 && (b.tid as usize) < h.names.len() {
+            (String::from_utf8_lossy(&h.names[b.tid as usize]).into_owned(), h.lens[b.tid as usize] as i64)
+        } else {
+            ("(null)".to_string(), 0)
+        };
+        hts_err!(
+            "[E::{}] Read '{}' with ref_name='{}', ref_length={}, flags={}, pos={} cannot be indexed",
+            self.func,
+            String::from_utf8_lossy(&b.data[..b.qname_len()]),
+            name,
+            len,
+            b.flag,
+            b.pos + 1
+        );
+        Err(())
+    }
+
+    /// Err(true) for a range error (checked at once even when threaded).
+    fn check(&mut self, tid: i32, mut beg: i64, mut end: i64) -> Result<(), bool> {
+        if tid < 0 {
+            beg = -1;
+            end = 0;
+        }
+        if tid >= 0 && (beg > self.maxpos || end > self.maxpos) {
+            if self.csi {
+                hts_err!(
+                    "[E::hts_idx_check_range] Region {beg}..{end} cannot be stored in a csi index with these parameters. Please use a larger min_shift or depth"
+                );
+            } else {
+                hts_err!("[E::hts_idx_check_range] Region {beg}..{end} cannot be stored in a bai index. Try using a csi index");
+            }
+            return Err(true);
+        }
+        if tid >= 0 && tid as usize >= self.seen.len() {
+            self.seen.resize(tid as usize + 1, false);
+        }
+        if self.last_tid != tid || (self.last_tid >= 0 && tid < 0) {
+            if tid >= 0 && self.n_no_coor != 0 {
+                hts_err!("[E::hts_idx_push] NO_COOR reads not in a single block at the end {} {}", tid, self.last_tid);
+                return Err(false);
+            }
+            if tid >= 0 && self.seen[tid as usize] {
+                hts_err!("[E::hts_idx_push] Chromosome blocks not continuous");
+                return Err(false);
+            }
+            self.last_tid = tid;
+        } else if tid >= 0 && self.last_coor > beg {
+            hts_err!("[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}", tid + 1, self.last_coor + 1, beg + 1);
+            return Err(false);
+        }
+        if end < beg {
+            hts_err!("[E::hts_idx_push] Invalid record on sequence #{}: end {} < begin {}", tid + 1, end, beg + 1);
+            return Err(false);
+        }
+        if tid >= 0 {
+            self.seen[tid as usize] = true;
+            if beg < 0 {
+                beg = 0;
+            }
+        } else {
+            self.n_no_coor += 1;
+        }
+        self.last_coor = beg;
+        Ok(())
+    }
+}
+
 impl AlnOut {
     pub fn open(path: &str, bam: bool, level: Option<u8>, threads: usize) -> io::Result<AlnOut> {
         let (file, _) = split_idx(path);
@@ -58,6 +212,11 @@ impl AlnOut {
             return Ok(AlnOut::SamGz(BgzfOut::new(w, level, threads), Vec::new()));
         }
         Self::open(path, bam, level, threads)
+    }
+
+    /// BAM or BGZF SAM: an output htslib can index.
+    pub fn is_bgzf(&self) -> bool {
+        !matches!(self, AlnOut::Sam(_))
     }
 
     pub fn header(&mut self, h: &Header) -> Result<(), ()> {

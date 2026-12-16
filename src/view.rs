@@ -31,6 +31,10 @@ struct Settings {
     filter: Option<Filter>,
     /// CRAM_OPT_REQUIRED_FIELDS for -c (count_rf)
     count_rf: u32,
+    /// --write-index: the index's checks on each record written.
+    idx_check: Option<crate::alnout::IdxCheck>,
+    /// -o as given (writing errors name it).
+    fn_out: Option<String>,
 }
 
 /// bam_str2flag
@@ -253,8 +257,11 @@ fn process_one(s: &mut Settings, h: &mut Header, b: &mut Record, out: &mut Out) 
                 b.flag &= !s.remove_flag;
             }
             adjust_tags(s, b).map_err(|_| Stop::Other)?;
-            if out.write(h, b).is_err() {
-                eprintln!("samtools view: writing to standard output failed");
+            if out.write(h, b).is_err() || s.idx_check.as_mut().is_some_and(|c| c.push(h, b).is_err()) {
+                match &s.fn_out {
+                    Some(f) => eprintln!("samtools view: writing to \"{f}\" failed"),
+                    None => eprintln!("samtools view: writing to standard output failed"),
+                }
                 return Err(Stop::Write);
             }
         }
@@ -409,6 +416,8 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         rnhash: None,
         filter: None,
         count_rf: crate::cram::SAM_FLAG,
+        idx_check: None,
+        fn_out: None,
     };
     let mut reference: Option<String> = None;
     let mut no_pg = false;
@@ -419,6 +428,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
     let mut oo = crate::alnout::OutOpts::default();
     let mut fn_out: Option<String> = None;
     let mut nthreads: usize = 0;
+    let mut write_index = false;
     for (c, arg) in parsed.opts {
         let a = arg.unwrap_or_default();
         let flag = |a: &[u8]| -> Option<u16> {
@@ -574,6 +584,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                     return usage_err();
                 }
             }
+            1003 => write_index = true,
             _ => {
                 eprintln!("samtools view: option not supported by this port");
                 return 1;
@@ -585,7 +596,10 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
     }
     // Output mode: explicit format, else -u/-1 imply BAM unless the name says .sam, else from the
     // file name extension (sam_open_mode), else SAM.
-    let ext_fmt = fn_out.as_deref().and_then(|f| {
+    // hts_open: "out.bam##idx##out.bam.bai" writes out.bam (its extension decides) and names its index.
+    let file_out: Option<String> = fn_out.as_deref().map(|f| crate::alnout::split_idx(f).0.to_string());
+    s.fn_out = fn_out.clone();
+    let ext_fmt = file_out.as_deref().and_then(|f| {
         let l = f.to_ascii_lowercase();
         if l.ends_with(".bam") {
             Some(b'b')
@@ -638,7 +652,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
     let mut out = if s.is_count {
         Out::None
     } else {
-        let w = match open_out(fn_out.as_deref()) {
+        let w = match open_out(file_out.as_deref()) {
             Ok(w) => w,
             Err(e) => {
                 eprintln!("samtools view: failed to open \"{}\" for writing: {e}", fn_out.as_deref().unwrap_or("standard output"));
@@ -660,7 +674,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         let _ = out.close();
         return 1;
     }
-    if !s.is_count && (is_header || hdr_always) {
+    if !s.is_count && (is_header || hdr_always || write_index) {
         let ok = match &mut out {
             Out::Sam(t) => {
                 h.write_sam(&mut t.buf);
@@ -684,6 +698,19 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         }
     }
 
+    // auto_index after the header; standard output has none, and view fails without a message of its own.
+    let mut out_idx = None;
+    if write_index && !s.is_count && ret == 0 {
+        out_idx = crate::alnout::auto_index(fn_out.as_deref().unwrap_or("-"), !matches!(out, Out::Sam(_)));
+        match &out_idx {
+            Some((_, ms)) => {
+                let mut c = crate::alnout::IdxCheck::new(&h, *ms, matches!(out, Out::Bam(..)));
+                c.mt = nthreads > 0;
+                s.idx_check = Some(c);
+            }
+            None => ret = 1,
+        }
+    }
     if nthreads > 0 && ret == 0 && !is_header_only && matches!(out, Out::Sam(_)) {
         // Formatting on nthreads workers, as htslib's threaded SAM writer.
         if let Out::Sam(t) = std::mem::replace(&mut out, Out::None) {
@@ -768,6 +795,17 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
     }
     if !out.close() && ret == 0 {
         eprintln!("samtools view: error closing output");
+        ret = 1;
+    }
+    if s.idx_check.as_ref().is_some_and(|c| c.deferred_failed) {
+        // check_sam_close: the threaded writer's index error comes back from sam_close too.
+        eprintln!("samtools view: error closing \"{}\": -1", fn_out.as_deref().unwrap_or("-"));
+        ret = 1;
+    }
+    if let Some(oi) = &out_idx
+        && ret == 0
+        && crate::alnout::save_index("view: writing index failed", fn_out.as_deref().unwrap_or("-"), oi, nthreads).is_err()
+    {
         ret = 1;
     }
     if s.is_count && ret == 0 {
