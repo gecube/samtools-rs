@@ -397,9 +397,22 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
     // two: the next batch read while one is mapped and written; three: reading, mapping and writing overlap.
     let depth = nt.min(3);
     if depth == 1 {
+        // one thread: formatted a megabyte at a time and written, as the C's fwrite of each fragment's lines, so that
+        // a batch's SAM is never held whole
+        let mut buf: Vec<u8> = Vec::with_capacity(1 << 21);
         while let Some(mut s) = read_step(opt, &mut fps) {
             map_step(opt, idx, &mut s, &mut bufs);
-            fmt_step(opt, idx, &mut s, rg_id, &mut bufs);
+            for f in 0..s.seg_off.len() {
+                fmt_frags(opt, idx, &s.seqs, &s.hits, std::iter::once((s.seg_off[f] as usize, s.seg_cnt[f] as usize)), rg_id, &mut buf);
+                if buf.len() >= 1 << 20 {
+                    let _ = out.write_all(&buf);
+                    buf.clear();
+                }
+            }
+            let _ = out.write_all(&buf);
+            buf.clear();
+            s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
+            s.n_seq = s.seqs.len();
             write(s, &mut *out);
         }
         let _ = out.flush();
