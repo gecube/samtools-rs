@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io::Write;
 
-use crate::bam::{Header, Record};
+use crate::bam::Record;
 use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo, longopt};
 use crate::out::{BgzfOut, open_out};
 use crate::samin::AlnIn;
@@ -568,6 +568,95 @@ fn open_z(o: &Opts, path: &str) -> std::io::Result<FqOut> {
     Ok(f)
 }
 
+/// The -s, -0/-1/-2 (stdout for those not given) and index files, opened as bam2fq_mainloop does.
+fn open_outputs(o: &Opts) -> Result<State, i32> {
+    let mut st = State { fpse: None, fpr: [0; 3], fpi: [None, None], outs: Vec::new() };
+    let fail_open = |what: String| {
+        eprintln!("samtools bam2fq: {what}");
+        1
+    };
+    if let Some(f) = &o.fnse {
+        match open_z(o, f) {
+            Ok(x) => {
+                st.outs.push(x);
+                st.fpse = Some(st.outs.len() - 1);
+            }
+            Err(e) => return Err(fail_open(format!("Cannot open singleton file \"{f}\": {e}"))),
+        }
+    }
+    let mut hstdout: Option<usize> = None;
+    for i in 0..3 {
+        if let Some(f) = &o.fnr[i] {
+            let j = (0..i).find(|&j| o.fnr[j].as_deref() == Some(f.as_str()));
+            match j {
+                Some(j) => st.fpr[i] = st.fpr[j],
+                None => match open_z(o, f) {
+                    Ok(x) => {
+                        st.outs.push(x);
+                        st.fpr[i] = st.outs.len() - 1;
+                    }
+                    Err(e) => return Err(fail_open(format!("Cannot open r{i} file \"{f}\": {e}"))),
+                },
+            }
+        } else {
+            if hstdout.is_none() {
+                match open_z(o, "-") {
+                    Ok(x) => {
+                        st.outs.push(x);
+                        hstdout = Some(st.outs.len() - 1);
+                    }
+                    Err(e) => return Err(fail_open(format!("Cannot open STDOUT: {e}"))),
+                }
+            }
+            st.fpr[i] = hstdout.unwrap();
+        }
+    }
+    for i in 0..2 {
+        if let Some(f) = &o.index_file[i] {
+            if let Some(j) = (0..3).find(|&j| o.fnr[j].as_deref() == Some(f.as_str())) {
+                st.fpi[i] = Some(st.fpr[j]);
+            } else if let Some(j) = (0..i).find(|&j| o.index_file[j].as_deref() == Some(f.as_str())) {
+                st.fpi[i] = st.fpi[j];
+            } else {
+                match open_z(o, f) {
+                    Ok(x) => {
+                        st.outs.push(x);
+                        st.fpi[i] = Some(st.outs.len() - 1);
+                    }
+                    Err(e) => return Err(fail_open(format!("Cannot open i{} file \"{f}\": {e}", i + 1))),
+                }
+            }
+        }
+    }
+    Ok(st)
+}
+
+/// samtools fastq with its options, fed reads by the caller instead of reading an input: `fastq-parts` gives each
+/// part's collated reads straight to one of these. `args` are fastq's own (args[0] the command, an input operand "-").
+pub struct FastqWriter {
+    o: Opts,
+    st: State,
+}
+
+impl FastqWriter {
+    pub fn new(args: &[Vec<u8>]) -> Result<FastqWriter, i32> {
+        let o = parse_opts(args)?;
+        let st = open_outputs(&o)?;
+        Ok(FastqWriter { o, st })
+    }
+
+    /// bam2fq_mainloop over the reads `next` gives (Ok(false) at their end); then the files closed.
+    pub fn run(mut self, next: &mut dyn FnMut(&mut Record) -> Result<bool, ()>) -> bool {
+        let mut valid = mainloop(&self.o, &mut self.st, next);
+        for f in std::mem::take(&mut self.st.outs) {
+            if f.close().is_err() {
+                valid = false;
+            }
+        }
+        valid
+    }
+}
+
 pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
     let o = match parse_opts(args) {
         Ok(o) => o,
@@ -585,64 +674,10 @@ pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
     if o.nthreads > 0 {
         rd.set_cram_threads(o.nthreads, o.nthreads * 2);
     }
-    let mut st = State { fpse: None, fpr: [0; 3], fpi: [None, None], outs: Vec::new() };
-    let fail_open = |what: String| {
-        eprintln!("samtools bam2fq: {what}");
-        1
+    let mut st = match open_outputs(&o) {
+        Ok(st) => st,
+        Err(code) => return code,
     };
-    if let Some(f) = &o.fnse {
-        match open_z(&o, f) {
-            Ok(x) => {
-                st.outs.push(x);
-                st.fpse = Some(st.outs.len() - 1);
-            }
-            Err(e) => return fail_open(format!("Cannot open singleton file \"{f}\": {e}")),
-        }
-    }
-    let mut hstdout: Option<usize> = None;
-    for i in 0..3 {
-        if let Some(f) = &o.fnr[i] {
-            let j = (0..i).find(|&j| o.fnr[j].as_deref() == Some(f.as_str()));
-            match j {
-                Some(j) => st.fpr[i] = st.fpr[j],
-                None => match open_z(&o, f) {
-                    Ok(x) => {
-                        st.outs.push(x);
-                        st.fpr[i] = st.outs.len() - 1;
-                    }
-                    Err(e) => return fail_open(format!("Cannot open r{i} file \"{f}\": {e}")),
-                },
-            }
-        } else {
-            if hstdout.is_none() {
-                match open_z(&o, "-") {
-                    Ok(x) => {
-                        st.outs.push(x);
-                        hstdout = Some(st.outs.len() - 1);
-                    }
-                    Err(e) => return fail_open(format!("Cannot open STDOUT: {e}")),
-                }
-            }
-            st.fpr[i] = hstdout.unwrap();
-        }
-    }
-    for i in 0..2 {
-        if let Some(f) = &o.index_file[i] {
-            if let Some(j) = (0..3).find(|&j| o.fnr[j].as_deref() == Some(f.as_str())) {
-                st.fpi[i] = Some(st.fpr[j]);
-            } else if let Some(j) = (0..i).find(|&j| o.index_file[j].as_deref() == Some(f.as_str())) {
-                st.fpi[i] = st.fpi[j];
-            } else {
-                match open_z(&o, f) {
-                    Ok(x) => {
-                        st.outs.push(x);
-                        st.fpi[i] = Some(st.outs.len() - 1);
-                    }
-                    Err(e) => return fail_open(format!("Cannot open i{} file \"{f}\": {e}", i + 1)),
-                }
-            }
-        }
-    }
     let mut h = match rd.read_header() {
         Ok(h) => h,
         Err(()) => {
@@ -654,7 +689,7 @@ pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
     if so.as_deref() == Some(&b"coordinate"[..]) {
         eprintln!("samtools {prg}: Coordinate sorted file.  Read pairs may be out of order");
     }
-    let ok = mainloop(&o, &mut st, &mut rd, &h);
+    let ok = mainloop(&o, &mut st, &mut |b: &mut Record| rd.read(&h, b).map_err(|_| ()));
     let mut valid = ok;
     let outs = std::mem::take(&mut st.outs);
     for f in outs {
@@ -900,7 +935,7 @@ fn grown_cap(cap: usize, need: usize) -> (usize, bool) {
     ((m as usize) + 32, true)
 }
 
-fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
+fn mainloop(o: &Opts, st: &mut State, next: &mut dyn FnMut(&mut Record) -> Result<bool, ()>) -> bool {
     let prg = if o.fasta { "fasta" } else { "fastq" };
     let mut b: [Record; 4] = Default::default();
     let mut caps = [0usize; 4];
@@ -915,7 +950,7 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
     let mut valid = false;
     let mut clipbuf = Vec::new();
     'main: loop {
-        let res = rd.read(h, &mut b[n]);
+        let res = next(&mut b[n]);
         let at_eof = match res {
             Ok(true) => false,
             Ok(false) => true,

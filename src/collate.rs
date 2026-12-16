@@ -182,6 +182,157 @@ impl Bin {
     }
 }
 
+/// Collate's temporary files: `n` BGZF BAMs `<prefix>.NNNN.bam` (level 1, or on a shared pool), a read going to the
+/// one its name's hash picks; `drain` then reads each file back, sorts it by (hash, name, read number) and hands the
+/// reads on in that order, deleting the file. `fastq-parts` keeps one set per part.
+pub struct Bins {
+    bins: Vec<Bin>,
+    // the second pass: the file being given out, its order, the place in it, the next file
+    recs: Vec<Record>,
+    order: Vec<(u32, usize)>,
+    at: usize,
+    next_bin: usize,
+}
+
+impl Bins {
+    pub fn create(pre: &str, n_files: usize, hdr_bytes: &[u8], pool: Option<&crate::out::SharedDeflater>) -> Result<Bins, ()> {
+        let mut me = Bins { bins: Vec::with_capacity(n_files), recs: Vec::new(), order: Vec::new(), at: 0, next_bin: 0 };
+        let mut counter = 0u32;
+        for _ in 0..n_files {
+            loop {
+                let path = format!("{pre}.{counter:04}.bam");
+                counter += 1;
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(f) => {
+                        let w: Box<dyn io::Write + Send> = Box::new(io::BufWriter::with_capacity(1 << 16, f));
+                        let mut out = match pool {
+                            Some(d) => BgzfOut::on(d, w),
+                            None => BgzfOut::new(w, Some(1), 0),
+                        };
+                        if out.write_all(hdr_bytes).and_then(|_| out.flush_block()).is_err() {
+                            eprintln!("samtools collate: Couldn't write header to intermediate file \"{path}\"");
+                            me.abandon();
+                            return Err(());
+                        }
+                        me.bins.push(Bin { path, out: Some(out), buf: Vec::new(), count: 0 });
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        eprintln!("samtools collate: Cannot open intermediate file \"{path}\": {e}");
+                        me.abandon();
+                        return Err(());
+                    }
+                }
+            }
+        }
+        Ok(me)
+    }
+
+    /// The read into the file of its name's hash.
+    pub fn push(&mut self, b: &Record) -> Result<(), ()> {
+        let n = self.bins.len();
+        let x = hash_x31_wang(b.qname()) as usize % n;
+        let bin = &mut self.bins[x];
+        bin.write(b).map_err(|_| eprintln!("samtools collate: Couldn't write to intermediate file \"{}\"", bin.path))
+    }
+
+    /// On failure samtools closes its temporary files and leaves them in place.
+    pub fn abandon(&mut self) {
+        for b in self.bins.iter_mut() {
+            if let Some(mut o) = b.out.take() {
+                let _ = o.write_bam_records(&b.buf);
+                let _ = o.finish();
+            }
+        }
+    }
+
+    /// The end of the first pass: every file written out and closed.
+    pub fn close(&mut self) -> Result<(), ()> {
+        for bin in self.bins.iter_mut() {
+            let mut out = bin.out.take().unwrap();
+            let ok = out.write_bam_records(&bin.buf).is_ok() && out.finish().is_ok();
+            bin.buf = Vec::new();
+            if !ok {
+                eprintln!("Error on closing '{}'", bin.path);
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The second pass: each file in turn read whole (on `nthreads`), deleted, sorted and given to `out` in order.
+    pub fn drain(&mut self, nthreads: usize, out: &mut dyn FnMut(&Record) -> Result<(), ()>) -> Result<(), ()> {
+        let mut b = Record::default();
+        while self.next_into(nthreads, &mut b)? {
+            out(&b)?;
+        }
+        Ok(())
+    }
+
+    /// The second pass one read at a time: the next read in collate's output order moved into `b`; Ok(false) after
+    /// the last file.
+    pub fn next_into(&mut self, nthreads: usize, b: &mut Record) -> Result<bool, ()> {
+        while self.at == self.order.len() {
+            if self.next_bin == self.bins.len() {
+                self.recs = Vec::new();
+                self.order = Vec::new();
+                self.at = 0;
+                return Ok(false);
+            }
+            self.recs = Vec::new(); // one file in memory at a time, as samtools
+            self.load(self.next_bin, nthreads)?;
+            self.next_bin += 1;
+        }
+        let j = self.order[self.at].1;
+        self.at += 1;
+        std::mem::swap(b, &mut self.recs[j]);
+        Ok(true)
+    }
+
+    /// File `i` read back, deleted, and sorted by (hash, name, read number) with htslib's ks_introsort.
+    fn load(&mut self, i: usize, nthreads: usize) -> Result<(), ()> {
+        let lt = |x: &(u32, usize), y: &(u32, usize), recs: &[Record]| -> bool {
+            if x.0 < y.0 {
+                return true;
+            }
+            if x.0 == y.0 {
+                let (a, b) = (&recs[x.1], &recs[y.1]);
+                match a.qname().cmp(b.qname()) {
+                    std::cmp::Ordering::Less => return true,
+                    std::cmp::Ordering::Equal => return (a.flag >> 6 & 3) < (b.flag >> 6 & 3),
+                    _ => return false,
+                }
+            }
+            false
+        };
+        let c = self.bins[i].count;
+        let path = self.bins[i].path.clone();
+        let src = open_src(&path).map_err(|e| eprintln!("samtools collate: Couldn't open \"{path}\": {e}"))?;
+        let mut r = Bgzf::new(src, nthreads);
+        let th = Header::read(&mut r).map_err(|_| eprintln!("Error reading '{path}'"))?;
+        let mut recs: Vec<Record> = Vec::with_capacity(c);
+        for _ in 0..c {
+            let mut b = Record::default();
+            match sam_read1(&mut r, &th, &mut b) {
+                Ok(true) => recs.push(b),
+                _ => {
+                    eprintln!("Error reading '{path}'");
+                    return Err(());
+                }
+            }
+        }
+        drop(r);
+        let _ = std::fs::remove_file(&path);
+        let mut a: Vec<(u32, usize)> = recs.iter().enumerate().map(|(j, b)| (hash_x31_wang(b.qname()), j)).collect();
+        ks_introsort(&mut a, &|x, y| lt(x, y, &recs));
+        self.recs = recs;
+        self.order = a;
+        self.at = 0;
+        Ok(())
+    }
+}
+
 fn usage(n_files: i64, store: i64) -> i32 {
     eprint!(
         "Usage: samtools collate [options...] <in.bam> [<prefix>]\n\nOptions:\n      -O       Output to stdout\n      -o       Output file name (use prefix if not set)\n      -u       Uncompressed BAM output\n      -f       Fast (only primary alignments)\n      -r       Working reads stored (with -f) [{store}]\n      -l INT   Compression level [{DEF_CLEVEL}]\n      -n INT   Number of temporary files [{n_files}]\n      -T PREFIX\n               Write temporary files to PREFIX.nnnn.bam\n      --no-PG  do not add a PG line\n  <prefix> is required unless the -o or -O options are used.\n"
@@ -344,51 +495,11 @@ fn bamshuf(
     fpw.header(&h).map_err(|_| eprintln!("samtools collate: Couldn't write header"))?;
     let mut hdr_bytes = Vec::new();
     h.write_bam(&mut hdr_bytes).map_err(|_| ())?;
-    let mut bins: Vec<Bin> = Vec::with_capacity(n_files);
-    let mut counter = 0u32;
-    // On failure samtools closes its temporary files and leaves them in place.
-    let cleanup = |bins: &mut Vec<Bin>| {
-        for b in bins.iter_mut() {
-            if let Some(mut o) = b.out.take() {
-                let _ = o.write_bam_records(&b.buf);
-                let _ = o.finish();
-            }
-        }
-    };
     // With -@ the temporary files share the thread pool (hts_set_opt(fpt[i], HTS_OPT_THREAD_POOL)).
     let pool = if nthreads > 0 { Some(crate::out::Deflater::shared(nthreads, Some(1))) } else { None };
-    for _ in 0..n_files {
-        loop {
-            let path = format!("{pre}.{counter:04}.bam");
-            counter += 1;
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => {
-                    let w: Box<dyn io::Write + Send> = Box::new(io::BufWriter::with_capacity(1 << 16, f));
-                    let mut out = match &pool {
-                        Some(d) => BgzfOut::on(d, w),
-                        None => BgzfOut::new(w, Some(1), 0),
-                    };
-                    if out.write_all(&hdr_bytes).and_then(|_| out.flush_block()).is_err() {
-                        eprintln!("samtools collate: Couldn't write header to intermediate file \"{path}\"");
-                        cleanup(&mut bins);
-                        return Err(());
-                    }
-                    bins.push(Bin { path, out: Some(out), buf: Vec::new(), count: 0 });
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    eprintln!("samtools collate: Cannot open intermediate file \"{path}\": {e}");
-                    cleanup(&mut bins);
-                    return Err(());
-                }
-            }
-        }
-    }
-    let to_bin = |bins: &mut Vec<Bin>, b: &Record| -> Result<(), ()> {
-        let x = hash_x31_wang(b.qname()) as usize % n_files;
-        bins[x].write(b).map_err(|_| eprintln!("samtools collate: Couldn't write to intermediate file \"{}\"", bins[x].path))
-    };
+    let mut bins = Bins::create(pre, n_files, &hdr_bytes, pool.as_ref())?;
+    let cleanup = |bins: &mut Bins| bins.abandon();
+    let to_bin = |bins: &mut Bins, b: &Record| -> Result<(), ()> { bins.push(b) };
     let mut read_err = false;
     if fast {
         let size = store_max.max(2) as usize;
@@ -476,54 +587,8 @@ fn bamshuf(
         let _ = fpw.close();
         return Err(());
     }
-    for bin in bins.iter_mut() {
-        let mut out = bin.out.take().unwrap();
-        let ok = out.write_bam_records(&bin.buf).is_ok() && out.finish().is_ok();
-        bin.buf = Vec::new();
-        if !ok {
-            eprintln!("Error on closing '{}'", bin.path);
-            return Err(());
-        }
-    }
+    bins.close()?;
     drop(rd);
-    let lt = |x: &(u32, usize), y: &(u32, usize), recs: &[Record]| -> bool {
-        if x.0 < y.0 {
-            return true;
-        }
-        if x.0 == y.0 {
-            let (a, b) = (&recs[x.1], &recs[y.1]);
-            match a.qname().cmp(b.qname()) {
-                std::cmp::Ordering::Less => return true,
-                std::cmp::Ordering::Equal => return (a.flag >> 6 & 3) < (b.flag >> 6 & 3),
-                _ => return false,
-            }
-        }
-        false
-    };
-    for i in 0..bins.len() {
-        let c = bins[i].count;
-        let path = bins[i].path.clone();
-        let src = open_src(&path).map_err(|e| eprintln!("samtools collate: Couldn't open \"{path}\": {e}"))?;
-        let mut r = Bgzf::new(src, nthreads);
-        let th = Header::read(&mut r).map_err(|_| eprintln!("Error reading '{path}'"))?;
-        let mut recs: Vec<Record> = Vec::with_capacity(c);
-        for _ in 0..c {
-            let mut b = Record::default();
-            match sam_read1(&mut r, &th, &mut b) {
-                Ok(true) => recs.push(b),
-                _ => {
-                    eprintln!("Error reading '{path}'");
-                    return Err(());
-                }
-            }
-        }
-        drop(r);
-        let _ = std::fs::remove_file(&path);
-        let mut a: Vec<(u32, usize)> = recs.iter().enumerate().map(|(j, b)| (hash_x31_wang(b.qname()), j)).collect();
-        ks_introsort(&mut a, &|x, y| lt(x, y, &recs));
-        for &(_, j) in &a {
-            fpw.write(&h, &recs[j]).map_err(|_| eprintln!("samtools collate: Error writing to output"))?;
-        }
-    }
+    bins.drain(nthreads, &mut |b| fpw.write(&h, b).map_err(|_| eprintln!("samtools collate: Error writing to output")))?;
     fpw.close().map_err(|_| eprintln!("Error on closing output"))
 }

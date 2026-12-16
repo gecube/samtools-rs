@@ -22,6 +22,7 @@ mod cram;
 mod expr;
 mod faidx;
 mod fastq;
+mod fastqparts;
 mod fixmate;
 mod getopt;
 mod hrecs;
@@ -100,6 +101,7 @@ fn main() {
         b"fixmate" => fixmate::fixmate_main(sub),
         b"collate" => collate::collate_main(sub),
         b"fastq" | b"fasta" | b"bam2fq" => fastq::fastq_main(sub),
+        b"fastq-parts" => fastqparts::fastq_parts_main(sub),
         b"import" => import::import_main(sub),
         b"markdup" => markdup::markdup_main(sub),
         b"coverage" => coverage::coverage_main(sub),
