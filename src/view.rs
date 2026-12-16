@@ -97,6 +97,7 @@ enum Out {
     SamGz(BgzfOut, Vec<u8>),
     SamPar(ParSam),
     Bam(BgzfOut, Vec<u8>),
+    Cram(Box<crate::cram::writer::CramWriter>),
     None,
 }
 
@@ -126,6 +127,7 @@ impl Out {
                 }
                 Ok(())
             }
+            Out::Cram(w) => w.put(b),
             Out::None => Ok(()),
         }
     }
@@ -139,6 +141,7 @@ impl Out {
                 let ok = w.write_bam_records(&buf).is_ok();
                 w.finish().is_ok() && ok
             }
+            Out::Cram(mut w) => w.close().is_ok(),
             Out::None => true,
         }
     }
@@ -316,6 +319,16 @@ impl Rd {
 /// Opens an alignment file as BAM or CRAM (sam_open + sam_hdr_read), with a CRAM's reference when given. `Err`
 /// carries what failed: 0 open, 1 header, 2 reference.
 pub fn open_bam_or_cram(path: &str, threads: usize, reference: Option<&str>) -> Result<(Rd, Header), (i32, String)> {
+    open_bam_or_cram_fai(path, threads, reference, None)
+}
+
+/// open_bam_or_cram with hts_set_fai_filename's `fai` for a SAM input (@SQ lines from it when the header has none).
+pub fn open_bam_or_cram_fai(
+    path: &str,
+    threads: usize,
+    reference: Option<&str>,
+    fai: Option<&str>,
+) -> Result<(Rd, Header), (i32, String)> {
     let (kind, compressed, src) = crate::textin::open_detect(path).map_err(|e| (0, e.to_string()))?;
     // An empty input is htslib's empty_format: sam_hdr_read fails before any BGZF read (no truncation warning).
     if kind == crate::textin::Kind::Empty && !compressed {
@@ -323,7 +336,7 @@ pub fn open_bam_or_cram(path: &str, threads: usize, reference: Option<&str>) -> 
     }
     if kind == crate::textin::Kind::Sam {
         let mut s = crate::samin::SamIn::with_threads(src, compressed, threads).map_err(|e| (0, e.to_string()))?;
-        let h = s.read_header().map_err(|_| (1, String::new()))?;
+        let h = s.read_header_aux(fai).map_err(|_| (1, String::new()))?;
         return Ok((Rd::Sam(s), h));
     }
     let mut src = src;
@@ -369,6 +382,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         lo("add-flags", Required, longopt(b'a')),
         lo("bam", No, b'b' as i32),
         lo("count", No, b'c' as i32),
+        lo("cram", No, b'C' as i32),
         lo("excl-flags", Required, b'F' as i32),
         lo("exclude-flags", Required, b'F' as i32),
         lo("fast", No, b'1' as i32),
@@ -426,6 +440,8 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         fn_out: None,
     };
     let mut reference: Option<String> = None;
+    let mut fn_fai: Option<String> = None;
+    let mut ga_reference: Option<String> = None;
     let mut no_pg = false;
     let mut is_header = false;
     let mut is_header_only = false;
@@ -449,7 +465,9 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         match c {
             c if c == b'c' as i32 => s.is_count = true,
             c if c == b'S' as i32 => {}
+            c if c == b't' as i32 => fn_fai = Some(String::from_utf8_lossy(&a).into_owned()),
             c if c == b'b' as i32 => out_format = b'b',
+            c if c == b'C' as i32 => out_format = b'c',
             c if c == b'h' as i32 => is_header = true,
             c if c == b'H' as i32 => is_header_only = true,
             c if c == longopt(b'H') => {
@@ -551,7 +569,10 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 s.filter = Some(Filter::new(&a));
                 s.count_rf = crate::cram::ALL_FIELDS;
             }
-            c if c == b'T' as i32 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
+            c if c == b'T' as i32 => {
+                reference = Some(String::from_utf8_lossy(&a).into_owned());
+                ga_reference = reference.clone();
+            }
             1001 => match a.strip_prefix(b"reference=") {
                 Some(r) => reference = Some(String::from_utf8_lossy(r).into_owned()),
                 None => {
@@ -571,7 +592,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                     return usage_err();
                 }
                 // ga.out.format: it decides the format written; -b (out_format) still decides the header
-                if !matches!(oo.fmt.as_deref(), Some(b"sam" | b"sam.gz" | b"bam")) {
+                if !matches!(oo.fmt.as_deref(), Some(b"sam" | b"sam.gz" | b"bam" | b"cram")) {
                     eprintln!("samtools view: output format \"{}\" not supported by this port", String::from_utf8_lossy(&a));
                     return 1;
                 }
@@ -594,6 +615,11 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             }
         }
     }
+    if fn_fai.is_none()
+        && let Some(r) = &ga_reference
+    {
+        fn_fai = crate::faidx::fai_path(r);
+    }
     if is_header_only {
         is_header = true;
     }
@@ -610,10 +636,17 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             Some(b's')
         } else if l.ends_with(".sam.gz") {
             Some(b'z')
+        } else if l.ends_with(".cram") {
+            Some(b'c')
         } else {
             None
         }
     });
+    // CRAM: -O cram, else -C, else a .cram name (out_mode[1] == 'c')
+    let cram_out = match oo.fmt.as_deref() {
+        Some(f) => f == b"cram",
+        None => out_format == b'c' || (out_format == 0 && ext_fmt == Some(b'c')),
+    };
     // out_mode[1]: 'b' from -b, else the extension's letter, else 'b' with -1/-u
     let mode_b = if out_format == b'b' {
         true
@@ -629,18 +662,41 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         None => (mode_b, !mode_b && ext_fmt == Some(b'z')),
     };
     // sam_hdr_write unless SAM without -h: -b (or a BAM mode), or a -O format other than SAM
-    let hdr_always = mode_b || oo.fmt.as_deref() == Some(b"bam");
+    let hdr_always = mode_b || oo.fmt.as_deref() == Some(b"bam") || cram_out;
+    let cram_opts = if cram_out && !s.is_count {
+        match crate::cram::writer::CramOpts::from_options(&oo.list, if compress_level >= 0 { Some(compress_level) } else { None }) {
+            Ok(x) => Some(x),
+            Err(m) => {
+                if m.starts_with("[E::") {
+                    eprintln!("{m}");
+                    eprintln!("[E::hts_open_format] Failed to open file \"{}\" : Invalid argument", file_out.as_deref().unwrap_or("-"));
+                    eprintln!(
+                        "samtools view: failed to open \"{}\" for writing: Invalid argument",
+                        fn_out.as_deref().unwrap_or("standard output")
+                    );
+                } else {
+                    eprintln!("samtools view: {m}");
+                }
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
 
     let operands = parsed.operands;
     let fn_in = operands.first().map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_else(|| "-".to_string());
-    let (mut rd, mut h) = match open_bam_or_cram(&fn_in, nthreads, reference.as_deref()) {
+    // hts_set_fai_filename on the input: a CRAM's reference is the .fai's FASTA (cram_load_reference drops ".fai").
+    let fai_ref = fn_fai.as_deref().map(|f| f.strip_suffix(".fai").unwrap_or(f).to_string());
+    let in_ref = fai_ref.clone().or_else(|| reference.clone());
+    let (mut rd, mut h) = match open_bam_or_cram_fai(&fn_in, nthreads, in_ref.as_deref(), fn_fai.as_deref()) {
         Ok(x) => x,
         Err((0, e)) => {
             eprintln!("samtools view: failed to open \"{fn_in}\" for reading: {e}");
             return 1;
         }
         Err((2, _)) => {
-            eprintln!("[main_samview] failed to use reference \"{}.fai\".", reference.as_deref().unwrap_or(""));
+            eprintln!("[main_samview] failed to use reference \"{}\".", fn_fai.clone().unwrap_or_else(|| format!("{}.fai", reference.as_deref().unwrap_or(""))));
             return 1;
         }
         Err(_) => {
@@ -663,7 +719,29 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             }
         };
         let lvl = oo.level(if compress_level >= 0 { Some(compress_level as u8) } else { None });
-        if bam_out {
+        if let Some((co, opt_ref)) = &cram_opts {
+            // hts_open_format: the reference option (-O reference=, else --reference) is loaded as the file opens
+            if let Some(r) = opt_ref.as_ref().or(ga_reference.as_ref())
+                && crate::cram::writer::CramWriter::check_reference(r).is_err()
+            {
+                eprintln!("[E::hts_open_format] Failed to open file \"{}\" : Invalid argument", file_out.as_deref().unwrap_or("-"));
+                eprintln!("samtools view: failed to open \"{}\" for writing: Invalid argument", fn_out.as_deref().unwrap_or("standard output"));
+                return 1;
+            }
+            let name = file_out.as_deref().unwrap_or("-");
+            // hts_set_fai_filename on the output; on failure the output is closed (cram_close's EOF container)
+            let loaded = opt_ref.as_ref().or(ga_reference.as_ref()).map(|r| r.strip_suffix(".fai").filter(|_| r.len() > 4).unwrap_or(r));
+            if let Some(f) = &fn_fai
+                && crate::cram::writer::CramWriter::check_fai(f, loaded).is_err()
+            {
+                eprintln!("[main_samview] failed to use reference \"{f}\".");
+                let _ = crate::cram::writer::CramWriter::new(w, name, co.clone()).close();
+                return 1;
+            }
+            let mut cw = crate::cram::writer::CramWriter::new(w, name, co.clone());
+            cw.set_threads(nthreads);
+            Out::Cram(Box::new(cw))
+        } else if bam_out {
             Out::Bam(BgzfOut::new(w, lvl, nthreads), Vec::with_capacity(1 << 20 | 1 << 16))
         } else if sam_gz {
             Out::SamGz(BgzfOut::new(w, lvl, nthreads), Vec::new())
@@ -692,6 +770,11 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 h.write_sam(&mut b);
                 w.write_all(&b).is_ok() && w.flush_block().is_ok()
             }
+            Out::Cram(w) => {
+                // hts_set_fai_filename on the output overrides the -O option's reference
+                let out_ref = fai_ref.clone().or_else(|| cram_opts.as_ref().and_then(|x| x.1.clone())).or_else(|| reference.clone());
+                w.write_header(&h, out_ref.as_deref()).is_ok()
+            }
             Out::SamPar(_) => true,
             Out::None => true,
         };
@@ -703,7 +786,27 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
 
     // auto_index after the header; standard output has none, and view fails without a message of its own.
     let mut out_idx = None;
-    if write_index && !s.is_count && ret == 0 {
+    let mut cram_idx: Option<String> = None;
+    if write_index && !s.is_count && ret == 0 && let Out::Cram(w) = &mut out {
+        // auto_index for CRAM: NAME.crai (or the ##idx## name), opened now, written by cram_close
+        let fo = fn_out.as_deref().unwrap_or("-");
+        if fo != "-" {
+            let name = match crate::alnout::split_idx(fo) {
+                (_, Some(i)) => i.to_string(),
+                (f, None) => format!("{f}.crai"),
+            };
+            match std::fs::File::create(&name) {
+                Ok(_) if w.enable_index().is_ok() => cram_idx = Some(name),
+                Ok(_) => ret = 1,
+                Err(e) => {
+                    eprintln!("samtools auto_index: failed to open index \"{name}\" for writing: {}", crate::cram::writer::strerror(&e));
+                    ret = 1;
+                }
+            }
+        } else {
+            ret = 1;
+        }
+    } else if write_index && !s.is_count && ret == 0 {
         out_idx = crate::alnout::auto_index(fn_out.as_deref().unwrap_or("-"), !matches!(out, Out::Sam(_)), cfg!(target_os = "macos"));
         match &out_idx {
             Some((_, ms)) => {
@@ -796,7 +899,19 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             }
         }
     }
-    if !out.close() && ret == 0 {
+    if let Out::Cram(w) = out {
+        let mut w = *w;
+        let r = w.close();
+        if let (Some(name), Some(bytes)) = (&cram_idx, w.take_index())
+            && std::fs::write(name, bytes).is_err()
+        {
+            ret = 1;
+        }
+        if r.is_err() {
+            eprintln!("samtools view: error closing \"{}\": -1", fn_out.as_deref().unwrap_or("-"));
+            ret = 1;
+        }
+    } else if !out.close() && ret == 0 {
         eprintln!("samtools view: error closing output");
         ret = 1;
     }

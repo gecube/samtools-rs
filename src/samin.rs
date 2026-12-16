@@ -81,6 +81,9 @@ const NT16: [u8; 256] = {
         t[s[i].to_ascii_lowercase() as usize] = i as u8;
         i += 1;
     }
+    // seq_nt16_table: U is T
+    t[b'U' as usize] = 8;
+    t[b'u' as usize] = 8;
     t
 };
 
@@ -175,6 +178,12 @@ impl SamIn {
     /// is not one (no header) has been read already: it is parsed as the first record, without the "Parse error"
     /// warning (sam_read1_sam's fp->line).
     pub fn read_header(&mut self) -> Result<Header, ()> {
+        self.read_header_aux(None)
+    }
+
+    /// sam_hdr_read with hts_set_fai_filename's `fai`: a header without @SQ lines gets one per .fai line
+    /// (sam_hdr_build_from_sam_file); the .fai failing to open fails the header.
+    pub fn read_header_aux(&mut self, fai: Option<&str>) -> Result<Header, ()> {
         let mut text = Vec::new();
         loop {
             match self.lines.getline(&mut self.line) {
@@ -201,6 +210,19 @@ impl SamIn {
         }
         if let Text::Bgzf(b) = &self.lines {
             self.first_off = b.tell();
+        }
+        if let Some(fai) = fai
+            && !text.split(|&c| c == b'\n').any(|l| l.starts_with(b"@SQ\t"))
+        {
+            let fai = fai.find("##idx##").map(|i| &fai[i + 7..]).unwrap_or(fai);
+            let data = std::fs::read(fai).map_err(|_| ())?;
+            for line in data.split(|&c| c == b'\n') {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                let Some(t) = line.iter().position(|&c| c == b'\t') else { continue };
+                text.extend_from_slice(b"@SQ\tSN:");
+                text.extend_from_slice(&line[..t]);
+                text.extend_from_slice(format!("\tLN:{}\n", strtoll(&line[t..])).as_bytes());
+            }
         }
         crate::catrh::sam_text_header(&text)
     }
@@ -800,3 +822,17 @@ fn parse_b_vals(ty: u8, s: &[u8], q: &mut usize, b: &mut Record, overflow: &mut 
 }
 
 pub fn _unused(_: Kind) {}
+
+/// strtoll(s, NULL, 10) on a .fai length field: leading white space, a sign, then digits.
+fn strtoll(s: &[u8]) -> i64 {
+    let mut i = s.iter().take_while(|c| c.is_ascii_whitespace()).count();
+    let neg = s.get(i) == Some(&b'-');
+    if matches!(s.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    let mut v: i64 = 0;
+    for &c in s[i..].iter().take_while(|c| c.is_ascii_digit()) {
+        v = v.saturating_mul(10).saturating_add((c - b'0') as i64);
+    }
+    if neg { -v } else { v }
+}

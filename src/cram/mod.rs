@@ -13,16 +13,20 @@
 pub mod arith;
 pub mod bz2;
 pub mod codec;
+pub mod encode;
 pub mod fqzcomp;
 pub mod index;
 pub mod io;
 pub mod md5;
 pub mod rans;
+pub mod rans_enc;
 #[cfg(target_arch = "aarch64")]
 pub mod rans_neon;
 pub mod refs;
 pub mod slice;
 pub mod tok3;
+pub mod tok3_enc;
+pub mod writer;
 
 use std::cell::Cell;
 use std::collections::VecDeque;

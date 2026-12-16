@@ -364,6 +364,27 @@ fn gzi_bytes(offs: &[(u64, u64)]) -> Vec<u8> {
     o
 }
 
+/// fai_path for a local reference: the part after `##idx##`, else `FA.fai`, built (fai_build3) when it is missing,
+/// or when a `.gz`/`.bgzf` FASTA has no `.gzi` (hts_idx_check_local). None when the build fails.
+pub fn fai_path(fa: &str) -> Option<String> {
+    if let Some(i) = fa.find("##idx##") {
+        return Some(fa[i + 7..].to_string());
+    }
+    let exists = |p: &str| std::fs::metadata(p).is_ok();
+    let fai = format!("{fa}.fai");
+    let gzi_ok = !(fa.ends_with(".gz") || fa.ends_with(".bgzf")) || exists(&format!("{fa}.gzi"));
+    if !(exists(&fai) && gzi_ok) && build3(fa, Some(&fai), None).is_err() {
+        hts_err!("[E::fai_path] Failed to build index file for reference file '{fa}'");
+        return None;
+    }
+    Some(fai)
+}
+
+/// fai_build(fa): the .fai (and .gzi) next to the FASTA, with htslib's messages.
+pub fn fai_build(fa: &str) -> Result<(), ()> {
+    build3(fa, None, None)
+}
+
 /// fai_build3: writes the .fai (and .gzi for BGZF input), with htslib's messages.
 fn build3(path: &str, fnfai: Option<&str>, fngzi: Option<&str>) -> Result<(), ()> {
     if let Err(e) = std::fs::File::open(path) {

@@ -11,6 +11,8 @@ pub enum AlnOut {
     Sam(TextOut),
     /// BGZF-compressed SAM: the header then a flush, each line a unit (sam_write1's bgzf_flush_try).
     SamGz(BgzfOut, Vec<u8>),
+    /// CRAM, with the reference for the header's M5/UR and the records (None: from the @SQ M5/UR, or unmapped).
+    Cram(Box<crate::cram::writer::CramWriter>, Option<String>),
 }
 
 /// What sam_open_mode makes of a file name's extension: Some(true) BAM, Some(false) SAM, None unknown.
@@ -228,9 +230,27 @@ impl AlnOut {
         Self::open(path, bam, level, threads)
     }
 
+    /// CRAM output to `path` (hts_open_format: cram_dopen and the options): `oo`'s CRAM options and reference,
+    /// `reference` (--reference) when the options name none. Err: from_options's text on a bad option, the
+    /// open's error, or "Invalid argument" after htslib's messages when the reference cannot be loaded.
+    pub fn open_cram(path: &str, level: Option<u8>, threads: usize, oo: &OutOpts, reference: Option<String>) -> Result<AlnOut, String> {
+        let (co, r) = crate::cram::writer::CramOpts::from_options(&oo.list, level.map(|l| l as i32))?;
+        let (file, _) = split_idx(path);
+        let w = open_out(Some(file)).map_err(|e| e.to_string())?;
+        if let Some(rf) = r.as_ref().or(reference.as_ref())
+            && crate::cram::writer::CramWriter::check_reference(rf).is_err()
+        {
+            eprintln!("[E::hts_open_format] Failed to open file \"{path}\" : Invalid argument");
+            return Err("Invalid argument".to_string());
+        }
+        let mut cw = crate::cram::writer::CramWriter::new(w, file, co);
+        cw.set_threads(threads);
+        Ok(AlnOut::Cram(Box::new(cw), r.or(reference)))
+    }
+
     /// BAM or BGZF SAM: an output htslib can index.
     pub fn is_bgzf(&self) -> bool {
-        !matches!(self, AlnOut::Sam(_))
+        !matches!(self, AlnOut::Sam(_) | AlnOut::Cram(..))
     }
 
     /// For `--write-index` to a BAI of a BAM (`fn_out` as "out.bam##idx##out.bai" or auto_index names it): the index
@@ -273,6 +293,7 @@ impl AlnOut {
                 h.write_sam(&mut t.buf);
                 t.maybe_flush().map_err(|_| ())
             }
+            AlnOut::Cram(w, r) => w.write_header(h, r.as_deref()),
         }
     }
 
@@ -302,6 +323,7 @@ impl AlnOut {
                 line.push(b'\n');
                 w.write_unit(line).map_err(|_| ())
             }
+            AlnOut::Cram(w, _) => w.put(b),
         }
     }
 
@@ -313,6 +335,7 @@ impl AlnOut {
             }
             AlnOut::Sam(mut t) => t.flush().map_err(|_| ()),
             AlnOut::SamGz(w, _) => w.finish().map_err(|_| ()),
+            AlnOut::Cram(mut w, _) => w.close(),
         }
     }
 }
@@ -380,6 +403,8 @@ pub struct OutOpts {
     /// ga->out.compression == bgzf for a SAM output.
     pub sam_bgzf: bool,
     has_level_opt: bool,
+    /// Every option in the order given (hts_opt list): key as given, value ("1" when none).
+    pub list: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// get_int_kmg(str, min, max, 0): strtol base 10, no suffix, in range; hts_log_error on failure.
@@ -408,6 +433,32 @@ impl OutOpts {
             None => (a, b"1"),
         };
         let is = |n: &str| key == n.as_bytes() || key == n.to_ascii_uppercase().as_bytes();
+        // the CRAM options' get_int ranges
+        const RANGES: [(&str, i64, i64); 15] = [
+            ("decode_md", 0, 1),
+            ("seqs_per_slice", 1, i32::MAX as i64 / 512),
+            ("bases_per_slice", 1, i32::MAX as i64),
+            ("slices_per_container", 1, 512),
+            ("embed_ref", -1, 2),
+            ("no_ref", 0, 1),
+            ("pos_delta", 0, 1),
+            ("ignore_md5", 0, 1),
+            ("use_bzip2", 0, 1),
+            ("use_rans", 0, 1),
+            ("use_lzma", 0, 1),
+            ("use_tok", 0, 1),
+            ("use_fqz", 0, 1),
+            ("use_arith", 0, 1),
+            ("multi_seq_per_slice", -1, 1),
+        ];
+        for (n, lo, hi) in RANGES {
+            if is(n) {
+                hts_get_int(val, lo, hi)?;
+            }
+        }
+        if HTS_OPT_NAMES.iter().any(|n| is(n)) {
+            self.list.push((key.to_ascii_lowercase(), val.to_vec()));
+        }
         if is("level") {
             self.level = Some(hts_get_int(val, -1, i32::MAX as i64)? as i32);
             self.has_level_opt = true;

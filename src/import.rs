@@ -472,6 +472,7 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
                 }
                 match parse_out_fmt(&a) {
                     Some(f) => out_fmt = Some(f),
+                    None if oo.fmt.as_deref() == Some(b"cram") => out_fmt = None,
                     None => {
                         eprintln!("samtools import: output format not supported by this port");
                         return 1;
@@ -479,8 +480,10 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             2004 if oo.output_fmt_option(&a).is_err() => return usage(1),
+            // --reference: parse_sam_global_opt fails on it here (usage)
+            2005 => return usage(1),
             2008 if !crate::hts::parse_verbosity(&a) => return usage(1),
-            2001 | 2002 | 2004 | 2005 | 2007 | 2008 => {}
+            2001 | 2002 | 2004 | 2007 | 2008 => {}
             _ => return usage(1),
         }
     }
@@ -553,8 +556,23 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
     let ext = ext_is_bam(&fn_out);
     let bam = out_fmt.unwrap_or(ext == Some(true));
     let level = if compress_level >= 0 { Some(compress_level as u8) } else { None };
-    let mut out = match AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo) {
+    // CRAM: -O cram, else (no -O) a .cram name (sam_open_mode's "c")
+    let cram = match oo.fmt.as_deref() {
+        Some(f) => f == b"cram",
+        None => crate::alnout::split_idx(&fn_out).0.to_ascii_lowercase().ends_with(".cram"),
+    };
+    let opened = if cram {
+        AlnOut::open_cram(&fn_out, level, nthreads, &oo, None)
+    } else {
+        AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo).map_err(|e| e.to_string())
+    };
+    let mut out = match opened {
         Ok(o) => o,
+        // perror(fn_out); the failed CRAM open (its reference) leaves the exit status at 0
+        Err(e) if e == "Invalid argument" && cram => {
+            eprintln!("{fn_out}: {e}");
+            return 0;
+        }
         Err(e) => {
             eprintln!("{fn_out}: {e}");
             return 1;

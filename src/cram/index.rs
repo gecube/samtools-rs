@@ -40,6 +40,9 @@ pub struct GzWriter {
     out: Vec<u8>,
 }
 
+// The z_stream is owned by the writer alone (no shared state): it can move to another thread.
+unsafe impl Send for GzWriter {}
+
 impl GzWriter {
     pub fn new() -> Option<GzWriter> {
         let mut z = Box::new(ZStream {

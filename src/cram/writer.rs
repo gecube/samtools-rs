@@ -1,0 +1,962 @@
+//! The CRAM writer (htslib's cram_fd in write mode): the file definition and header container
+//! (cram_write_SAM_hdr), records gathered into containers (cram_put_bam_seq, cram_next_container), each
+//! container encoded and written (cram_flush_container), the .crai lines of --write-index (cram_index_slice) and
+//! the EOF container (cram_close).
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+use super::encode::{self, Blk, CompCtx, CompOpts, Container, EncCtx, Metrics, DS_END, FILE_HEADER};
+use super::index::GzWriter;
+use super::refs::Refs;
+use crate::bam::{Header, Record};
+
+const SEQS_PER_SLICE: i32 = 10000;
+const BASES_PER_SLICE: i64 = SEQS_PER_SLICE as i64 * 500;
+
+/// The CRAM output options (cram_set_option values, hts_opt names).
+#[derive(Clone, Debug)]
+pub struct CramOpts {
+    pub major: i32,
+    pub minor: i32,
+    pub level: i32,
+    pub embed_ref: i32,
+    pub no_ref: i32,
+    pub seqs_per_slice: i32,
+    pub bases_per_slice: i64,
+    pub slices_per_container: i32,
+    pub multi_seq: i32,
+    pub use_tok: bool,
+    pub use_rans: bool,
+}
+
+impl Default for CramOpts {
+    fn default() -> Self {
+        CramOpts {
+            major: 3,
+            minor: 1,
+            level: 5,
+            embed_ref: -1,
+            no_ref: 0,
+            seqs_per_slice: SEQS_PER_SLICE,
+            bases_per_slice: BASES_PER_SLICE,
+            slices_per_container: 1,
+            multi_seq: -1,
+            use_tok: true,
+            use_rans: true,
+        }
+    }
+}
+
+impl CramOpts {
+    /// version=: CRAM_OPT_VERSION, which also resets use_rans and use_tok.
+    pub fn set_version(&mut self, major: i32, minor: i32) {
+        self.major = major;
+        self.minor = minor;
+        self.use_rans = major >= 3;
+        self.use_tok = major == 3 && minor >= 1;
+    }
+
+    /// seqs_per_slice=
+    pub fn set_seqs_per_slice(&mut self, n: i32) {
+        self.seqs_per_slice = n;
+        if self.bases_per_slice == BASES_PER_SLICE {
+            self.bases_per_slice = n as i64 * 500;
+        }
+    }
+
+    /// The fast profile (HTS_PROFILE_FAST); small and archive need codecs this port does not write.
+    pub fn profile_fast(&mut self) {
+        if self.level == 5 {
+            self.level = 1;
+        }
+        self.use_tok = false;
+        self.seqs_per_slice = 10000;
+        if self.bases_per_slice == BASES_PER_SLICE {
+            self.bases_per_slice = self.seqs_per_slice as i64 * 500;
+        }
+    }
+
+    /// cram_dopen's level from the mode (`mode_level`), then hts_opt_apply of the options in their order. Err:
+    /// the message to print (an option this port does not write, or htslib's own error lines).
+    pub fn from_options(list: &[(Vec<u8>, Vec<u8>)], mode_level: Option<i32>) -> Result<(CramOpts, Option<String>), String> {
+        let mut o = CramOpts::default();
+        if let Some(l) = mode_level {
+            o.level = l;
+        }
+        let mut reference = None;
+        let unsupported = |k: &[u8], v: &[u8]| {
+            Err(format!(
+                "CRAM output option \"{}={}\" is not supported by this port",
+                String::from_utf8_lossy(k),
+                String::from_utf8_lossy(v)
+            ))
+        };
+        for (k, v) in list {
+            let int = || crate::getopt::strtol(v, 10).0 as i32;
+            match k.as_slice() {
+                b"version" => {
+                    let t = String::from_utf8_lossy(v).into_owned();
+                    let mut it = t.splitn(2, '.');
+                    let maj = it.next().and_then(|x| x.trim().parse::<i32>().ok());
+                    let min = it.next().and_then(|x| {
+                        let d: String = x.chars().take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+').collect();
+                        d.parse::<i32>().ok()
+                    });
+                    match (maj, min) {
+                        (Some(3), Some(m)) if m == 0 || m == 1 => o.set_version(3, m),
+                        (Some(1), Some(0)) | (Some(2), Some(0)) | (Some(2), Some(1)) => return unsupported(k, v),
+                        (Some(_), Some(_)) => {
+                            return Err("[E::cram_set_voption] Unknown version string; use 1.0, 2.0, 2.1, 3.0 or 3.1".into());
+                        }
+                        _ => return Err(format!("[E::cram_set_voption] Malformed version string {t}")),
+                    }
+                }
+                b"embed_ref" => {
+                    o.embed_ref = int();
+                    if o.embed_ref == 2 {
+                        return unsupported(k, v);
+                    }
+                }
+                b"no_ref" => o.no_ref = int(),
+                b"seqs_per_slice" => o.set_seqs_per_slice(int()),
+                b"bases_per_slice" => o.bases_per_slice = int() as i64,
+                b"slices_per_container" => o.slices_per_container = int(),
+                b"multi_seq_per_slice" => o.multi_seq = int(),
+                b"level" => o.level = int(),
+                b"use_tok" => o.use_tok = int() != 0,
+                b"use_rans" => o.use_rans = int() != 0,
+                b"fast" => o.profile_fast(),
+                b"normal" => {}
+                b"reference" => reference = Some(String::from_utf8_lossy(v).into_owned()),
+                b"decode_md" | b"verbosity" | b"nthreads" | b"required_fields" | b"cache_size" | b"block_size" | b"filter"
+                | b"name_prefix" => {}
+                b"use_bzip2" | b"use_lzma" | b"use_fqz" | b"use_arith" | b"pos_delta" | b"ignore_md5" | b"lossy_names"
+                | b"store_md" | b"store_nm" | b"remove_ur" => {
+                    if int() != 0 {
+                        return unsupported(k, v);
+                    }
+                }
+                _ => return unsupported(k, v),
+            }
+        }
+        Ok((o, reference))
+    }
+}
+
+/// The writer.
+pub struct CramWriter {
+    file_id: [u8; 20],
+    pub o: CramOpts,
+    ref_fn: Option<String>,
+    /// What the containers' records need: the references, @RG names, @SQ M5s.
+    shared: Arc<Shared>,
+    /// The writing end (the block compression state, the output, the index); the pipeline's while it runs.
+    sink: Option<Box<Sink>>,
+    /// With threads: the containers encoded on worker threads and written in order (see Pipe).
+    pipe: Option<Pipe>,
+    ctr: Option<Container>,
+    record_counter: i64,
+    last_slice: i32,
+    last_ri_count: i32,
+    last_mapped: i32,
+    multi_seq_user: i32,
+    unsorted: bool,
+    nref: usize,
+    /// The .crai's bytes once closed.
+    pub index_bytes: Option<Vec<u8>>,
+    /// Set by a failed write or encode: nothing more is written, close fails.
+    failed: bool,
+    threads: usize,
+}
+
+/// The parts of cram_fd a container's records need while they are encoded (on any thread).
+struct Shared {
+    major: i32,
+    minor: i32,
+    refs: Refs,
+    rg: HashMap<Vec<u8>, i32>,
+    m5: Vec<Option<Vec<u8>>>,
+    validated: Mutex<Vec<bool>>,
+}
+
+impl Shared {
+    fn new(o: &CramOpts, refs: Refs, rg: HashMap<Vec<u8>, i32>, m5: Vec<Option<Vec<u8>>>, validated: Vec<bool>) -> Shared {
+        Shared {
+            major: o.major,
+            minor: o.minor,
+            refs,
+            rg,
+            m5,
+            validated: Mutex::new(validated),
+        }
+    }
+
+    /// cram_encode_container up to the compression.
+    fn encode_records(&self, c: &mut Container) -> Result<(), ()> {
+        let mut ec = EncCtx {
+            major: self.major,
+            minor: self.minor,
+            refs: &self.refs,
+            rg_names: &self.rg,
+            m5: &self.m5,
+            validated: &self.validated,
+        };
+        c.encode_records(&mut ec)
+    }
+}
+
+/// The writing end: the metrics and fd->tags_used the compression goes by (container after container), the
+/// output and its .crai.
+struct Sink {
+    out: Box<dyn Write + Send>,
+    pos: u64,
+    idx: Option<GzWriter>,
+    failed: bool,
+    o: CompOpts,
+    minor: i32,
+    use_rans: bool,
+    use_tok: bool,
+    metrics: Vec<Metrics>,
+    tag_metrics: HashMap<u32, Metrics>,
+    tags_global: crate::khash::KHash<u8>,
+}
+
+impl Sink {
+    fn write(&mut self, b: &[u8]) -> Result<(), ()> {
+        if self.out.write_all(b).is_err() {
+            self.failed = true;
+            return Err(());
+        }
+        self.pos += b.len() as u64;
+        Ok(())
+    }
+
+    /// The rest of cram_flush_container_mt for a container whose records are encoded: the metrics reset at a
+    /// mapped to unmapped switch (`reset`), the compression, the writing.
+    fn finish(&mut self, mut c: Container, reset: bool) -> Result<(), ()> {
+        if reset {
+            for m in self.metrics.iter_mut() {
+                m.reset();
+            }
+        }
+        let mut cx = CompCtx {
+            o: self.o,
+            minor: self.minor,
+            use_rans: self.use_rans,
+            use_tok: self.use_tok,
+            metrics: &mut self.metrics,
+            tag_metrics: &mut self.tag_metrics,
+            tags_global: &mut self.tags_global,
+        };
+        if c.compress(&mut cx).is_err() {
+            self.encode_failed();
+            return Err(());
+        }
+        self.write_container(&c)
+    }
+
+    /// A container that could not be encoded: with threads, cram_flush_thread says so.
+    fn encode_failed(&mut self) {
+        self.failed = true;
+        if self.o.threads >= 1 {
+            hts_err!("[E::cram_flush_thread] Call to cram_encode_container failed");
+        }
+    }
+
+    /// cram_flush_container2: the container header, the compression header, the slices; the index lines.
+    fn write_container(&mut self, c: &Container) -> Result<(), ()> {
+        let c_offset = self.pos;
+        let mut buf = Vec::new();
+        container_header(
+            &mut buf,
+            c.length,
+            c.ref_seq_id,
+            c.ref_seq_start as i32,
+            c.ref_seq_span as i32,
+            c.num_records,
+            c.record_counter,
+            c.num_bases,
+            c.num_blocks,
+            &c.landmarks,
+            c.multi_seq,
+        );
+        let hdr_size = buf.len() as u64;
+        c.comp_hdr_block.as_ref().unwrap().write_to(&mut buf);
+        let mut lines = Vec::new();
+        for s in c.slices.iter().take(c.curr_slice as usize) {
+            let spos = buf.len() as u64 - hdr_size;
+            s.hdr_block.as_ref().unwrap().write_to(&mut buf);
+            for b in &s.blocks {
+                b.write_to(&mut buf);
+            }
+            let sz = buf.len() as u64 - hdr_size - spos;
+            if self.idx.is_some() {
+                if sz > i32::MAX as u64 {
+                    hts_err!("[E::cram_index_slice] CRAM slice is too big ({sz} bytes)");
+                    self.failed = true;
+                    return Err(());
+                }
+                match s.index_ranges() {
+                    Ok(v) => {
+                        for (r, st, sp) in v {
+                            lines.extend_from_slice(format!("{r}\t{st}\t{sp}\t{c_offset}\t{spos}\t{sz}\n").as_bytes());
+                        }
+                    }
+                    Err(_) => {
+                        self.failed = true;
+                        return Err(());
+                    }
+                }
+            }
+        }
+        self.write(&buf)?;
+        if let Some(g) = self.idx.as_mut()
+            && g.write(&lines).is_err()
+        {
+            self.failed = true;
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+/// A job for the record encoders: the container's number in the file, the container, the metrics reset.
+type Job = (u64, Container, bool);
+
+/// What the writer thread tells the caller: the containers written, the last one's RI count, a failure.
+struct PipeState {
+    done: Mutex<(u64, i32)>,
+    cv: Condvar,
+    failed: AtomicBool,
+}
+
+/// Containers encoded on `threads` worker threads at once (their records, cram_encode_container up to the
+/// compression), and compressed and written in file order by one writer thread, its blocks compressed in parallel.
+/// Only the compression goes by state from the containers before, so the bytes are those written without threads.
+struct Pipe {
+    jobs: Option<SyncSender<Job>>,
+    workers: Vec<JoinHandle<()>>,
+    writer: Option<JoinHandle<Box<Sink>>>,
+    state: Arc<PipeState>,
+    submitted: u64,
+}
+
+impl Pipe {
+    fn start(threads: usize, shared: Arc<Shared>, mut sink: Box<Sink>) -> Pipe {
+        let (jtx, jrx) = sync_channel::<Job>(1);
+        let jrx = Arc::new(Mutex::new(jrx));
+        let (rtx, rrx) = sync_channel::<(u64, Result<Container, ()>, bool)>(1);
+        let state = Arc::new(PipeState { done: Mutex::new((0, 0)), cv: Condvar::new(), failed: AtomicBool::new(false) });
+        let mut workers = Vec::new();
+        for _ in 0..threads {
+            let (jrx, rtx, shared, state) = (jrx.clone(), rtx.clone(), shared.clone(), state.clone());
+            workers.push(std::thread::spawn(move || {
+                loop {
+                    let job = jrx.lock().unwrap().recv();
+                    let Ok((seq, mut c, reset)) = job else { break };
+                    // after a failure the containers are only passed on, to be dropped in order
+                    let r = if state.failed.load(Ordering::Relaxed) {
+                        Err(())
+                    } else {
+                        shared.encode_records(&mut c).map(|_| c)
+                    };
+                    if rtx.send((seq, r, reset)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(rtx);
+        let st = state.clone();
+        let writer = std::thread::spawn(move || {
+            let rrx: Receiver<_> = rrx;
+            let mut next = 0u64;
+            let mut held: BTreeMap<u64, (Result<Container, ()>, bool)> = BTreeMap::new();
+            for (seq, r, reset) in rrx.iter() {
+                held.insert(seq, (r, reset));
+                while let Some((r, reset)) = held.remove(&next) {
+                    let ok = !st.failed.load(Ordering::Relaxed);
+                    let ri = match r {
+                        Ok(c) if ok => {
+                            let ri = c.ri_count;
+                            if sink.finish(c, reset).is_err() {
+                                st.failed.store(true, Ordering::Relaxed);
+                            }
+                            ri
+                        }
+                        Err(()) if ok => {
+                            sink.encode_failed();
+                            st.failed.store(true, Ordering::Relaxed);
+                            0
+                        }
+                        _ => 0,
+                    };
+                    next += 1;
+                    let mut d = st.done.lock().unwrap();
+                    *d = (next, ri);
+                    st.cv.notify_all();
+                }
+            }
+            sink
+        });
+        Pipe { jobs: Some(jtx), workers, writer: Some(writer), state, submitted: 0 }
+    }
+
+    fn submit(&mut self, c: Container, reset: bool) -> Result<(), ()> {
+        if self.state.failed.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        let seq = self.submitted;
+        self.submitted += 1;
+        self.jobs.as_ref().unwrap().send((seq, c, reset)).map_err(|_| ())
+    }
+
+    /// Waits for every container submitted to be written: the last one's RI count, Err after a failure.
+    fn drain(&self) -> Result<i32, ()> {
+        let mut d = self.state.done.lock().unwrap();
+        while d.0 < self.submitted && !self.state.failed.load(Ordering::Relaxed) {
+            d = self.state.cv.wait(d).unwrap();
+        }
+        if self.state.failed.load(Ordering::Relaxed) { Err(()) } else { Ok(d.1) }
+    }
+
+    /// Ends the threads: the sink back, and whether everything was written.
+    fn finish(mut self) -> (Box<Sink>, bool) {
+        drop(self.jobs.take());
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+        let sink = self.writer.take().unwrap().join().unwrap_or_else(|_| std::process::abort());
+        (sink, !self.state.failed.load(Ordering::Relaxed))
+    }
+}
+
+/// full_path: an absolute name for a reference given as relative (getcwd + "/").
+fn full_path(p: &str) -> String {
+    if p.starts_with('/') {
+        return p.to_string();
+    }
+    match std::env::current_dir() {
+        Ok(d) => format!("{}/{}", d.display(), p),
+        Err(_) => p.to_string(),
+    }
+}
+
+impl CramWriter {
+    /// cram_dopen for writing: `name` is the file name given (its first 20 bytes are the file id).
+    pub fn new(out: Box<dyn Write + Send>, name: &str, o: CramOpts) -> CramWriter {
+        let mut file_id = [0u8; 20];
+        let nb = name.as_bytes();
+        let n = nb.len().min(20);
+        file_id[..n].copy_from_slice(&nb[..n]);
+        let sink = Sink {
+            out,
+            pos: 0,
+            idx: None,
+            failed: false,
+            o: CompOpts { level: o.level, major: o.major, use_bz2: false, use_lzma: false, threads: 0 },
+            minor: o.minor,
+            use_rans: o.use_rans,
+            use_tok: o.use_tok,
+            metrics: (0..DS_END).map(|_| Metrics::new()).collect(),
+            tag_metrics: HashMap::new(),
+            tags_global: crate::khash::KHash::new(),
+        };
+        CramWriter {
+            file_id,
+            multi_seq_user: o.multi_seq,
+            shared: Arc::new(Shared::new(&o, Refs::new(Vec::new(), Vec::new(), Vec::new()), HashMap::new(), Vec::new(), Vec::new())),
+            o,
+            ref_fn: None,
+            sink: Some(Box::new(sink)),
+            pipe: None,
+            ctr: None,
+            record_counter: 0,
+            last_slice: 0,
+            last_ri_count: 0,
+            last_mapped: 0,
+            unsorted: false,
+            nref: 0,
+            index_bytes: None,
+            failed: false,
+            threads: 0,
+        }
+    }
+
+    /// cram_load_reference as a CRAM output opens (before its header): Err after htslib's messages when the
+    /// reference (a FASTA or its .fai) cannot be opened.
+    pub fn check_reference(path: &str) -> Result<(), ()> {
+        Refs::new(Vec::new(), Vec::new(), Vec::new()).set_reference(path)
+    }
+
+    /// hts_set_fai_filename on a CRAM output (cram_load_reference again, refs_load_fai): `fai` names the index, or a
+    /// FASTA whose `.fai` is the index; the FASTA of a `.fai` is the one loaded before (`loaded`) when there is
+    /// one. Err after htslib's messages.
+    pub fn check_fai(fai: &str, loaded: Option<&str>) -> Result<(), ()> {
+        let (fa, idx) = match fai.find("##idx##") {
+            Some(i) => (fai[..i].to_string(), fai[i + 7..].to_string()),
+            None => match fai.strip_suffix(".fai").filter(|_| fai.len() > 4) {
+                Some(f) => (loaded.map(|l| l.to_string()).unwrap_or_else(|| f.to_string()), fai.to_string()),
+                None => return Self::check_reference(fai),
+            },
+        };
+        // bgzf_open_ref: the FASTA's own .fai built when missing, then the FASTA opened
+        let opened = if std::fs::File::open(format!("{fa}.fai")).is_err() && crate::faidx::fai_build(&fa).is_err() {
+            false
+        } else if let Err(e) = std::fs::File::open(&fa) {
+            eprintln!("{fa}: {}", strerror(&e));
+            false
+        } else {
+            true
+        };
+        if !opened {
+            hts_err!("[E::refs_load_fai] Failed to open reference file '{fa}'");
+            return Err(());
+        }
+        if let Err(e) = std::fs::File::open(&idx) {
+            hts_err!("[E::refs_load_fai] Failed to open index file '{idx}'");
+            eprintln!("{idx}: {}", strerror(&e));
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// hts_set_threads: worker threads for the block compression (the bytes written do not depend on them).
+    pub fn set_threads(&mut self, n: usize) {
+        self.threads = n;
+        if let Some(s) = self.sink.as_mut() {
+            s.o.threads = n;
+        }
+    }
+
+    /// Writes the .crai while writing (fd->idxfp).
+    pub fn enable_index(&mut self) -> Result<(), ()> {
+        self.sink.as_mut().unwrap().idx = Some(GzWriter::new().ok_or(())?);
+        Ok(())
+    }
+
+    /// Writes to the output (before the pipeline starts or after it ends).
+    fn write(&mut self, b: &[u8]) -> Result<(), ()> {
+        let s = self.sink.as_mut().unwrap();
+        let r = s.write(b);
+        if r.is_err() {
+            self.failed = true;
+        }
+        r
+    }
+
+    fn opts(&self) -> CompOpts {
+        CompOpts { level: self.o.level, major: self.o.major, use_bz2: false, use_lzma: false, threads: self.threads }
+    }
+
+    /// sam_hdr_write for CRAM (cram_set_header2, cram_load_reference, cram_write_SAM_hdr): the file definition and
+    /// the header container, with @SQ M5 (and UR when a reference is given) filled in. `reference` is the -T file.
+    pub fn write_header(&mut self, h: &Header, reference: Option<&str>) -> Result<(), ()> {
+        let mut h = Header { text: h.out_text().into_owned(), names: h.names.clone(), lens: h.lens.clone(), hrecs: None };
+        h.fill_hrecs()?;
+        // file definition
+        let mut fdef = Vec::with_capacity(26);
+        fdef.extend_from_slice(b"CRAM");
+        fdef.push(self.o.major as u8);
+        fdef.push(self.o.minor as u8);
+        fdef.extend_from_slice(&self.file_id);
+        self.write(&fdef)?;
+
+        // refs_from_header
+        let hr = h.hrecs.as_ref().unwrap();
+        let nref = hr.nref();
+        let mut names = Vec::with_capacity(nref);
+        let mut m5 = Vec::with_capacity(nref);
+        let mut ur = Vec::with_capacity(nref);
+        let mut sq_line = Vec::with_capacity(nref);
+        for i in 0..nref {
+            let name = hr.refs[i].name.clone();
+            let line = hr.find_type_id(b"SQ", Some(b"SN"), &name);
+            m5.push(line.and_then(|l| hr.tag_value(l, b"M5")));
+            ur.push(line.and_then(|l| hr.tag_value(l, b"UR")));
+            sq_line.push(line);
+            names.push(name);
+        }
+        let rg: HashMap<Vec<u8>, i32> = hr.rg_names().into_iter().enumerate().map(|(i, n)| (n, i as i32)).collect();
+        let refs = Refs::new(names.clone(), m5.clone(), ur);
+        if let Some(r) = reference {
+            if refs.set_reference(r).is_err() {
+                return Err(());
+            }
+            let fa = r.strip_suffix(".fai").filter(|_| r.len() > 4).unwrap_or(r);
+            self.ref_fn = Some(fa.to_string());
+            // sanitise_SQ_lines
+            for i in 0..nref {
+                let l = refs.length(i as i32);
+                if l != 0 && l != hr.refs[i].len {
+                    hts_warn!(
+                        "[W::sanitise_SQ_lines] Header @SQ length mismatch for ref {}, {} vs {}",
+                        String::from_utf8_lossy(&names[i]),
+                        hr.refs[i].len,
+                        l as i32
+                    );
+                }
+            }
+        }
+        self.nref = nref;
+        let mut validated = vec![false; nref];
+
+        // Fix M5 strings
+        if self.o.no_ref == 0 && self.o.embed_ref <= 1 {
+            for i in 0..nref {
+                let Some(line) = sq_line[i] else { return Err(()) };
+                if m5[i].is_none() {
+                    let Some(seq) = refs.get(i as i32) else {
+                        if self.o.embed_ref == -1 {
+                            hts_warn!("[W::cram_write_SAM_hdr] No M5 tags present and could not find reference");
+                            hts_warn!("[W::cram_write_SAM_hdr] Enabling embed_ref=2 option");
+                            hts_warn!("[W::cram_write_SAM_hdr] NOTE: the CRAM file will be bigger than using an external reference");
+                            self.o.embed_ref = 2;
+                            break;
+                        }
+                        return Err(());
+                    };
+                    let d = super::md5::md5(&seq);
+                    let hex: String = d.iter().map(|x| format!("{x:02x}")).collect();
+                    validated[i] = true;
+                    m5[i] = Some(hex.clone().into_bytes());
+                    h.hrecs.as_mut().unwrap().vupdate(line, &[(b"M5", hex.as_bytes())]);
+                }
+                if let Some(f) = &self.ref_fn {
+                    let p = full_path(f);
+                    h.hrecs.as_mut().unwrap().vupdate(line, &[(b"UR", p.as_bytes())]);
+                }
+            }
+        }
+        self.shared = Arc::new(Shared::new(&self.o, refs, rg, m5, validated));
+        let text = h.hrecs.as_ref().unwrap().rebuild_text();
+
+        // the header block, gzip-compressed for CRAM 3
+        let mut b = Blk::new(FILE_HEADER, 0);
+        b.data.extend_from_slice(&(text.len() as i32).to_le_bytes());
+        b.data.extend_from_slice(&text);
+        b.uplen();
+        let o = self.opts();
+        encode::compress_block(&o, &mut b, None, -1, -1)?;
+        let mut length = b.comp + 2 + 4 + encode::itf8_size(b.id as i64) as i32 + encode::itf8_size(b.uncomp as i64) as i32
+            + encode::itf8_size(b.comp as i64) as i32;
+        let landmarks = [0, length];
+        let padded = (length as f64 * 0.5).min(10000.0) as i32;
+        length += padded + 2 + 4 + encode::itf8_size(b.id as i64) as i32 + 2 * encode::itf8_size(padded as i64) as i32;
+        let mut buf = Vec::new();
+        container_header(&mut buf, length, 0, 0, 0, 0, 0, 0, 2, &landmarks, false);
+        b.write_to(&mut buf);
+        let mut pad = Blk::new(FILE_HEADER, 0);
+        pad.data = vec![0; padded as usize];
+        pad.uplen();
+        pad.write_to(&mut buf);
+        self.write(&buf)?;
+        if self.sink.as_mut().unwrap().out.flush().is_err() {
+            self.failed = true;
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// cram_put_bam_seq. Err after htslib's messages.
+    pub fn put(&mut self, b: &Record) -> Result<(), ()> {
+        if self.failed || self.pipe.as_ref().is_some_and(|p| p.state.failed.load(Ordering::Relaxed)) {
+            self.failed = true;
+            return Err(());
+        }
+        if b.tid < -1 || (b.tid >= 0 && b.tid as usize >= self.nref) {
+            hts_err!("[E::cram_put_bam_seq] Reference id {} is outside the header range", b.tid);
+            return Err(());
+        }
+        if self.ctr.is_none() {
+            let mut c = Container::new(self.o.seqs_per_slice, self.o.slices_per_container);
+            c.record_counter = self.record_counter;
+            c.no_ref = self.o.no_ref;
+            c.embed_ref = self.o.embed_ref;
+            self.ctr = Some(c);
+        }
+        let embed_ref = self.ctr.as_ref().unwrap().embed_ref;
+        let need = {
+            let c = self.ctr.as_ref().unwrap();
+            !c.has_slice
+                || c.curr_rec == c.max_rec
+                || (b.tid != c.curr_ref && c.curr_ref >= -1)
+                || (c.s_num_bases + c.s_aux_bytes >= self.o.bases_per_slice)
+        };
+        if need {
+            let (slice_rec, curr_rec, curr_ref) = {
+                let c = self.ctr.as_ref().unwrap();
+                (c.slice_rec, c.curr_rec, if c.has_slice { c.curr_ref } else { b.tid })
+            };
+            let mut multi_seq = self.o.multi_seq == 1;
+            if self.o.multi_seq == 1
+                && self.multi_seq_user != 1
+                && let Some(p) = &self.pipe
+            {
+                // fd->last_RI_count: the last container's, once it has been encoded
+                match p.drain() {
+                    Ok(ri) => self.last_ri_count = ri,
+                    Err(()) => {
+                        self.failed = true;
+                        return Err(());
+                    }
+                }
+            }
+            {
+                let c = self.ctr.as_ref().unwrap();
+                if self.o.multi_seq == -1
+                    && c.curr_rec + 8 < (c.max_rec + 8) / 4
+                    && self.last_slice != 0
+                    && self.last_slice + 8 < (c.max_rec + 8) / 4
+                    && embed_ref <= 0
+                {
+                    multi_seq = true;
+                } else if self.o.multi_seq == 1 && self.last_ri_count <= c.max_slice && self.multi_seq_user != 1 {
+                    multi_seq = false;
+                }
+            }
+            let new_container = {
+                let c = self.ctr.as_ref().unwrap();
+                c.curr_rec == c.max_rec
+                    || self.o.multi_seq != 1
+                    || !c.has_slice
+                    || c.s_num_bases + c.s_aux_bytes >= self.o.bases_per_slice
+            };
+            if new_container {
+                self.next_container(b)?;
+            }
+            if !multi_seq && self.o.multi_seq == 1 && self.multi_seq_user == -1 {
+                self.o.multi_seq = -1;
+            } else if multi_seq {
+                self.o.multi_seq = 1;
+                let nref = self.nref;
+                let c = self.ctr.as_mut().unwrap();
+                c.multi_seq = true;
+                c.pos_sorted = false;
+                if self.o.embed_ref > 0 && c.curr_rec == 0 && c.curr_slice == 0 {
+                    hts_warn!("[W::cram_put_bam_seq] Changing from embed_ref to no_ref mode");
+                    c.embed_ref = 0;
+                    self.o.embed_ref = 0;
+                    c.no_ref = 1;
+                    self.o.no_ref = 1;
+                }
+                if c.refs_used.is_none() {
+                    c.refs_used = Some(vec![0; nref]);
+                }
+            }
+            self.last_slice = curr_rec - slice_rec;
+            let nref = self.nref;
+            let unsorted = self.unsorted;
+            let c = self.ctr.as_mut().unwrap();
+            c.slice_rec = c.curr_rec;
+            if b.tid >= 0 && curr_ref >= 0 && b.tid != curr_ref && embed_ref <= 0 && !unsorted && multi_seq {
+                match &c.refs_used {
+                    None => c.refs_used = Some(vec![0; nref]),
+                    Some(u) if u[b.tid as usize] != 0 => {
+                        self.unsorted = true;
+                        self.o.multi_seq = 1;
+                    }
+                    _ => {}
+                }
+            }
+            c.curr_ref = b.tid;
+            if let Some(u) = c.refs_used.as_mut()
+                && c.curr_ref >= 0
+            {
+                u[c.curr_ref as usize] += 1;
+            }
+        }
+        let c = self.ctr.as_mut().unwrap();
+        if b.l_qseq != 0 {
+            c.s_num_bases += b.l_qseq as i64;
+        } else {
+            let mut qlen = 0i64;
+            let off = b.cigar_off();
+            for i in 0..b.n_cigar as usize {
+                let cg = u32::from_le_bytes(b.data[off + 4 * i..off + 4 * i + 4].try_into().unwrap());
+                if matches!(cg & 15, 0 | 1 | 4 | 7 | 8) {
+                    qlen += (cg >> 4) as i64;
+                }
+            }
+            if qlen > 100_000_000 {
+                hts_err!(
+                    "[E::cram_put_bam_seq] CIGAR query length {} for read \"{}\" is too long",
+                    qlen,
+                    String::from_utf8_lossy(b.qname())
+                );
+                return Err(());
+            }
+            c.s_num_bases += qlen;
+        }
+        c.bams.push(b.clone());
+        c.curr_rec += 1;
+        c.curr_c_rec += 1;
+        c.s_aux_bytes += (b.data.len() - b.aux_off()) as i64;
+        c.n_mapped += (b.flag & 4 == 0) as i32;
+        self.record_counter += 1;
+        Ok(())
+    }
+
+    /// cram_next_container
+    fn next_container(&mut self, b: &Record) -> Result<(), ()> {
+        let version = self.o.major << 8 | self.o.minor;
+        let flush = {
+            let c = self.ctr.as_mut().unwrap();
+            if c.curr_ref == -2 {
+                c.curr_ref = b.tid;
+            }
+            if c.has_slice {
+                c.update_curr_slice(version);
+            }
+            c.curr_slice == c.max_slice || (b.tid != c.curr_ref && !c.multi_seq)
+        };
+        if flush {
+            let c = self.ctr.take().unwrap();
+            self.flush_container(c)?;
+            let mut c = Container::new(self.o.seqs_per_slice, self.o.slices_per_container);
+            c.no_ref = self.o.no_ref;
+            c.embed_ref = self.o.embed_ref;
+            c.record_counter = self.record_counter;
+            c.curr_ref = b.tid;
+            self.ctr = Some(c);
+        }
+        self.ctr.as_mut().unwrap().new_slice(b);
+        Ok(())
+    }
+
+    /// cram_flush_container_mt: the metrics reset decided at a mapped to unmapped switch; the container encoded and
+    /// written here, or handed to the pipeline with threads.
+    fn flush_container(&mut self, mut c: Container) -> Result<(), ()> {
+        let reset = (c.n_mapped as f64) < 0.3 * c.curr_rec as f64 && self.last_mapped as f64 > 0.7 * c.max_rec as f64;
+        self.last_mapped = (c.n_mapped as i64 * (c.max_rec as i64 + 1) / (c.curr_rec as i64 + 1)) as i32;
+        if self.threads > 1 {
+            if self.pipe.is_none() {
+                let sink = self.sink.take().unwrap();
+                self.pipe = Some(Pipe::start(self.threads, self.shared.clone(), sink));
+            }
+            if self.pipe.as_mut().unwrap().submit(c, reset).is_err() {
+                self.failed = true;
+                return Err(());
+            }
+            return Ok(());
+        }
+        let r = self.shared.encode_records(&mut c);
+        self.last_ri_count = c.ri_count;
+        let sink = self.sink.as_mut().unwrap();
+        if r.is_err() {
+            sink.encode_failed();
+            self.failed = true;
+            return Err(());
+        }
+        if sink.finish(c, reset).is_err() {
+            self.failed = true;
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// cram_close: the last container, the EOF container, the index. Err when anything failed.
+    pub fn close(&mut self) -> Result<(), ()> {
+        let mut ret = if self.failed { Err(()) } else { Ok(()) };
+        if !self.failed
+            && let Some(mut c) = self.ctr.take()
+        {
+            let version = self.o.major << 8 | self.o.minor;
+            if c.has_slice {
+                c.update_curr_slice(version);
+            }
+            if self.flush_container(c).is_err() {
+                ret = Err(());
+            }
+        }
+        if let Some(p) = self.pipe.take() {
+            let (sink, ok) = p.finish();
+            self.sink = Some(sink);
+            if !ok {
+                self.failed = true;
+                ret = Err(());
+            }
+        }
+        if ret.is_ok() {
+            // cram_write_eof_block (v3)
+            const EOF3: [u8; 38] = [
+                0x0f, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f, 0xe0, 0x45, 0x4f, 0x46, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+                0x05, 0xbd, 0xd9, 0x4f, 0x00, 0x01, 0x00, 0x06, 0x06, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0xee, 0x63, 0x01, 0x4b,
+            ];
+            if self.write(&EOF3).is_err() {
+                ret = Err(());
+            }
+        }
+        let sink = self.sink.as_mut().unwrap();
+        if sink.out.flush().is_err() {
+            ret = Err(());
+        }
+        if let Some(g) = sink.idx.take() {
+            match g.finish() {
+                Ok(v) => self.index_bytes = Some(v),
+                Err(_) => ret = Err(()),
+            }
+        }
+        ret
+    }
+
+    /// The .crai bytes after close (None without --write-index).
+    pub fn take_index(&mut self) -> Option<Vec<u8>> {
+        self.index_bytes.take()
+    }
+}
+
+/// cram_write_container (v3): the container header with its CRC32.
+#[allow(clippy::too_many_arguments)]
+fn container_header(
+    o: &mut Vec<u8>,
+    length: i32,
+    ref_seq_id: i32,
+    ref_seq_start: i32,
+    ref_seq_span: i32,
+    num_records: i32,
+    record_counter: i64,
+    num_bases: i64,
+    num_blocks: i32,
+    landmarks: &[i32],
+    multi_seq: bool,
+) {
+    let start = o.len();
+    o.extend_from_slice(&length.to_le_bytes());
+    if multi_seq {
+        encode::itf8_put(o, -2);
+        encode::itf8_put(o, 0);
+        encode::itf8_put(o, 0);
+    } else {
+        encode::itf8_put(o, ref_seq_id);
+        encode::itf8_put(o, ref_seq_start);
+        encode::itf8_put(o, ref_seq_span);
+    }
+    encode::itf8_put(o, num_records);
+    encode::ltf8_put(o, record_counter);
+    encode::ltf8_put(o, num_bases);
+    encode::itf8_put(o, num_blocks);
+    encode::itf8_put(o, landmarks.len() as i32);
+    for &l in landmarks {
+        encode::itf8_put(o, l);
+    }
+    let crc = libdeflater::crc32(&o[start..]);
+    o.extend_from_slice(&crc.to_le_bytes());
+}
+
+/// strerror(errno) of an I/O error.
+pub fn strerror(e: &std::io::Error) -> String {
+    unsafe extern "C" {
+        fn strerror(errnum: i32) -> *const std::ffi::c_char;
+    }
+    match e.raw_os_error() {
+        // SAFETY: strerror returns a NUL-terminated string, copied at once.
+        Some(n) => unsafe { std::ffi::CStr::from_ptr(strerror(n)) }.to_string_lossy().into_owned(),
+        None => e.to_string(),
+    }
+}
