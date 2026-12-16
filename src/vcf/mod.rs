@@ -10,6 +10,7 @@ pub mod bcfupd;
 pub mod call;
 pub mod cmd;
 pub mod cmd2;
+pub mod convert;
 pub mod csi;
 pub mod filter;
 pub mod fuse;

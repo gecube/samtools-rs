@@ -969,6 +969,54 @@ impl Reference {
         }
         retrieve(&self.data, v, v.seq_offset, beg, end + 1).ok()
     }
+
+    /// The length of a sequence in the index, None when the index has no such name.
+    pub fn seq_len(&self, name: &[u8]) -> Option<i64> {
+        self.fai.hash.get(name).map(|v| v.len as i64)
+    }
+
+    /// faidx_fetch_seq64(fai, name, beg, end, &len): bases beg..=end (0-based), clamped to the sequence as
+    /// faidx_adjust_position does (a range past the end is empty), or None (with htslib's message).
+    pub fn fetch_range(&self, name: &[u8], beg: i64, end: i64) -> Option<Vec<u8>> {
+        let Some(v) = self.fai.hash.get(name) else {
+            hts_err!("[E::faidx_adjust_position] The sequence \"{}\" was not found", String::from_utf8_lossy(name));
+            return None;
+        };
+        let len = v.len as i64;
+        let (mut beg, mut end) = (beg, end);
+        if end < beg {
+            beg = end;
+        }
+        if beg < 0 {
+            beg = 0;
+        } else if len <= beg {
+            beg = len;
+        }
+        if end < 0 {
+            end = 0;
+        } else if len <= end {
+            end = len - 1;
+        }
+        if v.line_blen == 0 {
+            hts_err!("[E::fai_retrieve] Invalid line length in index: {}", v.line_blen);
+            return None;
+        }
+        let blen = v.line_blen as i64;
+        let at = (v.seq_offset as i64 + beg / blen * (blen + v.line_extra as i64) + beg % blen) as u64;
+        let seek_ok = match &self.data {
+            Source::Gzip => false,
+            Source::Bgzf(b) => b.borrow_mut().seek(at),
+            _ => true,
+        };
+        if !seek_ok {
+            hts_err!("[E::fai_retrieve] Failed to retrieve block. (Seeking in a compressed, .gzi unindexed, file?)");
+            return None;
+        }
+        if end + 1 <= beg {
+            return Some(Vec::new());
+        }
+        retrieve(&self.data, v, v.seq_offset, beg, end + 1).ok()
+    }
 }
 
 fn retrieve(data: &Source, v: &Ent, offset: u64, beg: i64, end: i64) -> Result<Vec<u8>, ()> {

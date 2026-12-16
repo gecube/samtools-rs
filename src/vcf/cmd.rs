@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 pub fn main(args: Vec<String>) -> i32 {
     if args.is_empty() {
-        eprint!("\nProgram: bcftools (Tools for variant calling and manipulating VCFs and BCFs)\nVersion: 1.25 (Rust port)\n\nUsage:   bcftools [--version|--version-only] [--help] <command> <argument>\n\nCommands: view query index sort concat filter\n\n");
+        eprint!("\nProgram: bcftools (Tools for variant calling and manipulating VCFs and BCFs)\nVersion: 1.25 (Rust port)\n\nUsage:   bcftools [--version|--version-only] [--help] <command> <argument>\n\nCommands: view query index sort concat filter convert\n\n");
         return 1;
     }
     match args[0].as_str() {
@@ -22,13 +22,14 @@ pub fn main(args: Vec<String>) -> i32 {
         "sort" => super::cmd2::main_sort(&args),
         "concat" => super::cmd2::main_concat(&args),
         "filter" => super::cmd2::main_filter(&args),
+        "convert" => super::convert::main_convert(&args),
         "call" => super::call::main_call(&args),
         "mpileup" => super::mpileup::main_mpileup(&args),
         "mpileup-call" => super::fuse::main_mpileup_call(&args),
         "--version" => {
             println!(
                 "bcftools 1.25 (samtools-rs {})\nA Rust port of bcftools 1.25's command-line interface (view, query, index, \
-                 sort, concat, filter, mpileup, call; mpileup-call is the port's own), its output checked against bcftools 1.25 \
+                 sort, concat, filter, convert --gvcf2vcf, mpileup, call; mpileup-call is the port's own), its output checked against bcftools 1.25 \
                  (https://github.com/gecube/hts-conformance).\nNo htslib inside.\nLicense: MIT \
                  (https://github.com/gecube/samtools-rs).",
                 env!("CARGO_PKG_VERSION")
@@ -249,6 +250,37 @@ pub struct Source {
     ri: i64,
     in_region: bool,
     idx: Option<(Loaded, Option<Vec<Vec<u8>>>)>,
+    /// --regions-overlap and --targets-overlap: 0 POS in the region, 1 the record overlaps, 2 the variant overlaps
+    /// (htslib's BCF_SR_REGIONS_OVERLAP, BCF_SR_TARGETS_OVERLAP); 1 and 0 by default.
+    pub reg_overlap: u8,
+    pub tgt_overlap: u8,
+}
+
+/// The span bcf_sr checks against regions or targets for an overlap mode (0 POS, 1 record, 2 variant:
+/// _set_variant_boundaries, the record without the bases every ALT shares with REF at its start).
+fn overlap_span(rec: &mut Record, mode: u8) -> (i64, i64) {
+    match mode {
+        0 => (rec.pos, rec.pos),
+        1 => (rec.pos, rec.pos + rec.rlen - 1),
+        _ => {
+            let mut off = 0;
+            if rec.n_allele > 0 {
+                off = rec.rlen;
+                rec.unpack();
+                let r = &rec.alleles[0];
+                for alt in &rec.alleles[1..] {
+                    let j = r.iter().zip(alt.iter()).take_while(|(a, b)| a == b).count() as i64;
+                    if off > j {
+                        off = j;
+                    }
+                    if off == 0 {
+                        break;
+                    }
+                }
+            }
+            (rec.pos + off, rec.pos + rec.rlen - 1)
+        }
+    }
 }
 
 impl Source {
@@ -266,7 +298,18 @@ impl Source {
                 return Err(format!("Failed to read from {}: {}", fname, m));
             }
         };
-        let mut s = Source { r, regions: None, targets: None, t_exclude: false, err: false, ri: -1, in_region: false, idx: None };
+        let mut s = Source {
+            r,
+            regions: None,
+            targets: None,
+            t_exclude: false,
+            err: false,
+            ri: -1,
+            in_region: false,
+            idx: None,
+            reg_overlap: 1,
+            tgt_overlap: 0,
+        };
         if !regions.is_empty() {
             if s.r.comp != Comp::Bgzf {
                 return Err(format!("Failed to read from {}: not compressed with bgzip", fname));
@@ -342,8 +385,12 @@ impl Source {
                             self.in_region = false;
                             continue;
                         }
-                        let end = (rec.pos + rec.rlen - 1).max(rec.pos);
-                        if !rs.overlaps(name, rec.pos, end) {
+                        let (beg, end) = if self.reg_overlap == 1 {
+                            (rec.pos, (rec.pos + rec.rlen - 1).max(rec.pos))
+                        } else {
+                            overlap_span(rec, self.reg_overlap)
+                        };
+                        if !rs.overlaps(name, beg, end) {
                             continue;
                         }
                     }
@@ -359,7 +406,8 @@ impl Source {
                 }
             }
             if let Some(t) = &self.targets {
-                let inside = t.overlaps(self.r.header.ctg_name(rec.rid), rec.pos, rec.pos);
+                let (beg, end) = overlap_span(rec, self.tgt_overlap);
+                let inside = t.overlaps(self.r.header.ctg_name(rec.rid), beg, end);
                 if inside == self.t_exclude {
                     continue;
                 }
