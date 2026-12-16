@@ -4,6 +4,10 @@ pub const NO_ARG: i32 = 0;
 pub const REQ_ARG: i32 = 1;
 pub const OPT_ARG: i32 = 2;
 
+/// Long options with values from here on are the port's own (minibwa map's memory settings): they match only when
+/// spelled out, so that the C's abbreviations (`--k` for `--kalloc`, `--p` for `--pe`, ...) keep their meaning.
+pub const PORT_ONLY: i32 = 700;
+
 pub struct LongOpt {
     pub name: &'static [u8],
     pub has_arg: i32,
@@ -88,7 +92,7 @@ pub fn ketopt(s: &mut Ketopt, argv: &mut [Vec<u8>], permute_args: bool, ostr: &[
                     if lo.name.len() == m {
                         n_exact += 1;
                         o_exact = k;
-                    } else {
+                    } else if lo.val < PORT_ONLY {
                         n_partial += 1;
                         o_partial = k;
                     }

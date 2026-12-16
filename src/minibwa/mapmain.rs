@@ -20,16 +20,18 @@ pub struct Idx {
     pub bwt: Bwt,
 }
 
-/// mb_idx_load: prefix.l2b and prefix.mbw, with the 11-mer interval cache (4^11 intervals, 128 MB; r429 caches
-/// 10-mers, apple-speed 7a68968 one base more, which saves a rank per backward pass).
-pub fn idx_load(prefix: &[u8]) -> Option<Idx> {
+/// mb_idx_load: prefix.l2b and prefix.mbw, with the interval cache of kcache-mers (r429 caches 10-mers; apple-speed
+/// 7a68968 11-mers, 4^11 intervals of 32 bytes, which saves a rank per backward pass; --kcache).
+pub fn idx_load(prefix: &[u8], kcache: u32) -> Option<Idx> {
     let mut p = prefix.to_vec();
     p.extend_from_slice(b".l2b");
     let l2b = L2b::load(&p)?;
     let mut p = prefix.to_vec();
     p.extend_from_slice(b".mbw");
     let mut bwt = Bwt::load(&p)?;
-    bwt.cache(11);
+    if kcache > 0 {
+        bwt.cache(kcache);
+    }
     Some(Idx { l2b, bwt })
 }
 
@@ -50,7 +52,6 @@ struct Step {
     n_pe: i32,
     pes: [PeStat; 4],
     hits: Vec<Vec<Hit>>,
-    sam: Vec<Vec<u8>>,
     tot_len: i64,
     n_seq: usize,
 }
@@ -118,7 +119,8 @@ fn kt_for<F: Fn(usize, &mut WorkBuf) + Sync>(bufs: &mut [WorkBuf], n: usize, f: 
 
 fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
     let n_seq = s.seqs.len();
-    s.hits = (0..n_seq).map(|_| Vec::new()).collect();
+    s.hits.clear();
+    s.hits.resize_with(n_seq, Vec::new);
     let hits = Slots(s.hits.as_mut_ptr(), n_seq);
     let seqs = &s.seqs;
     let (seg_off, seg_cnt, sb_off, sb_cnt) = (&s.seg_off, &s.seg_cnt, &s.sb_off, &s.sb_cnt);
@@ -263,42 +265,76 @@ fn fmt_frags(opt: &Opt, idx: &Idx, seqs: &mut [BSeq], all_hits: &mut [Vec<Hit>],
     }
 }
 
-/// The batch's SAM formatted on the mapping threads, in chunks of fragments that keep their order; each chunk's reads
-/// and hits are freed once formatted. The writer then only writes (the C formats and writes on one thread).
-fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBuf]) {
-    const FRAGS: usize = 1024;
+/// A batch's two big vectors (reads, hits per read), handed back empty by the writer for the next batch.
+#[derive(Default)]
+struct StepVecs(Vec<BSeq>, Vec<Vec<Hit>>);
+
+/// Buffers handed back by the thread that is done with them (the writer, for SAM chunks) to the threads that fill them
+/// next, rather than freed: macOS's malloc keeps freed large blocks resident, and a run's resident size grew by
+/// hundreds of megabytes with them.
+struct Pool<T> {
+    v: std::sync::Mutex<Vec<T>>,
+    cap: usize,
+}
+
+impl<T: Default> Pool<T> {
+    fn get(&self) -> T {
+        self.v.lock().unwrap().pop().unwrap_or_default()
+    }
+    fn put(&self, x: T) {
+        let mut v = self.v.lock().unwrap();
+        if v.len() < self.cap {
+            v.push(x);
+        }
+    }
+}
+
+/// The batch's SAM formatted on the mapping threads in chunks of frags_per fragments, each sent to the writer (chunk
+/// number, bytes) as soon as it is done: the writer puts them back in order. Each chunk's reads and hits are freed
+/// once formatted. The C formats and writes on one thread.
+#[allow(clippy::too_many_arguments)]
+fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBuf], frags_per: usize, pool: &Pool<Vec<u8>>, tx: &std::sync::mpsc::Sender<WMsg>) {
     let n_frag = s.seg_off.len();
-    let n_chunk = n_frag.div_ceil(FRAGS);
-    s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
-    s.n_seq = s.seqs.len();
-    s.sam = (0..n_chunk).map(|_| Vec::new()).collect();
-    let sam = Slots(s.sam.as_mut_ptr(), n_chunk);
+    let n_chunk = n_frag.div_ceil(frags_per);
+    let _ = tx.send(WMsg::Begin);
     let seqs = Slots(s.seqs.as_mut_ptr(), s.seqs.len());
     let hits = Slots(s.hits.as_mut_ptr(), s.hits.len());
     let (seg_off, seg_cnt) = (&s.seg_off, &s.seg_cnt);
+    let tx = std::sync::Mutex::new(tx.clone());
     kt_for(bufs, n_chunk, |c, _| {
-        let (f0, f1) = (c * FRAGS, ((c + 1) * FRAGS).min(n_frag));
+        let (f0, f1) = (c * frags_per, ((c + 1) * frags_per).min(n_frag));
         let r0 = seg_off[f0] as usize;
         let r1 = seg_off[f1 - 1] as usize + seg_cnt[f1 - 1] as usize;
-        // SAFETY: the reads r0..r1 (fragments f0..f1) and chunk c are touched by this item only.
-        let (sq, ht, out) = unsafe { (seqs.slice(r0, r1 - r0), hits.slice(r0, r1 - r0), sam.get(c)) };
+        // SAFETY: the reads r0..r1 (fragments f0..f1) are touched by this item only.
+        let (sq, ht) = unsafe { (seqs.slice(r0, r1 - r0), hits.slice(r0, r1 - r0)) };
+        let mut out = pool.get();
         out.reserve(sq.iter().map(|t| t.name.len() + 2 * t.seq.len() + 160).sum());
         let frags = (f0..f1).map(|f| (seg_off[f] as usize - r0, seg_cnt[f] as usize));
-        fmt_frags(opt, idx, sq, ht, frags, rg_id, out);
+        fmt_frags(opt, idx, sq, ht, frags, rg_id, &mut out);
+        let _ = tx.lock().unwrap().send(WMsg::Chunk(c, out));
     });
 }
 
+/// To the writer when the mapping threads format: a batch of n chunks begins, a chunk, the batch (its counts, its
+/// emptied vectors).
+enum WMsg {
+    Begin,
+    Chunk(usize, Vec<u8>),
+    End(Step),
+}
+
 /// worker_pipeline step 0: a batch, with fragments and sub-batches as the C sets them.
-fn read_step(opt: &Opt, fps: &mut [BSeqFile]) -> Option<Step> {
+fn read_step(opt: &Opt, fps: &mut [BSeqFile], vecs: &Pool<StepVecs>) -> Option<Step> {
     const MIN_READ_CNT: usize = 40000;
     let frag_mode = fps.len() > 1 || opt.flag & F_PE != 0;
+    let StepVecs(a, hits) = vecs.get();
     let mut seqs = if fps.len() > 1 {
-        bseq_read_frag(fps, opt.mb_size)?
+        bseq_read_frag(fps, opt.mb_size, a)?
     } else {
-        bseq_read(&mut fps[0], opt.mb_size, frag_mode, MIN_READ_CNT, opt.max_mb_size)?
+        bseq_read(&mut fps[0], opt.mb_size, frag_mode, MIN_READ_CNT, opt.max_mb_size, a)?
     };
     let n_seq = seqs.len();
-    let mut s = Step { seqs: Vec::new(), seg_off: Vec::new(), seg_cnt: Vec::new(), sb_off: Vec::new(), sb_cnt: Vec::new(), n_pe: 0, pes: [PeStat { failed: true, ..Default::default() }; 4], hits: Vec::new(), sam: Vec::new(), tot_len: 0, n_seq: 0 };
+    let mut s = Step { seqs: Vec::new(), seg_off: Vec::new(), seg_cnt: Vec::new(), sb_off: Vec::new(), sb_cnt: Vec::new(), n_pe: 0, pes: [PeStat { failed: true, ..Default::default() }; 4], hits, tot_len: 0, n_seq: 0 };
     let mut j = 0usize;
     for i in 1..=n_seq {
         if i == n_seq || !frag_mode || !qname_same(&seqs[i - 1].name, &seqs[i].name) {
@@ -354,7 +390,7 @@ fn read_step(opt: &Opt, fps: &mut [BSeqFile]) -> Option<Step> {
 }
 
 /// mb_map_file
-fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<&[u8]>, rg_id: &[u8]) -> i32 {
+fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<&[u8]>, rg_id: &[u8]) -> i32 {
     if files.is_empty() {
         return -1;
     }
@@ -371,8 +407,9 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
     let nt = opt.n_thread.max(1) as usize;
     let (with_qual, with_comment) = (opt.flag & F_PAF == 0, opt.flag & F_COPY_COMMENT != 0);
     for f in files {
-        // with -t 2 or more each file is decompressed and parsed by threads of its own, ahead of the batches
-        match bseq_open(f, with_qual, with_comment, nt > 1) {
+        // with -t 2 or more (and --read-ahead) each file is decompressed and parsed by threads of its own, ahead of
+        // the batches
+        match bseq_open(f, with_qual, with_comment, if nt > 1 { mem.read_ahead } else { 0 }) {
             Some(x) => fps.push(x),
             None => {
                 let e = std::io::Error::last_os_error();
@@ -383,37 +420,49 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
         }
     }
     let mut bufs: Vec<WorkBuf> = (0..nt).map(|_| WorkBuf::default()).collect();
-    // Step 2: the batch's SAM, formatted by fmt_step; write errors are ignored as the C ignores fwrite's, and SIGPIPE
-    // ends a closed pipe
-    let write = |s: Step, out: &mut dyn Write| {
-        for b in &s.sam {
-            let _ = out.write_all(b);
-        }
+    // the mapping threads format only with a writer thread of its own (three batches in flight)
+    let fmt_chunk = if nt.min(3).min(mem.inflight.max(1)) == 3 { mem.fmt_chunk } else { 0 };
+    // SAM chunks of a batch and a half come back to be filled again
+    let pool: Pool<Vec<u8>> = Pool { v: std::sync::Mutex::new(Vec::new()), cap: if fmt_chunk > 0 { 4 * nt } else { 0 } };
+    let pool = &pool;
+    let vecs: Pool<StepVecs> = Pool { v: std::sync::Mutex::new(Vec::new()), cap: 3 };
+    let vecs = &vecs;
+    // Step 2: the batch's SAM: the chunks fmt_step formatted, or formatted here (--fmt-chunk=0, as the C) and written
+    // every out_buf bytes; write errors are ignored as the C ignores fwrite's, and SIGPIPE ends a closed pipe
+    let done = |s: Step| {
         if crate::VERBOSE >= 3 {
             eprintln!("[M::worker_pipeline::{:.3}*{:.2}] mapped {} bp in {} sequences", realtime(), percent_cpu(), s.tot_len, s.n_seq);
         }
+        let (mut a, mut h) = (s.seqs, s.hits);
+        a.clear();
+        h.clear();
+        vecs.put(StepVecs(a, h));
     };
-    // As kt_pipeline with min(-t, 3) workers: at most that many batches in memory. One: read, map, write in turn;
-    // two: the next batch read while one is mapped and written; three: reading, mapping and writing overlap.
-    let depth = nt.min(3);
-    if depth == 1 {
-        // one thread: formatted a megabyte at a time and written, as the C's fwrite of each fragment's lines, so that
-        // a batch's SAM is never held whole
-        let mut buf: Vec<u8> = Vec::with_capacity(1 << 21);
-        while let Some(mut s) = read_step(opt, &mut fps) {
-            map_step(opt, idx, &mut s, &mut bufs);
-            s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
-            s.n_seq = s.seqs.len();
-            for f in 0..s.seg_off.len() {
-                fmt_frags(opt, idx, &mut s.seqs, &mut s.hits, std::iter::once((s.seg_off[f] as usize, s.seg_cnt[f] as usize)), rg_id, &mut buf);
-                if buf.len() >= 1 << 20 {
-                    let _ = out.write_all(&buf);
-                    buf.clear();
-                }
+    // Step 2 as the C: the batch's SAM formatted and written every out_buf bytes; write errors are ignored as the C
+    // ignores fwrite's, and SIGPIPE ends a closed pipe
+    let write = |mut s: Step, buf: &mut Vec<u8>, out: &mut dyn Write| {
+        s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
+        s.n_seq = s.seqs.len();
+        for f in 0..s.seg_off.len() {
+            fmt_frags(opt, idx, &mut s.seqs, &mut s.hits, std::iter::once((s.seg_off[f] as usize, s.seg_cnt[f] as usize)), rg_id, buf);
+            if buf.len() >= mem.out_buf {
+                let _ = out.write_all(buf);
+                buf.clear();
             }
-            let _ = out.write_all(&buf);
-            buf.clear();
-            write(s, &mut *out);
+        }
+        let _ = out.write_all(buf);
+        buf.clear();
+        done(s);
+    };
+    // As kt_pipeline with min(-t, 3) workers (and at most --inflight): at most that many batches in memory. One: read,
+    // map, write in turn; two: the next batch read while one is mapped and written; three: reading, mapping and
+    // writing overlap.
+    let depth = nt.min(3).min(mem.inflight.max(1));
+    let mut buf: Vec<u8> = Vec::with_capacity(mem.out_buf.min(1 << 24) + (1 << 16));
+    if depth == 1 {
+        while let Some(mut s) = read_step(opt, &mut fps, vecs) {
+            map_step(opt, idx, &mut s, &mut bufs);
+            write(s, &mut buf, &mut *out);
         }
         let _ = out.flush();
         return 0;
@@ -421,7 +470,7 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
     let (tx_r, rx_r) = sync_channel::<Step>(0);
     std::thread::scope(|sc| {
         sc.spawn(move || {
-            while let Some(s) = read_step(opt, &mut fps) {
+            while let Some(s) = read_step(opt, &mut fps, vecs) {
                 if tx_r.send(s).is_err() {
                     break;
                 }
@@ -430,10 +479,59 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
         if depth == 2 {
             for mut s in rx_r {
                 map_step(opt, idx, &mut s, &mut bufs);
-                fmt_step(opt, idx, &mut s, rg_id, &mut bufs);
-                write(s, &mut *out);
+                write(s, &mut buf, &mut *out);
             }
             let _ = out.flush();
+            return;
+        }
+        if fmt_chunk > 0 {
+            // the mapping threads format; the writer puts the chunks in order as they come and writes them. Before
+            // formatting a batch the mapping waits until the writer is done with the one before, so at most about a
+            // batch of SAM waits for a slow output.
+            let (tx_w, rx_w) = std::sync::mpsc::channel::<WMsg>();
+            let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+            let out = &mut out;
+            let done = &done;
+            let writer = sc.spawn(move || {
+                let mut pending: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
+                let mut next = 0usize;
+                for m in rx_w {
+                    match m {
+                        WMsg::Begin => next = 0,
+                        WMsg::Chunk(c, b) => {
+                            pending.insert(c, b);
+                            while let Some(mut b) = pending.remove(&next) {
+                                let _ = out.write_all(&b);
+                                b.clear();
+                                pool.put(b);
+                                next += 1;
+                            }
+                        }
+                        WMsg::End(s) => {
+                            debug_assert!(pending.is_empty());
+                            done(s);
+                            let _ = tx_done.send(());
+                        }
+                    }
+                }
+                let _ = out.flush();
+            });
+            let mut k = 0;
+            for mut s in rx_r {
+                map_step(opt, idx, &mut s, &mut bufs);
+                if k > 0 && rx_done.recv().is_err() {
+                    break;
+                }
+                s.n_seq = s.seqs.len();
+                s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
+                fmt_step(opt, idx, &mut s, rg_id, &mut bufs, fmt_chunk, pool, &tx_w);
+                if tx_w.send(WMsg::End(s)).is_err() {
+                    break;
+                }
+                k += 1;
+            }
+            drop(tx_w);
+            let _ = writer.join();
             return;
         }
         let (tx_w, rx_w) = sync_channel::<Step>(0);
@@ -441,13 +539,12 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
         let write = &write;
         let writer = sc.spawn(move || {
             for s in rx_w {
-                write(s, &mut **out);
+                write(s, &mut buf, &mut **out);
             }
             let _ = out.flush();
         });
         for mut s in rx_r {
             map_step(opt, idx, &mut s, &mut bufs);
-            fmt_step(opt, idx, &mut s, rg_id, &mut bufs);
             if tx_w.send(s).is_err() {
                 break;
             }
@@ -514,6 +611,14 @@ fn long_options() -> Vec<LongOpt> {
         (b"dbg-qname", NO_ARG, 604),
         (b"dbg-aln-pe", NO_ARG, 605),
         (b"dbg-an-pos", NO_ARG, 606),
+        // the port's memory settings (opt.rs MemOpt; exact names only, see ketopt::PORT_ONLY)
+        (b"mem", REQ_ARG, 701),
+        (b"profile", REQ_ARG, 702),
+        (b"kcache", REQ_ARG, 703),
+        (b"inflight", REQ_ARG, 704),
+        (b"fmt-chunk", REQ_ARG, 705),
+        (b"read-ahead", REQ_ARG, 706),
+        (b"out-buf", REQ_ARG, 707),
         (b"version", NO_ARG, 901),
         (b"help", NO_ARG, 902),
     ];
@@ -661,6 +766,8 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
     let mut fn_out: Option<Vec<u8>> = None;
     let mut rg_line: Option<Vec<u8>> = None;
     let mut hdr_ins: Vec<u8> = Vec::new();
+    let (mut mem_level, mut profile): (Option<i32>, Option<usize>) = (None, None);
+    let (mut k_kcache, mut k_inflight, mut k_fmt, mut k_ahead, mut k_outbuf) = (None, None, None, None, None);
     loop {
         let c = ketopt(&mut o, &mut argv, true, OPT_STR, &lo);
         if c < 0 {
@@ -721,6 +828,30 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
             (313, _) => {} // --mmap: the index is read into memory either way; the output is the same
             (314, _) | (315, _) => mo.out_s = c_atof(&arg) as f32,
             (601..=606, _) => {}
+            (701..=707, _) => {
+                let bad = |what: &str| {
+                    eprintln!("[ERROR] {what}");
+                    1
+                };
+                let n = parse_num(&arg).0;
+                match c {
+                    701 if (0..=3).contains(&n) => mem_level = Some(n as i32),
+                    701 => return bad("--mem takes 0 to 3"),
+                    702 if arg == b"auto" => profile = Some(crate::opt::profile_auto()),
+                    702 => match PROFILES.iter().position(|p| p.0.as_bytes() == arg.as_slice()) {
+                        Some(k) => profile = Some(k),
+                        None => return bad("--profile takes auto, small, medium, large or max"),
+                    },
+                    703 if (0..=12).contains(&n) => k_kcache = Some(n as u32),
+                    703 => return bad("--kcache takes 0 (no cache) to 12"),
+                    704 if (1..=3).contains(&n) => k_inflight = Some(n as usize),
+                    704 => return bad("--inflight takes 1 to 3"),
+                    705 if n >= 0 => k_fmt = Some(n as usize),
+                    706 if n >= 0 => k_ahead = Some(n as usize),
+                    707 if n > 0 => k_outbuf = Some(n as usize),
+                    _ => return bad("bad value for a memory setting"),
+                }
+            }
             (_, b'K') => {
                 let (v, p) = parse_num(&arg);
                 mo.mb_size = v;
@@ -774,7 +905,23 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
     if argv.len() - o.ind < 2 {
         return usage_map(false, &mo);
     }
-    let idx = match idx_load(&argv[o.ind]) {
+    // a knob over --mem over --profile over the default level
+    let mut mem = match (mem_level, profile) {
+        (Some(l), _) => MemOpt::level(l),
+        (None, Some(p)) => PROFILES[p].3,
+        (None, None) => MemOpt::level(MEM_DEFAULT),
+    };
+    if crate::VERBOSE >= 4 {
+        if let Some(p) = profile {
+            eprintln!("[M::main_map] profile {}", PROFILES[p].0);
+        }
+    }
+    mem.kcache = k_kcache.unwrap_or(mem.kcache);
+    mem.inflight = k_inflight.unwrap_or(mem.inflight);
+    mem.fmt_chunk = k_fmt.unwrap_or(mem.fmt_chunk);
+    mem.read_ahead = k_ahead.unwrap_or(mem.read_ahead);
+    mem.out_buf = k_outbuf.unwrap_or(mem.out_buf);
+    let idx = match idx_load(&argv[o.ind], mem.kcache) {
         Some(x) => x,
         None => {
             eprintln!("[E::main_map] failed to load the index. ABORT!");
@@ -793,6 +940,6 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
         hdr.extend_from_slice(crate::format::cs(&hdr_ins));
     }
     let files: Vec<Vec<u8>> = argv[o.ind + 1..].to_vec();
-    map_file(&mo, &idx, &files, &hdr, fn_out.as_deref(), &rg_id);
+    map_file(&mo, &mem, &idx, &files, &hdr, fn_out.as_deref(), &rg_id);
     0
 }

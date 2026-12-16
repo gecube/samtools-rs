@@ -207,3 +207,94 @@ impl Opt {
         !((self.flag & F_LONG) != 0 || ((self.flag & F_ADAP) != 0 && qlen > self.max_sr_len))
     }
 }
+
+/// The port's memory and speed settings, none of which changes the output: `--mem=0..3` sets them all, and each has an
+/// option of its own that overrides the level (minibwa map's long options; not in the C, so not in its usage).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemOpt {
+    /// --kcache: the length of the k-mers whose SA intervals are cached (4^k intervals of 32 bytes; r429: 10)
+    pub kcache: u32,
+    /// --inflight: batches in memory at once, 1 to 3 (kt_pipeline's workers; the C: 3 from -t 3 on)
+    pub inflight: usize,
+    /// --fmt-chunk: fragments per SAM chunk formatted on the mapping threads; 0: the writer formats, as the C
+    pub fmt_chunk: usize,
+    /// --read-ahead: decompressed bytes per read file made ahead on threads of its own; 0: read on the batch thread
+    pub read_ahead: usize,
+    /// --out-buf: bytes of SAM a formatting writer gathers before each write
+    pub out_buf: usize,
+}
+
+pub const MEM_DEFAULT: i32 = 2;
+
+impl MemOpt {
+    pub fn level(l: i32) -> MemOpt {
+        match l {
+            0 => MemOpt { kcache: 10, inflight: 3, fmt_chunk: 0, read_ahead: 0, out_buf: 1 << 20 },
+            1 => MemOpt { kcache: 10, inflight: 3, fmt_chunk: 0, read_ahead: 4 << 20, out_buf: 1 << 20 },
+            2 => MemOpt { kcache: 11, inflight: 3, fmt_chunk: 1024, read_ahead: 8 << 20, out_buf: 1 << 20 },
+            _ => MemOpt { kcache: 11, inflight: 3, fmt_chunk: 1024, read_ahead: 32 << 20, out_buf: 1 << 20 },
+        }
+    }
+}
+
+/// Machine profiles (`--profile NAME|auto`): the settings for a class of Mac, picked by its memory. A starting point
+/// measured on one Apple M4 Pro (14 cores, 24 GB) with a 150 Mb genome; retune them from scripts/minibwa-tune.zsh,
+/// which prints a line in this form. auto takes the last profile whose min_mem_gb the machine has (hw.memsize) and,
+/// with fewer than min_pcores performance cores (hw.perflevel0.physicalcpu), the one before it.
+///   (name, min_mem_gb, min_pcores, settings)
+pub const PROFILES: &[(&str, u64, u64, MemOpt)] = &[
+    ("small", 0, 0, MemOpt { kcache: 10, inflight: 3, fmt_chunk: 0, read_ahead: 0, out_buf: 1 << 20 }),
+    ("medium", 24, 0, MemOpt { kcache: 10, inflight: 3, fmt_chunk: 0, read_ahead: 4 << 20, out_buf: 1 << 20 }),
+    ("large", 36, 8, MemOpt { kcache: 11, inflight: 3, fmt_chunk: 1024, read_ahead: 8 << 20, out_buf: 1 << 20 }),
+    ("max", 64, 10, MemOpt { kcache: 11, inflight: 3, fmt_chunk: 1024, read_ahead: 32 << 20, out_buf: 1 << 20 }),
+];
+
+/// The profile auto picks on this machine (memory and performance cores from sysctl on macOS; elsewhere the memory
+/// from sysconf and every core counted as a performance core).
+pub fn profile_auto() -> usize {
+    let (mem, pcores) = machine();
+    let mut k = 0;
+    for (i, p) in PROFILES.iter().enumerate() {
+        if mem >= p.1 << 30 {
+            k = i;
+        }
+    }
+    while k > 0 && pcores < PROFILES[k].2 {
+        k -= 1;
+    }
+    k
+}
+
+fn machine() -> (u64, u64) {
+    #[cfg(target_os = "macos")]
+    {
+        fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
+            unsafe extern "C" {
+                fn sysctlbyname(name: *const std::ffi::c_char, oldp: *mut std::ffi::c_void, oldlenp: *mut usize, newp: *mut std::ffi::c_void, newlen: usize) -> i32;
+            }
+            let mut v = [0u8; 8];
+            let mut len = 8usize;
+            // SAFETY: v has len bytes; the name is NUL-terminated.
+            let r = unsafe { sysctlbyname(name.as_ptr(), v.as_mut_ptr() as *mut _, &mut len, std::ptr::null_mut(), 0) };
+            match (r, len) {
+                (0, 8) => Some(u64::from_ne_bytes(v)),
+                (0, 4) => Some(u32::from_ne_bytes(v[..4].try_into().unwrap()) as u64),
+                _ => None,
+            }
+        }
+        let mem = sysctl_u64(c"hw.memsize").unwrap_or(0);
+        let pc = sysctl_u64(c"hw.perflevel0.physicalcpu").or_else(|| sysctl_u64(c"hw.physicalcpu")).unwrap_or(1);
+        (mem, pc)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        unsafe extern "C" {
+            fn sysconf(name: i32) -> i64;
+        }
+        // _SC_PHYS_PAGES 85, _SC_PAGESIZE 30 (Linux)
+        // SAFETY: plain libc calls.
+        let mem = unsafe { (sysconf(85).max(0) as u64).saturating_mul(sysconf(30).max(0) as u64) };
+        let pc = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
+        (mem, pc)
+    }
+}

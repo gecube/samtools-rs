@@ -77,6 +77,7 @@ pub struct KStream {
 /// that came short (the end of the stream, or a gzread error, after which the C reads no more).
 struct ChanSrc {
     rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    back: std::sync::mpsc::Sender<Vec<u8>>,
     cur: Vec<u8>,
     pos: usize,
     last: bool,
@@ -84,13 +85,17 @@ struct ChanSrc {
 
 impl GzFile {
     /// A thread that makes the gzread calls a KStream of `unit` bytes would make, in the same sizes and order (so
-    /// zlib returns the same bytes, an error at the same place included), and hands the fills over in chunks.
-    fn spawn_reader(mut self, unit: usize) -> ChanSrc {
-        const CHUNK_FILLS: usize = 64;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(8);
+    /// zlib returns the same bytes, an error at the same place included), and hands the fills over in chunks, about
+    /// `ahead` bytes of them queued. The chunks come back to it to be filled again.
+    fn spawn_reader(mut self, unit: usize, ahead: usize) -> ChanSrc {
+        let fills = (ahead / 2 / unit).clamp(1, 64);
+        let depth = (ahead / (fills * unit)).max(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(depth - 1);
+        let (back_tx, back_rx) = std::sync::mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
             loop {
-                let mut chunk = vec![0u8; unit * CHUNK_FILLS];
+                let mut chunk = back_rx.try_recv().unwrap_or_default();
+                chunk.resize(unit * fills, 0);
                 let mut len = 0;
                 let mut last = false;
                 while len < chunk.len() {
@@ -108,7 +113,7 @@ impl GzFile {
                 }
             }
         });
-        ChanSrc { rx, cur: Vec::new(), pos: 0, last: false }
+        ChanSrc { rx, back: back_tx, cur: Vec::new(), pos: 0, last: false }
     }
 }
 
@@ -122,9 +127,9 @@ impl KStream {
         KStream { begin: 0, end: 0, is_eof: false, buf: vec![0; bufsize], f: Src::Gz(f) }
     }
 
-    /// The same stream with its gzread calls made ahead by a thread of its own.
-    pub fn new_threaded(f: GzFile, bufsize: usize) -> Self {
-        KStream { begin: 0, end: 0, is_eof: false, buf: vec![0; bufsize], f: Src::Chan(f.spawn_reader(bufsize)) }
+    /// The same stream with its gzread calls made ahead by a thread of its own (about `ahead` bytes).
+    pub fn new_threaded(f: GzFile, bufsize: usize, ahead: usize) -> Self {
+        KStream { begin: 0, end: 0, is_eof: false, buf: vec![0; bufsize], f: Src::Chan(f.spawn_reader(bufsize, ahead)) }
     }
 
     fn fill(&mut self) {
@@ -135,7 +140,7 @@ impl KStream {
                 if c.pos == c.cur.len() && !c.last {
                     match c.rx.recv() {
                         Ok((v, last)) => {
-                            c.cur = v;
+                            let _ = c.back.send(std::mem::replace(&mut c.cur, v));
                             c.pos = 0;
                             c.last = last;
                         }
@@ -245,8 +250,8 @@ impl KSeq {
         KSeq { name: Vec::new(), comment: Vec::new(), seq: Vec::new(), qual: Vec::new(), last_char: 0, f: KStream::new(f, 16384) }
     }
 
-    fn new_threaded(f: GzFile) -> Self {
-        KSeq { name: Vec::new(), comment: Vec::new(), seq: Vec::new(), qual: Vec::new(), last_char: 0, f: KStream::new_threaded(f, 16384) }
+    fn new_threaded(f: GzFile, ahead: usize) -> Self {
+        KSeq { name: Vec::new(), comment: Vec::new(), seq: Vec::new(), qual: Vec::new(), last_char: 0, f: KStream::new_threaded(f, 16384, ahead) }
     }
 
     /// kseq_read: >=0 the sequence length, -1 EOF, -2 truncated or mismatched quality.
@@ -331,7 +336,7 @@ struct Rec {
 /// The records of a file: kseq_read in turn here, or read ahead by a parsing thread (fed by a gzread thread).
 enum RecSrc {
     Direct(Box<KSeq>),
-    Chan { rx: std::sync::mpsc::Receiver<Vec<Rec>>, cur: std::vec::IntoIter<Rec>, done: bool },
+    Chan { rx: std::sync::mpsc::Receiver<Vec<Rec>>, back: std::sync::mpsc::Sender<Vec<Rec>>, cur: Vec<Rec>, pos: usize, done: bool },
 }
 
 pub struct BSeqFile {
@@ -354,18 +359,23 @@ fn read_rec(ks: &mut KSeq, with_qual: bool, with_comment: bool) -> Rec {
     Rec { ret, seq_len: ks.seq.len(), bseq: Some(kseq2bseq_quiet(ks, with_qual, with_comment)), empty_name: ks.name.is_empty() }
 }
 
-/// bseq_open; threaded: the file is decompressed by one thread and parsed by another, ahead of the batches (the
-/// reads, their order and every warning are the same).
-pub fn bseq_open(path: &[u8], with_qual: bool, with_comment: bool, threaded: bool) -> Option<BSeqFile> {
+/// bseq_open; read_ahead > 0: the file is decompressed by one thread and parsed by another, about read_ahead bytes
+/// ahead of the batches (half as gzread fills, half as records; the reads, their order and every warning are the same).
+pub fn bseq_open(path: &[u8], with_qual: bool, with_comment: bool, read_ahead: usize) -> Option<BSeqFile> {
     let mut f = GzFile::open(path)?;
     f.set_buffer(1 << 17);
-    let src = if threaded {
-        const RECS: usize = 4096;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Rec>>(4);
-        let mut ks = KSeq::new_threaded(f);
+    let src = if read_ahead > 0 {
+        // records of about 400 bytes (150 bp, its qualities, name and the BSeq) per batch of RECS
+        const RECS: usize = 1024;
+        let depth = (read_ahead / 2 / (RECS * 400)).max(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Rec>>(depth - 1);
+        let (back_tx, back_rx) = std::sync::mpsc::channel::<Vec<Rec>>();
+        let mut ks = KSeq::new_threaded(f, read_ahead / 2);
         std::thread::spawn(move || {
             loop {
-                let mut v = Vec::with_capacity(RECS);
+                let mut v = back_rx.try_recv().unwrap_or_default();
+                v.clear();
+                v.reserve(RECS);
                 let mut end = false;
                 while v.len() < RECS {
                     let r = read_rec(&mut ks, with_qual, with_comment);
@@ -381,7 +391,7 @@ pub fn bseq_open(path: &[u8], with_qual: bool, with_comment: bool, threaded: boo
                 }
             }
         });
-        RecSrc::Chan { rx, cur: Vec::new().into_iter(), done: false }
+        RecSrc::Chan { rx, back: back_tx, cur: Vec::new(), pos: 0, done: false }
     } else {
         RecSrc::Direct(Box::new(KSeq::new(f)))
     };
@@ -392,9 +402,11 @@ impl BSeqFile {
     fn next(&mut self) -> Rec {
         match &mut self.src {
             RecSrc::Direct(ks) => read_rec(ks, self.with_qual, self.with_comment),
-            RecSrc::Chan { rx, cur, done } => loop {
-                if let Some(r) = cur.next() {
-                    return r;
+            RecSrc::Chan { rx, back, cur, pos, done } => loop {
+                if *pos < cur.len() {
+                    *pos += 1;
+                    let r = &mut cur[*pos - 1];
+                    return Rec { ret: r.ret, seq_len: r.seq_len, bseq: r.bseq.take(), empty_name: r.empty_name };
                 }
                 if *done {
                     return Rec { ret: -1, seq_len: 0, bseq: None, empty_name: false };
@@ -402,7 +414,8 @@ impl BSeqFile {
                 match rx.recv() {
                     Ok(v) => {
                         *done = v.last().is_some_and(|r| r.ret == -1);
-                        *cur = v.into_iter();
+                        let _ = back.send(std::mem::replace(cur, v));
+                        *pos = 0;
                     }
                     Err(_) => *done = true,
                 }
@@ -445,7 +458,7 @@ pub fn qname_same(a: &[u8], b: &[u8]) -> bool {
     la == lb && a[..la] == b[..lb]
 }
 
-/// mb_bseq_read: a batch of about chunk_size bases (at least min_cnt reads), never more than max_chunk_size; in
+/// mb_bseq_read (into a, an empty vector to reuse): a batch of about chunk_size bases (at least min_cnt reads), never more than max_chunk_size; in
 /// fragment mode the reads that share the last one's name come with it.
 pub fn bseq_read(
     fp: &mut BSeqFile,
@@ -453,9 +466,10 @@ pub fn bseq_read(
     frag_mode: bool,
     min_cnt: usize,
     mut max_chunk_size: i64,
+    mut a: Vec<BSeq>,
 ) -> Option<Vec<BSeq>> {
     let mut size: i64 = 0;
-    let mut a: Vec<BSeq> = Vec::new();
+    a.clear();
     let mut allocated = false;
     if let Some(s) = fp.carry.take() {
         size = s.seq.len() as i64;
@@ -524,9 +538,9 @@ pub fn bseq_read(
 }
 
 /// mb_bseq_read_frag: one read from each file per fragment, until the batch reaches chunk_size bases.
-pub fn bseq_read_frag(fps: &mut [BSeqFile], chunk_size: i64) -> Option<Vec<BSeq>> {
+pub fn bseq_read_frag(fps: &mut [BSeqFile], chunk_size: i64, mut a: Vec<BSeq>) -> Option<Vec<BSeq>> {
     let mut size: i64 = 0;
-    let mut a: Vec<BSeq> = Vec::new();
+    a.clear();
     let mut allocated = false;
     if fps.is_empty() {
         return None;
