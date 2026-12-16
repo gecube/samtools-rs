@@ -679,7 +679,8 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         return 1;
     }
     if let Some(idx) = &idx
-        && crate::alnout::save_index("merge: writing index failed", &fnout, idx, n_threads).is_err()
+        // bam_sort_core_ext threads its output only with more than one thread.
+        && crate::alnout::save_index("merge: writing index failed", &fnout, idx, if n_threads > 1 { n_threads } else { 0 }).is_err()
     {
         single_failed(single);
         return 1;
@@ -1338,7 +1339,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         return 1;
     }
     if let Some(oi) = &out_idx
-        && crate::alnout::save_index("merge: writing index failed", &fnout, oi, nthreads).is_err()
+        && crate::alnout::save_index("merge: writing index failed", &fnout, oi, threads).is_err()
     {
         return 1;
     }

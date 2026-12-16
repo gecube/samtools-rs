@@ -541,15 +541,51 @@ enum AnyIdx {
 
 /// A BAI (min_shift 0) or CSI (min_shift > 0, its levels from the longest reference as sam_idx_init and
 /// sam_index_build3 set them) of a BAM or BGZF SAM file, written to `fn_idx`; sam_index_build3's return codes.
-pub fn build_index_as(fname: &str, fn_idx: &str, min_shift: i32, nthreads: usize) -> i32 {
-    build_index_ms(fname, Some(fn_idx), min_shift, nthreads)
+/// `otf`: the offsets sam_write1 pushes while writing BGZF SAM without threads (sam_end_offsets).
+pub fn build_index_as(fname: &str, fn_idx: &str, min_shift: i32, nthreads: usize, otf: bool) -> i32 {
+    build_index_ms(fname, Some(fn_idx), min_shift, nthreads, otf)
 }
 
 fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
-    build_index_ms(fname, fn_idx, 0, nthreads)
+    build_index_ms(fname, fn_idx, 0, nthreads, false)
 }
 
-fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: usize) -> i32 {
+/// The record end offsets an unthreaded sam_write1 gives its index where they differ from a reader's: keyed by the
+/// address of a block B, the end of the block A before it. sam_write1 calls bgzf_flush_try before writing a line and
+/// pushes bgzf_tell after it, so a line that ends block A (A not full: it was flushed because the next line did not
+/// fit) is pushed as A's end, (A << 16 | isize A), where reading the file gives (B << 16). A full block (BGZF_BLOCK_SIZE
+/// bytes) is flushed inside bgzf_write, so its last line's tell is already (B << 16); BAM's bam_write_idx1 amends
+/// the offset after bgzf_flush_try, and a threaded writer's bgzf_idx_flush moves it to the next block, as a reader
+/// does. The last record's end is only used by hts_idx_finish, which gets the offset after the final flush.
+fn sam_end_offsets(fname: &str) -> std::io::Result<std::collections::HashMap<u64, u64>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::io::BufReader::new(std::fs::File::open(fname)?);
+    let mut map = std::collections::HashMap::new();
+    let (mut addr, mut prev): (u64, Option<(u64, u32)>) = (0, None);
+    let mut head = [0u8; 18];
+    loop {
+        match f.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        let bsize = u16::from_le_bytes([head[16], head[17]]) as u64 + 1;
+        if let Some((a, isize)) = prev
+            && isize > 0
+            && isize < 0xff00
+        {
+            map.insert(addr, a << 16 | isize as u64);
+        }
+        f.seek(SeekFrom::Current(bsize as i64 - 18 - 4))?;
+        let mut tail = [0u8; 4];
+        f.read_exact(&mut tail)?;
+        prev = Some((addr, u32::from_le_bytes(tail)));
+        addr += bsize;
+    }
+    Ok(map)
+}
+
+fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: usize, otf: bool) -> i32 {
     if is_cram_path(fname) {
         // sam_index_build3 -> cram_index_build: the .crai is created first, so it is left behind on failure too.
         let Ok(src) = open_src(fname) else { return -2 };
@@ -602,6 +638,14 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
             Err(_) => return -1,
         }
     };
+    let ends = if otf && sam {
+        match sam_end_offsets(fname) {
+            Ok(m) => m,
+            Err(_) => return -2,
+        }
+    } else {
+        Default::default()
+    };
     let tell = |rd: &mut Rd| rd.tell();
     let mut last_tell = match &rd {
         Rd::Sam(s) => s.first_off,
@@ -623,8 +667,8 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
             Ok(false) => break,
             Err(_) => return fail,
         }
-        let off = tell(&mut rd);
-        last_tell = off;
+        last_tell = tell(&mut rd);
+        let off = if last_tell & 0xffff == 0 { ends.get(&(last_tell >> 16)).copied().unwrap_or(last_tell) } else { last_tell };
         let pushed = match &mut idx {
             AnyIdx::Bai(i) => i.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0),
             // csi's push prints htslib's message itself.

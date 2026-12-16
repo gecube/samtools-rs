@@ -72,9 +72,10 @@ pub fn auto_index(fn_out: &str, bgzf: bool) -> Option<(String, i32)> {
 /// command's message on failure ("merge: writing index failed" for sort too, "markdup: error, writing index failed").
 pub fn save_index(msg: &str, fn_out: &str, idx: &(String, i32), nthreads: usize) -> Result<(), ()> {
     let (file, _) = split_idx(fn_out);
-    // Threads only for BAM: the threaded BGZF SAM reader's offsets are not the ones htslib's writer indexes.
+    // Threads only for BAM: the threaded BGZF SAM reader's offsets are not the ones htslib's writer indexes. An
+    // unthreaded BGZF SAM writer pushes some offsets differently from a reader (cmds::sam_end_offsets).
     let bam = matches!(crate::hts::detect_path(file), Ok((crate::hts::Format::Bam, _)));
-    if crate::cmds::build_index_as(file, &idx.0, idx.1, if bam { nthreads } else { 0 }) != 0 {
+    if crate::cmds::build_index_as(file, &idx.0, idx.1, if bam { nthreads } else { 0 }, !bam && nthreads == 0) != 0 {
         eprintln!("samtools {msg}");
         return Err(());
     }
