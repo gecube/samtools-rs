@@ -22,25 +22,11 @@ pub struct Bwt {
     pub l2: [u64; 5],
     pub seq_len: u64,
     pub data: Vec<u64>,
-    pub cnt_table: [u32; 256],
     pub pre_len: u32,
     pub pre: Vec<Sai>,
     pub sa_bit: u32,
     pub n_sa: u64,
     pub sa: Vec<u64>,
-}
-
-fn gen_cnt_table() -> [u32; 256] {
-    let mut cnt = [0u32; 256];
-    for (i, c) in cnt.iter_mut().enumerate() {
-        let mut x = 0u32;
-        for j in 0..4usize {
-            let n = ((i & 3) == j) as u32 + ((i >> 2 & 3) == j) as u32 + ((i >> 4 & 3) == j) as u32 + ((i >> 6) == j) as u32;
-            x |= n << (j << 3);
-        }
-        *c = x;
-    }
-    cnt
 }
 
 pub fn data_len(len: u64) -> u64 {
@@ -54,6 +40,40 @@ fn rank_aux1(y: u64, c: u8) -> u64 {
     let a = if c & 2 != 0 { y } else { !y };
     let b = if c & 1 != 0 { y } else { !y };
     ((a >> 1) & b & 0x5555555555555555).count_ones() as u64
+}
+
+/// rank_half (apple-speed d3809d0): adds to cnt the counts of A/C/G/T in the first r+1 bases of a 64-base half block
+/// (w0, w1): the bits of the bases past r are masked, C/G/T are counted with popcounts (NEON cnt on aarch64) and A is
+/// the rest. The same counts as bwt.c's table lookups (rank_aux4), which it replaces.
+#[inline(always)]
+fn rank_half(w0: u64, w1: u64, r: u32, cnt: &mut [u64; 4]) {
+    const M55: u64 = 0x5555555555555555;
+    let b0 = 2 * (r as i32 + 1);
+    let b1 = b0 - 64;
+    let m0 = if b0 >= 64 { !0u64 } else { !0u64 >> (64 - b0) };
+    let m1 = if b1 <= 0 { 0 } else { !0u64 >> (64 - b1) };
+    let (w0, w1) = (w0 & m0, w1 & m1);
+    let (h0, l0, h1, l1) = (w0 >> 1 & M55, w0 & M55, w1 >> 1 & M55, w1 & M55);
+    #[cfg(target_arch = "aarch64")]
+    let (nc, ng, nt) = {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is part of the aarch64 baseline.
+        unsafe {
+            let h = vcombine_u8(vcreate_u8(h0), vcreate_u8(h1));
+            let l = vcombine_u8(vcreate_u8(l0), vcreate_u8(l1));
+            (vaddvq_u8(vcntq_u8(vbicq_u8(l, h))) as u64, vaddvq_u8(vcntq_u8(vbicq_u8(h, l))) as u64, vaddvq_u8(vcntq_u8(vandq_u8(h, l))) as u64)
+        }
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let (nc, ng, nt) = (
+        ((l0 & !h0).count_ones() + (l1 & !h1).count_ones()) as u64,
+        ((h0 & !l0).count_ones() + (h1 & !l1).count_ones()) as u64,
+        ((h0 & l0).count_ones() + (h1 & l1).count_ones()) as u64,
+    );
+    cnt[0] += r as u64 + 1 - nc - ng - nt;
+    cnt[1] += nc;
+    cnt[2] += ng;
+    cnt[3] += nt;
 }
 
 /// Builds data[] from BWT symbols fed in order (mb_bwt_init_from_raw).
@@ -128,7 +148,6 @@ impl Bwt {
             l2: [0; 5],
             seq_len: 0,
             data: Vec::new(),
-            cnt_table: gen_cnt_table(),
             pre_len: 0,
             pre: Vec::new(),
             sa_bit: u32::MAX,
@@ -190,31 +209,20 @@ impl Bwt {
         }
     }
 
+    /// rank1a_core (apple-speed d3809d0): the counts before k+1 in the $-removed BWT; k inside it.
     #[inline(always)]
-    fn rank_aux4(&self, x: u32) -> u32 {
-        // SAFETY: indices are bytes.
-        unsafe {
-            self.cnt_table
-                .get_unchecked((x & 0xff) as usize)
-                .wrapping_add(*self.cnt_table.get_unchecked((x >> 8 & 0xff) as usize))
-                .wrapping_add(*self.cnt_table.get_unchecked((x >> 16 & 0xff) as usize))
-                .wrapping_add(*self.cnt_table.get_unchecked((x >> 24) as usize))
-        }
-    }
-
-    /// seek_block: the counts at the start of k's block (plus its first half when k is in the second); returns the
-    /// u32 view of its symbols.
-    #[inline(always)]
-    unsafe fn seek_block(&self, k: u64, cnt: &mut [u64; 4]) -> *const u32 {
+    fn rank1a_core(&self, k: u64, cnt: &mut [u64; 4]) {
         let p = self.block_ptr(k);
-        let mask = if (k & 0x7f) >= 64 { (1u64 << (64 - CNT_SHIFT)) - 1 } else { 0 };
-        // SAFETY: the caller keeps k inside the BWT.
+        let half = (k & 0x7f) >= 64;
+        let mask = if half { (1u64 << (64 - CNT_SHIFT)) - 1 } else { 0 };
+        // SAFETY: k is inside the BWT: its block (four counts, four symbol words) is inside data.
         unsafe {
             for (j, c) in cnt.iter_mut().enumerate() {
                 let v = *p.add(j);
                 *c = (v & CNT_MASK) + ((v >> CNT_SHIFT) & mask);
             }
-            p.add(4) as *const u32
+            let w = p.add(4 + half as usize * 2);
+            rank_half(*w, *w.add(1), (k & 63) as u32, cnt);
         }
     }
 
@@ -225,25 +233,7 @@ impl Bwt {
         }
         k -= 1;
         k -= (k >= self.primary) as u64;
-        // SAFETY: k inside the BWT.
-        unsafe {
-            let mut q = self.seek_block(k, cnt);
-            let end = q.add(((k & 0x7f) >> 4) as usize);
-            if (k & 0x7f) >= 64 {
-                q = q.add(4);
-            }
-            let mut x = 0u32;
-            while q < end {
-                x = x.wrapping_add(self.rank_aux4(*q));
-                q = q.add(1);
-            }
-            let tmp = *q << ((!k & 0xf) << 1);
-            x = x.wrapping_add(self.rank_aux4(tmp).wrapping_sub((!k & 0xf) as u32));
-            cnt[0] += (x & 0xff) as u64;
-            cnt[1] += (x >> 8 & 0xff) as u64;
-            cnt[2] += (x >> 16 & 0xff) as u64;
-            cnt[3] += (x >> 24) as u64;
-        }
+        self.rank1a_core(k, cnt);
     }
 
     pub fn rank2a(&self, k: u64, l: u64, cntk: &mut [u64; 4], cntl: &mut [u64; 4]) {
@@ -262,39 +252,8 @@ impl Bwt {
             *cntl = *cntk;
             cntl[self.b0(z) as usize] += 1;
         } else {
-            let (k, l) = (k1, l1);
-            // SAFETY: k and l inside the BWT, in one block.
-            unsafe {
-                let mut q = self.seek_block(k, cntk);
-                let endk = q.add(((k & 0x7f) >> 4) as usize);
-                let endl = q.add(((l & 0x7f) >> 4) as usize);
-                if (k & 0x7f) >= 64 {
-                    q = q.add(4);
-                }
-                let mut x = 0u32;
-                while q < endk {
-                    x = x.wrapping_add(self.rank_aux4(*q));
-                    q = q.add(1);
-                }
-                let mut y = x;
-                let tmp = *q << ((!k & 0xf) << 1);
-                x = x.wrapping_add(self.rank_aux4(tmp).wrapping_sub((!k & 0xf) as u32));
-                while q < endl {
-                    y = y.wrapping_add(self.rank_aux4(*q));
-                    q = q.add(1);
-                }
-                let tmp = *q << ((!l & 0xf) << 1);
-                y = y.wrapping_add(self.rank_aux4(tmp).wrapping_sub((!l & 0xf) as u32));
-                *cntl = *cntk;
-                cntk[0] += (x & 0xff) as u64;
-                cntk[1] += (x >> 8 & 0xff) as u64;
-                cntk[2] += (x >> 16 & 0xff) as u64;
-                cntk[3] += (x >> 24) as u64;
-                cntl[0] += (y & 0xff) as u64;
-                cntl[1] += (y >> 8 & 0xff) as u64;
-                cntl[2] += (y >> 16 & 0xff) as u64;
-                cntl[3] += (y >> 24) as u64;
-            }
+            self.rank1a_core(k1, cntk);
+            self.rank1a_core(l1, cntl);
         }
     }
 
@@ -682,6 +641,54 @@ impl Bwt {
             if push_back {
                 tq[(count + front) & (cap - 1)] = idx as i32;
                 count += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// rank1a/rank2a (popcounts over half blocks) against counting the symbols one by one, on random BWTs of lengths
+    /// around block and half-block boundaries, the primary anywhere, every k and many (k, l) pairs in one block.
+    #[test]
+    fn rank_matches_naive() {
+        let mut rng = 11u64;
+        for len in [1u64, 63, 64, 65, 127, 128, 129, 255, 256, 1000, 4097] {
+            let sym: Vec<u8> = (0..len).map(|_| (crate::util::splitmix64(&mut rng) & 3) as u8).collect();
+            let mut e = Encoder::new(len);
+            for &c in &sym {
+                e.push(c);
+            }
+            let primary = crate::util::splitmix64(&mut rng) % (len + 1);
+            let bwt = e.finish(primary);
+            // naive: k counts the rows before k of the BWT with $ at primary
+            let naive = |k: u64| {
+                let mut cnt = [0u64; 4];
+                if k > 0 {
+                    let mut k = k - 1;
+                    k -= (k >= primary) as u64;
+                    for &c in &sym[..=k as usize] {
+                        cnt[c as usize] += 1;
+                    }
+                }
+                cnt
+            };
+            for k in 0..=len {
+                let mut c = [0u64; 4];
+                bwt.rank1a(k, &mut c);
+                assert_eq!(c, naive(k), "rank1a len {len} primary {primary} k {k}");
+            }
+            for _ in 0..2000 {
+                let k = crate::util::splitmix64(&mut rng) % (len + 1);
+                let l = (k + crate::util::splitmix64(&mut rng) % 130).min(len);
+                if l == k + 1 && k == primary {
+                    continue; // bwt.c's l - k == 1 shortcut counts the $ row as a base; untouched by the popcounts
+                }
+                let (mut ck, mut cl) = ([0u64; 4], [0u64; 4]);
+                bwt.rank2a(k, l, &mut ck, &mut cl);
+                assert_eq!((ck, cl), (naive(k), naive(l)), "rank2a len {len} primary {primary} k {k} l {l}");
             }
         }
     }
