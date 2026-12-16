@@ -20,7 +20,8 @@ pub struct Idx {
     pub bwt: Bwt,
 }
 
-/// mb_idx_load: prefix.l2b and prefix.mbw, with the 10-mer interval cache.
+/// mb_idx_load: prefix.l2b and prefix.mbw, with the 11-mer interval cache (4^11 intervals, 128 MB; r429 caches
+/// 10-mers, apple-speed 7a68968 one base more, which saves a rank per backward pass).
 pub fn idx_load(prefix: &[u8]) -> Option<Idx> {
     let mut p = prefix.to_vec();
     p.extend_from_slice(b".l2b");
@@ -28,7 +29,7 @@ pub fn idx_load(prefix: &[u8]) -> Option<Idx> {
     let mut p = prefix.to_vec();
     p.extend_from_slice(b".mbw");
     let mut bwt = Bwt::load(&p)?;
-    bwt.cache(10);
+    bwt.cache(11);
     Some(Idx { l2b, bwt })
 }
 
