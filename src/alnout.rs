@@ -55,8 +55,13 @@ pub fn auto_index(fn_out: &str, bgzf: bool) -> Option<(String, i32)> {
         (file, None) => (format!("{file}.csi"), 14),
     };
     if !bgzf {
-        // errno is still ENOENT from an earlier failed lookup when sam_idx_init refuses.
-        eprintln!("samtools auto_index: failed to open index \"{name}\" for writing: No such file or directory");
+        // errno is still ENOENT from an earlier failed lookup when sam_idx_init refuses on macOS; it is 0 on
+        // Linux, where print_error_errno adds no suffix.
+        if cfg!(target_os = "macos") {
+            eprintln!("samtools auto_index: failed to open index \"{name}\" for writing: No such file or directory");
+        } else {
+            eprintln!("samtools auto_index: failed to open index \"{name}\" for writing");
+        }
         return None;
     }
     Some((name, min_shift))

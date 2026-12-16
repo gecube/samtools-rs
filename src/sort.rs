@@ -626,11 +626,13 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         eprintln!("samtools sort: failed to write header to \"{fnout}\"");
         return fail(&tmp);
     }
-    // write_buffer (one block in memory) fails to bam_sort_core_ext's "failed to create" with errno still ENOENT;
-    // bam_merge_simple fails without a message of its own.
+    // write_buffer (one block in memory) fails to bam_sort_core_ext's "failed to create" with errno still ENOENT
+    // on macOS and 0 on Linux (print_error_errno then adds nothing); bam_merge_simple fails without a message.
     let single_failed = |single: bool| {
-        if single {
+        if single && cfg!(target_os = "macos") {
             eprintln!("samtools sort: failed to create \"{fnout}\": No such file or directory");
+        } else if single {
+            eprintln!("samtools sort: failed to create \"{fnout}\"");
         }
     };
     let idx = if write_index {
