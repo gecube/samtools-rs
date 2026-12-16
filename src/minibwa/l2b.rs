@@ -282,53 +282,66 @@ impl L2b {
         w.flush()
     }
 
-    /// l2b_load; None when the file is missing or not an .l2b.
+    /// l2b_load; None when the file is missing or not an .l2b. Read straight into the arrays (as the C's freads), not
+    /// through a copy of the whole file: the packed sequence is most of an index's size.
     pub fn load(path: &[u8]) -> Option<L2b> {
-        let mut f = std::fs::File::open(crate::util::os(path)).ok()?;
-        let mut data = Vec::new();
-        f.read_to_end(&mut data).ok()?;
-        if data.len() < 4 || &data[..4] != b"L2B\x01" {
+        let f = std::fs::File::open(crate::util::os(path)).ok()?;
+        let file_len = f.metadata().ok()?.len();
+        let mut r = io::BufReader::with_capacity(1 << 16, f);
+        let mut magic = [0u8; 4];
+        if r.read_exact(&mut magic).is_err() || &magic != b"L2B\x01" {
             return None;
         }
-        let mut p = 8usize;
-        let rd = |p: &mut usize| -> u64 {
-            let v = if *p + 8 <= data.len() { u64::from_le_bytes(data[*p..*p + 8].try_into().unwrap()) } else { 0 };
+        let mut p = 8u64;
+        let _ = r.read_exact(&mut magic);
+        // a field past the end of the file reads as 0, as from the whole file read into memory
+        let rd = |r: &mut io::BufReader<std::fs::File>, p: &mut u64| -> u64 {
+            let mut b = [0u8; 8];
+            let v = if *p + 8 <= file_len && r.read_exact(&mut b).is_ok() { u64::from_le_bytes(b) } else { 0 };
             *p += 8;
             v
         };
-        let n_ctg = rd(&mut p);
-        let tot_len = rd(&mut p);
-        let n_ambi = rd(&mut p);
-        let n_mask = rd(&mut p);
-        let len_name = rd(&mut p);
-        let len_comm = rd(&mut p);
-        let n_pac = rd(&mut p);
+        let n_ctg = rd(&mut r, &mut p);
+        let tot_len = rd(&mut r, &mut p);
+        let n_ambi = rd(&mut r, &mut p);
+        let n_mask = rd(&mut r, &mut p);
+        let len_name = rd(&mut r, &mut p);
+        let len_comm = rd(&mut r, &mut p);
+        let n_pac = rd(&mut r, &mut p);
         let mut l2b = L2b { tot_len, n_pac, ..Default::default() };
         let mut off = 0u64;
         let mut lens = Vec::with_capacity(n_ctg as usize);
         for _ in 0..n_ctg {
-            let l = rd(&mut p);
+            let l = rd(&mut r, &mut p);
             lens.push((l, off));
             off = off.wrapping_add(l);
         }
         if off != tot_len {
             return None;
         }
-        let read_iv = |n: u64, p: &mut usize| -> Vec<Intv> {
-            (0..n).map(|_| Intv { st: rd(p), en: rd(p) }).collect()
+        let mut read_iv = |n: u64, p: &mut u64| -> Vec<Intv> {
+            (0..n).map(|_| Intv { st: rd(&mut r, p), en: rd(&mut r, p) }).collect()
         };
         l2b.ambi = read_iv(n_ambi, &mut p);
         l2b.mask = read_iv(n_mask, &mut p);
         let np = n_pac as usize;
-        if p + np * 8 > data.len() {
+        if p + np as u64 * 8 > file_len {
             return None;
         }
-        l2b.pac = Vec::with_capacity(np + 1);
-        for k in 0..np {
-            l2b.pac.push(u64::from_le_bytes(data[p + k * 8..p + k * 8 + 8].try_into().unwrap()));
+        // one spare word: get_bases may read the word after the last base
+        l2b.pac = vec![0u64; np + 1];
+        // SAFETY: the u64s viewed as bytes (little-endian host; swapped below otherwise).
+        let bytes = unsafe { std::slice::from_raw_parts_mut(l2b.pac.as_mut_ptr() as *mut u8, np * 8) };
+        r.read_exact(bytes).ok()?;
+        if cfg!(target_endian = "big") {
+            for x in l2b.pac.iter_mut() {
+                *x = u64::from_le(*x);
+            }
         }
-        l2b.pac.push(0); // one spare word: get_bases may read the word after the last base
-        p += np * 8;
+        // the names and comments, the rest of the file
+        let mut data = Vec::new();
+        r.read_to_end(&mut data).ok()?;
+        let mut p = 0usize;
         let names = data.get(p..p + len_name as usize)?;
         p += len_name as usize;
         let comms = data.get(p..p + len_comm as usize)?;

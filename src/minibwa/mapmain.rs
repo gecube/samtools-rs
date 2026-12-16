@@ -216,8 +216,8 @@ fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
 }
 
 /// The SAM lines of fragments (start, count) of seqs/hits, appended to out (the output loop of worker_pipeline's
-/// step 2).
-fn fmt_frags(opt: &Opt, idx: &Idx, seqs: &[BSeq], all_hits: &[Vec<Hit>], frags: impl Iterator<Item = (usize, usize)>, rg_id: &[u8], out: &mut Vec<u8>) {
+/// step 2). As the C, each fragment's reads and hits are freed once its lines are made.
+fn fmt_frags(opt: &Opt, idx: &Idx, seqs: &mut [BSeq], all_hits: &mut [Vec<Hit>], frags: impl Iterator<Item = (usize, usize)>, rg_id: &[u8], out: &mut Vec<u8>) {
     for (seg_st, cnt) in frags {
         let seg_en = seg_st + cnt;
         let hits = &all_hits[seg_st..seg_en];
@@ -256,6 +256,10 @@ fn fmt_frags(opt: &Opt, idx: &Idx, seqs: &[BSeq], all_hits: &[Vec<Hit>], frags: 
                 fmt_sam(out, &idx.l2b, t, hits, -1, opt, i - seg_st, mate_qlen, rg_id);
             }
         }
+        for i in seg_st..seg_en {
+            all_hits[i] = Vec::new();
+            seqs[i] = BSeq::default();
+        }
     }
 }
 
@@ -281,12 +285,6 @@ fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBu
         out.reserve(sq.iter().map(|t| t.name.len() + 2 * t.seq.len() + 160).sum());
         let frags = (f0..f1).map(|f| (seg_off[f] as usize - r0, seg_cnt[f] as usize));
         fmt_frags(opt, idx, sq, ht, frags, rg_id, out);
-        for x in sq.iter_mut() {
-            *x = BSeq::default();
-        }
-        for x in ht.iter_mut() {
-            *x = Vec::new();
-        }
     });
 }
 
@@ -349,7 +347,9 @@ fn read_step(opt: &Opt, fps: &mut [BSeqFile]) -> Option<Step> {
     }
     s.sb_off.push(sb_off as i32);
     s.sb_cnt.push((i - sb_off) as i32);
-    s.seqs = std::mem::take(&mut seqs);
+    // the batch's array grew by doubling: up to half of it is slack, held while the batch is mapped and written
+    seqs.shrink_to_fit();
+    s.seqs = seqs;
     Some(s)
 }
 
@@ -402,8 +402,10 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
         let mut buf: Vec<u8> = Vec::with_capacity(1 << 21);
         while let Some(mut s) = read_step(opt, &mut fps) {
             map_step(opt, idx, &mut s, &mut bufs);
+            s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
+            s.n_seq = s.seqs.len();
             for f in 0..s.seg_off.len() {
-                fmt_frags(opt, idx, &s.seqs, &s.hits, std::iter::once((s.seg_off[f] as usize, s.seg_cnt[f] as usize)), rg_id, &mut buf);
+                fmt_frags(opt, idx, &mut s.seqs, &mut s.hits, std::iter::once((s.seg_off[f] as usize, s.seg_cnt[f] as usize)), rg_id, &mut buf);
                 if buf.len() >= 1 << 20 {
                     let _ = out.write_all(&buf);
                     buf.clear();
@@ -411,8 +413,6 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
             }
             let _ = out.write_all(&buf);
             buf.clear();
-            s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
-            s.n_seq = s.seqs.len();
             write(s, &mut *out);
         }
         let _ = out.flush();

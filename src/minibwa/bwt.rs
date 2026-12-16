@@ -29,7 +29,153 @@ pub struct Bwt {
     pub pre: Vec<Sai>,
     pub sa_bit: u32,
     pub n_sa: u64,
-    pub sa: Vec<u64>,
+    pub sa: SaStore,
+}
+
+/// The sampled suffix array. The index builders make it as u64s (the .mbw's layout); loaded for mapping it is packed
+/// into the fewest bytes per value that hold every value as a sign-extended integer (u64::MAX, the C's ssa[0], is -1):
+/// 5 bytes for a human genome's 6.2 billion positions instead of 8, a third less than the C keeps in memory, read
+/// back to the same u64s.
+pub enum SaStore {
+    Wide(Vec<u64>),
+    Packed(PackedSa),
+}
+
+pub struct PackedSa {
+    /// n * w bytes and 8 more, so that every value is read as one unaligned u64
+    buf: Vec<u8>,
+    w: usize,
+    n: usize,
+}
+
+trait SaGet {
+    fn get(&self, i: usize) -> u64;
+    fn addr(&self, i: usize) -> *const u8;
+}
+
+impl SaGet for [u64] {
+    #[inline(always)]
+    fn get(&self, i: usize) -> u64 {
+        self[i]
+    }
+    #[inline(always)]
+    fn addr(&self, i: usize) -> *const u8 {
+        self.as_ptr().wrapping_add(i) as *const u8
+    }
+}
+
+impl PackedSa {
+    /// The bytes per value for values up to max (and -1): 8w-1 bits hold them as signed integers.
+    fn width(max: u64) -> usize {
+        let bits = 64 - max.leading_zeros() as usize + 1;
+        bits.div_ceil(8).max(1)
+    }
+
+    fn with_width(w: usize, n: usize) -> PackedSa {
+        PackedSa { buf: vec![0u8; n * w + 8], w, n }
+    }
+
+    /// Stores v as value i (values in order); false when v does not fit the width.
+    #[inline(always)]
+    fn put(&mut self, i: usize, v: u64) -> bool {
+        let sh = 64 - 8 * self.w as u32;
+        if ((v << sh) as i64 >> sh) as u64 != v {
+            return false;
+        }
+        // SAFETY: i < n, and buf holds n * w + 8 bytes; the bytes past value i are overwritten by value i + 1.
+        unsafe { std::ptr::write_unaligned(self.buf.as_mut_ptr().add(i * self.w) as *mut u64, v.to_le()) };
+        true
+    }
+}
+
+impl SaGet for PackedSa {
+    #[inline(always)]
+    fn get(&self, i: usize) -> u64 {
+        assert!(i < self.n, "SA index out of range");
+        let sh = 64 - 8 * self.w as u32;
+        // SAFETY: i < n, and buf holds n * w + 8 bytes.
+        let v = u64::from_le(unsafe { std::ptr::read_unaligned(self.buf.as_ptr().add(i * self.w) as *const u64) });
+        ((v << sh) as i64 >> sh) as u64
+    }
+    #[inline(always)]
+    fn addr(&self, i: usize) -> *const u8 {
+        self.buf.as_ptr().wrapping_add(i * self.w)
+    }
+}
+
+impl SaStore {
+    /// value i (the SMEM search's one-off lookups; sa_batch dispatches once per batch)
+    #[inline(always)]
+    fn at(&self, i: usize) -> u64 {
+        match self {
+            SaStore::Wide(v) => v[i],
+            SaStore::Packed(p) => p.get(i),
+        }
+    }
+
+    #[inline(always)]
+    fn addr(&self, i: usize) -> *const u8 {
+        match self {
+            SaStore::Wide(v) => v.as_ptr().wrapping_add(i) as *const u8,
+            SaStore::Packed(p) => p.addr(i),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            SaStore::Wide(v) => v.is_empty(),
+            SaStore::Packed(p) => p.n == 0,
+        }
+    }
+
+    fn write<W: Write>(&self, w: &mut W, n: usize) -> io::Result<()> {
+        match self {
+            SaStore::Wide(v) => crate::l2b::write_u64s(w, &v[..n]),
+            SaStore::Packed(p) => {
+                let v: Vec<u64> = (0..n).map(|i| p.get(i)).collect();
+                crate::l2b::write_u64s(w, &v)
+            }
+        }
+    }
+
+    /// n little-endian u64s from f into the narrowest store for values up to max (zeros past the end of a short file,
+    /// as calloc'ed memory would read), a chunk at a time, so the u64s are never all in memory.
+    fn read(f: &mut std::fs::File, n: usize, max: u64) -> SaStore {
+        let w = PackedSa::width(max);
+        if w >= 8 {
+            return SaStore::Wide(read_u64s(f, n));
+        }
+        let mut p = PackedSa::with_width(w, n);
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut i = 0usize;
+        while i < n {
+            let k = (n - i).min(chunk.len() / 8);
+            let got = read_full(f, &mut chunk[..k * 8]);
+            chunk[got..k * 8].fill(0);
+            for (j, c) in chunk[..k * 8].chunks_exact(8).enumerate() {
+                let v = u64::from_le_bytes(c.try_into().unwrap());
+                if !p.put(i, v) {
+                    // a value past the sequence (a damaged index): keep u64s, as the C would read them
+                    let mut wide: Vec<u64> = Vec::with_capacity(n);
+                    wide.extend((0..i).map(|j| p.get(j)));
+                    drop(p);
+                    wide.extend(chunk[j * 8..k * 8].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())));
+                    if got == k * 8 {
+                        wide.extend_from_slice(&read_u64s(f, n - wide.len()));
+                    } else {
+                        wide.resize(n, 0);
+                    }
+                    return SaStore::Wide(wide);
+                }
+                i += 1;
+            }
+            if got < k * 8 {
+                // the file ended: the rest stays zero
+                break;
+            }
+        }
+        SaStore::Packed(p)
+    }
 }
 
 pub fn data_len(len: u64) -> u64 {
@@ -155,7 +301,7 @@ impl Bwt {
             pre: Vec::new(),
             sa_bit: u32::MAX,
             n_sa: 0,
-            sa: Vec::new(),
+            sa: SaStore::Wide(Vec::new()),
         }
     }
 
@@ -300,6 +446,14 @@ impl Bwt {
 
     /// mb_bwt_sa_batch: SA values of x[] in place, the LF walks interleaved with prefetch.
     pub fn sa_batch(&self, x: &mut [u64], z: &mut Vec<(u64, u64)>) {
+        match &self.sa {
+            SaStore::Wide(v) => self.sa_batch_in(&v[..], x, z),
+            SaStore::Packed(p) => self.sa_batch_in(p, x, z),
+        }
+    }
+
+    #[inline(always)]
+    fn sa_batch_in<S: SaGet + ?Sized>(&self, sa: &S, x: &mut [u64], z: &mut Vec<(u64, u64)>) {
         let n = x.len();
         if n == 0 {
             return;
@@ -309,7 +463,7 @@ impl Bwt {
         for (i, &v) in x.iter().enumerate() {
             z.push((v, i as u64));
             if v & mask == 0 {
-                prefetch(self.sa.as_ptr().wrapping_add((v >> self.sa_bit) as usize));
+                prefetch(sa.addr((v >> self.sa_bit) as usize));
             } else {
                 self.block_prefetch(v);
             }
@@ -322,7 +476,7 @@ impl Bwt {
             for i in 0..r0 {
                 let zi = z[i];
                 if zi.0 & mask == 0 {
-                    x[zi.1 as usize] = step.wrapping_add(self.sa[(zi.0 >> self.sa_bit) as usize]);
+                    x[zi.1 as usize] = step.wrapping_add(sa.get((zi.0 >> self.sa_bit) as usize));
                 } else {
                     z[r] = zi;
                     r += 1;
@@ -331,7 +485,7 @@ impl Bwt {
             for zi in z[..r].iter_mut() {
                 zi.0 = self.inv_psi(zi.0);
                 if zi.0 & mask == 0 {
-                    prefetch(self.sa.as_ptr().wrapping_add((zi.0 >> self.sa_bit) as usize));
+                    prefetch(sa.addr((zi.0 >> self.sa_bit) as usize));
                 } else {
                     self.block_prefetch(zi.0);
                 }
@@ -403,7 +557,7 @@ impl Bwt {
         crate::l2b::write_u64s(&mut w, &self.data)?;
         w.write_all(&self.n_sa.to_le_bytes())?;
         if self.sa_bit != u32::MAX && self.n_sa > 0 && !self.sa.is_empty() {
-            crate::l2b::write_u64s(&mut w, &self.sa[..self.n_sa as usize])?;
+            self.sa.write(&mut w, self.n_sa as usize)?;
         }
         w.flush()
     }
@@ -438,7 +592,7 @@ impl Bwt {
             if bwt.n_sa != expected {
                 return None;
             }
-            bwt.sa = read_u64s(&mut f, bwt.n_sa as usize);
+            bwt.sa = SaStore::read(&mut f, bwt.n_sa as usize, bwt.seq_len);
         }
         Some(bwt)
     }
@@ -534,7 +688,7 @@ impl Bwt {
             s.p.x[1] = k;
             s.p.info = 0;
             if k & ((1u64 << self.sa_bit) - 1) == 0 {
-                prefetch(self.sa.as_ptr().wrapping_add((k >> self.sa_bit) as usize));
+                prefetch(self.sa.addr((k >> self.sa_bit) as usize));
                 s.stage = 8;
             } else {
                 self.block_prefetch(k);
@@ -702,14 +856,14 @@ impl Bwt {
                 s.p.x[1] = k;
                 s.p.info += 1;
                 if k & sa_mask == 0 {
-                    prefetch(self.sa.as_ptr().wrapping_add((k >> self.sa_bit) as usize));
+                    prefetch(self.sa.addr((k >> self.sa_bit) as usize));
                     s.stage = 8;
                 } else {
                     self.block_prefetch(k);
                 }
             } else if s.stage == 8 {
                 // the occurrence, as mb_bwt_sa gets it
-                let pos = s.p.info.wrapping_add(self.sa[(s.p.x[1] >> self.sa_bit) as usize]);
+                let pos = s.p.info.wrapping_add(self.sa.at((s.p.x[1] >> self.sa_bit) as usize));
                 s.p.x[1] = pos | SA_KNOWN; // kept with the SMEM, so that its SA is not looked up again (5f9eaa5)
                 self.se_text_prefetch(pac.unwrap(), pos + (s.i - s.x) as u64);
                 s.stage = 9;
@@ -784,6 +938,61 @@ mod tests {
                 bwt.rank2a(k, l, &mut ck, &mut cl);
                 assert_eq!((ck, cl), (naive(k), naive(l)), "rank2a len {len} primary {primary} k {k} l {l}");
             }
+        }
+    }
+
+    #[test]
+    fn packed_sa_width() {
+        assert_eq!(PackedSa::width(0), 1);
+        assert_eq!(PackedSa::width(127), 1);
+        assert_eq!(PackedSa::width(128), 2);
+        assert_eq!(PackedSa::width(462_000_000), 4);
+        assert_eq!(PackedSa::width(6_200_000_000), 5);
+        assert_eq!(PackedSa::width((1 << 39) - 1), 5);
+        assert_eq!(PackedSa::width(1 << 39), 6);
+        assert_eq!(PackedSa::width(u64::MAX >> 1), 8);
+    }
+
+    fn sa_file(name: &str, v: &[u64], cut: usize) -> std::fs::File {
+        let path = std::env::temp_dir().join(format!("minibwa-sa-test-{}-{name}", std::process::id()));
+        let mut b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        b.truncate(b.len() - cut);
+        std::fs::write(&path, &b).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        f
+    }
+
+    fn values(s: &SaStore, n: usize) -> Vec<u64> {
+        match s {
+            SaStore::Wide(v) => v.clone(),
+            SaStore::Packed(p) => (0..n).map(|i| p.get(i)).collect(),
+        }
+    }
+
+    #[test]
+    fn packed_sa_reads_back_the_u64s() {
+        for max in [100u64, 70_000, 462_000_000, 6_200_000_000, (1 << 47) + 5] {
+            let mut v: Vec<u64> = (0..300_000u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) % (max + 1)).collect();
+            v[0] = u64::MAX;
+            v[7] = max;
+            v[8] = 0;
+            let n = v.len();
+            let s = SaStore::read(&mut sa_file("a", &v, 0), n, max);
+            assert!(matches!(s, SaStore::Packed(_)));
+            assert_eq!(values(&s, n), v);
+            // a short file: the missing values (and the cut one's missing bytes) read as zeros
+            let s = SaStore::read(&mut sa_file("b", &v, 12), n, max);
+            let mut w = v.clone();
+            w[n - 1] = 0;
+            w[n - 2] &= 0xffff_ffff;
+            assert_eq!(values(&s, n), w);
+            // a value past the width (a damaged index) keeps every value as it is
+            let mut d = v.clone();
+            d[200_000] = 1 << 62;
+            let s = SaStore::read(&mut sa_file("c", &d, 0), n, max);
+            assert!(matches!(s, SaStore::Wide(_)));
+            assert_eq!(values(&s, n), d);
         }
     }
 }

@@ -49,7 +49,7 @@ fn bwt_from_sa<I: crate::libsais::SInt>(seq: &mut Vec<u8>, sa_bit: u32) -> Bwt {
     let mut bwt = enc.finish(primary as u64);
     bwt.sa_bit = sa_bit;
     bwt.n_sa = n_ssa as u64;
-    bwt.sa = ssa;
+    bwt.sa = crate::bwt::SaStore::Wide(ssa);
     bwt
 }
 

@@ -339,6 +339,8 @@ pub struct BSeqFile {
     with_qual: bool,
     with_comment: bool,
     carry: Option<BSeq>,
+    /// reads in the last batch: the next batch's array is reserved at that size rather than grown by doubling
+    last_n: usize,
 }
 
 const CHECK_PAIR_THRES: usize = 1000000;
@@ -383,7 +385,7 @@ pub fn bseq_open(path: &[u8], with_qual: bool, with_comment: bool, threaded: boo
     } else {
         RecSrc::Direct(Box::new(KSeq::new(f)))
     };
-    Some(BSeqFile { src, with_qual, with_comment, carry: None })
+    Some(BSeqFile { src, with_qual, with_comment, carry: None, last_n: 0 })
 }
 
 impl BSeqFile {
@@ -457,7 +459,7 @@ pub fn bseq_read(
     let mut allocated = false;
     if let Some(s) = fp.carry.take() {
         size = s.seq.len() as i64;
-        a.reserve(256);
+        a.reserve(fp.last_n.max(256));
         a.push(s);
         allocated = true;
     }
@@ -475,7 +477,7 @@ pub fn bseq_read(
             crate::util::die_abort();
         }
         if !allocated {
-            a.reserve(256);
+            a.reserve(fp.last_n.max(256));
             allocated = true;
         }
         size += r.seq_len as i64;
@@ -517,6 +519,7 @@ pub fn bseq_read(
             eprintln!("[WARNING]\x1b[1;31m failed to parse the first FASTA/FASTQ record. Continue anyway.\x1b[0m");
         }
     }
+    fp.last_n = a.len();
     if allocated { Some(a) } else { None }
 }
 
@@ -547,7 +550,7 @@ pub fn bseq_read_frag(fps: &mut [BSeqFile], chunk_size: i64) -> Option<Vec<BSeq>
             break;
         }
         if !allocated {
-            a.reserve(256);
+            a.reserve(fps[0].last_n.max(256));
             allocated = true;
         }
         for r in recs {
@@ -559,5 +562,6 @@ pub fn bseq_read_frag(fps: &mut [BSeqFile], chunk_size: i64) -> Option<Vec<BSeq>
             break;
         }
     }
+    fps[0].last_n = a.len();
     if allocated { Some(a) } else { None }
 }

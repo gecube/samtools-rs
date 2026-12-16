@@ -218,7 +218,7 @@ fn gen_sa_chains(bwt: &mut Bwt, sa_bit: u32, starts: &[(u64, u64)], n: u64, thre
         }
     });
     sa[0] = u64::MAX;
-    bwt.sa = sa;
+    bwt.sa = crate::bwt::SaStore::Wide(sa);
 }
 
 struct SaOut(*mut u64, usize);
