@@ -177,12 +177,19 @@ pub struct AnchorBuf {
     z: Vec<(u64, u64)>,
 }
 
+/// process_batch; sa: the SA values looked up beforehand (mb_anchor_rows), taken m at a time, or None to look them up
+/// here.
 #[allow(clippy::too_many_arguments)]
-fn process_batch(bwt: &Bwt, l2b: &L2b, aux: &[(i64, i64)], m: usize, b: &[(i64, i64)], a: &mut [u64], z: &mut Vec<(u64, u64)>, qlen: i32, u: &[Sai], v: &mut Vec<Anchor>) {
-    for k in 0..m {
-        a[k] = b[k].0 as u64;
+fn process_batch(bwt: &Bwt, l2b: &L2b, aux: &[(i64, i64)], m: usize, b: &[(i64, i64)], a: &mut [u64], z: &mut Vec<(u64, u64)>, qlen: i32, u: &[Sai], v: &mut Vec<Anchor>, sa: &mut Option<&[u64]>) {
+    if let Some(x) = sa {
+        a[..m].copy_from_slice(&x[..m]);
+        *x = &x[m..];
+    } else {
+        for k in 0..m {
+            a[k] = b[k].0 as u64;
+        }
+        bwt.sa_batch(&mut a[..m], z);
     }
-    bwt.sa_batch(&mut a[..m], z);
     for k in 0..m {
         let p = aux[b[k].1 as usize];
         for j in p.0..p.1 {
@@ -209,15 +216,48 @@ fn process_batch(bwt: &Bwt, l2b: &L2b, aux: &[(i64, i64)], m: usize, b: &[(i64, 
     }
 }
 
-/// mb_anchor: seed intervals to anchors (up to max_occ positions per interval, evenly sampled beyond); returns the
-/// seed ratio (1 without methylation).
-pub fn anchor(bwt: &Bwt, l2b: &L2b, u: &mut Vec<Sai>, qlen: i32, max_occ: i32, v: &mut Vec<Anchor>, buf: &mut AnchorBuf) -> f64 {
+/// mb_anchor_rows (apple-speed 03ac5f6): the SA rows mb_anchor_sa looks up for u, in its order, appended to rows.
+/// It sorts and deduplicates u, which mb_anchor_sa then expects. The rows of a whole sub-batch go to one sa_batch
+/// call, whose interleaved LF walks hide more memory latency than the few rows of one read.
+pub fn anchor_rows(u: &mut Vec<Sai>, max_occ: i32, rows: &mut Vec<u64>) {
+    if u.is_empty() {
+        return;
+    }
+    seed_sort_dedup(u);
+    let mut i0 = 0usize;
+    for i in 1..=u.len() {
+        if i == u.len() || u[i].x[0] != u[i0].x[0] || u[i].size != u[i0].size {
+            let q = &u[i0];
+            if q.size <= max_occ as u64 {
+                rows.extend((0..q.size).map(|j| q.x[0] + j));
+            } else {
+                let mut n = 0i32;
+                let mut j = 0i64;
+                while j < q.size as i64 && n < max_occ {
+                    let step = (((q.size as i64 - j) / (max_occ - n) as i64) as i32).max(1);
+                    rows.push((q.x[0] as i64 + j) as u64);
+                    j += step as i64;
+                    n += 1;
+                }
+            }
+            i0 = i;
+        }
+    }
+}
+
+/// mb_anchor_sa: seed intervals to anchors (up to max_occ positions per interval, evenly sampled beyond); returns the
+/// seed ratio (1 without methylation). sa: the values of the rows anchor_rows gave for u (which it has sorted and
+/// deduplicated), or None to look them up here (mb_anchor).
+#[allow(clippy::too_many_arguments)]
+pub fn anchor(bwt: &Bwt, l2b: &L2b, u: &mut Vec<Sai>, qlen: i32, max_occ: i32, mut sa: Option<&[u64]>, v: &mut Vec<Anchor>, buf: &mut AnchorBuf) -> f64 {
     const BATCH: i64 = 20;
     v.clear();
     if u.is_empty() {
         return 1.0;
     }
-    seed_sort_dedup(u);
+    if sa.is_none() {
+        seed_sort_dedup(u);
+    }
     let mut k = 0u64;
     for x in u.iter() {
         k += if x.size < max_occ as u64 { x.size } else { max_occ as u64 };
@@ -241,7 +281,7 @@ pub fn anchor(bwt: &Bwt, l2b: &L2b, u: &mut Vec<Sai>, qlen: i32, max_occ: i32, v
     for i in 0..aux.len() {
         let q = u[aux[i].0 as usize];
         if q.size as i64 + m as i64 > BATCH {
-            process_batch(bwt, l2b, aux, m, &buf.b, &mut buf.a, &mut buf.z, qlen, u, v);
+            process_batch(bwt, l2b, aux, m, &buf.b, &mut buf.a, &mut buf.z, qlen, u, v, &mut sa);
             m = 0;
         }
         if q.size <= max_occ as u64 {
@@ -265,7 +305,7 @@ pub fn anchor(bwt: &Bwt, l2b: &L2b, u: &mut Vec<Sai>, qlen: i32, max_occ: i32, v
         }
         assert!(m <= m_a);
     }
-    process_batch(bwt, l2b, aux, m, &buf.b, &mut buf.a, &mut buf.z, qlen, u, v);
+    process_batch(bwt, l2b, aux, m, &buf.b, &mut buf.a, &mut buf.z, qlen, u, v, &mut sa);
     radix_sort(v.as_mut_slice());
     for q in v.iter_mut() {
         let ctg = &l2b.ctg[(q.sid >> 1) as usize];

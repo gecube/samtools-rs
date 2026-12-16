@@ -581,8 +581,9 @@ pub struct MapBuf {
     pub al: crate::align::AlignBuf,
 }
 
-/// mb_map_sai: one read from its seed intervals (u, consumed) to its hits.
-pub fn map_sai(opt: &Opt, l2b: &L2b, bwt: &crate::bwt::Bwt, qlen: i64, seq0: &[u8], u: &mut Vec<Sai>, b: &mut MapBuf, qname: &[u8]) -> Vec<Hit> {
+/// mb_map_sai_sa: one read from its seed intervals (u, consumed) to its hits; sa as in seed::anchor.
+#[allow(clippy::too_many_arguments)]
+pub fn map_sai(opt: &Opt, l2b: &L2b, bwt: &crate::bwt::Bwt, qlen: i64, seq0: &[u8], u: &mut Vec<Sai>, sa: Option<&[u64]>, b: &mut MapBuf, qname: &[u8]) -> Vec<Hit> {
     const MIN_RECHAIN_LEN: i64 = 1000;
     const MIN_RECHAIN_RATIO: f64 = 0.1;
     let qlen32 = qlen as i32;
@@ -598,7 +599,7 @@ pub fn map_sai(opt: &Opt, l2b: &L2b, bwt: &crate::bwt::Bwt, qlen: i64, seq0: &[u
     let hi_cov = cal_high_cov(u, opt.max_occ, &mut b.hb);
     let is_sr = opt.is_sr(qlen32);
     let chn_pen_gap = (opt.chain_gap_scale as f64 * 0.01 * opt.min_len as f64) as f32;
-    let seed_ratio = anchor(bwt, l2b, u, qlen32, opt.max_occ, &mut b.v, &mut b.ab);
+    let seed_ratio = anchor(bwt, l2b, u, qlen32, opt.max_occ, sa, &mut b.v, &mut b.ab);
     u.clear();
     let mut a = std::mem::take(&mut b.v);
     lchain_dp(l2b, opt.max_gap, opt.max_gap, opt.bw, opt.max_chain_skip, opt.max_chain_iter, opt.min_chain_score, chn_pen_gap, &mut a, &mut b.u, &mut b.cb);

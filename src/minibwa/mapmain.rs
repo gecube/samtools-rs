@@ -64,6 +64,9 @@ struct WorkBuf {
     nt4: Vec<u8>,
     sai: Vec<Vec<Sai>>,
     smem: Vec<crate::bwt::SmemEntry>,
+    rows: Vec<u64>,
+    row_off: Vec<usize>,
+    z: Vec<(u64, u64)>,
 }
 
 /// kt_for: items handed out in order to n threads (the C steals work the same way; results do not depend on it).
@@ -124,11 +127,22 @@ fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
         }
         crate::seed::seed_intv_batch(&idx.bwt, &qs, opt.min_len, opt.max_sub_occ, &mut b.sai[..n], &mut b.smem);
         drop(qs);
+        // the SA rows of all reads looked up at once (apple-speed 03ac5f6)
+        b.rows.clear();
+        b.row_off.clear();
+        for (k, &r) in ids.iter().enumerate() {
+            let oa = opt.adap(seqs[r].seq.len() as i32);
+            b.row_off.push(b.rows.len());
+            crate::seed::anchor_rows(&mut b.sai[k], oa.max_occ, &mut b.rows);
+        }
+        b.row_off.push(b.rows.len());
+        idx.bwt.sa_batch(&mut b.rows, &mut b.z);
         for (k, &r) in ids.iter().enumerate() {
             let t = &seqs[r];
             let oa = opt.adap(t.seq.len() as i32);
             let mut u = std::mem::take(&mut b.sai[k]);
-            let h = map_sai(&oa, &idx.l2b, &idx.bwt, t.seq.len() as i64, &t.seq, &mut u, &mut b.mb, &t.name);
+            let sa = &b.rows[b.row_off[k]..b.row_off[k + 1]];
+            let h = map_sai(&oa, &idx.l2b, &idx.bwt, t.seq.len() as i64, &t.seq, &mut u, Some(sa), &mut b.mb, &t.name);
             u.clear();
             b.sai[k] = u;
             // SAFETY: read r belongs to this sub-batch only.
