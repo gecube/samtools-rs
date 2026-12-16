@@ -308,24 +308,62 @@ pub fn update_extra(r: &mut Hit, qseq: &[u8], tseq: &[u8], mat: &[i8; 25], q: i8
     let (mut toff, mut qoff) = (0usize, 0usize);
     let (mut s, mut max) = (0.0f64, 0.0f64);
     let (qd, ed) = (q as i32 as f64, e as i32 as f64);
+    // the score of a match if the same for A/C/G/T
+    let diag = if mat[0] == mat[6] && mat[0] == mat[12] && mat[0] == mat[18] { mat[0] as i64 } else { 0 };
     let p = r.p.as_mut().unwrap();
     for k in 0..p.cigar.len() {
         let c = p.cigar[k];
         let (op, len) = (c & 0xf, (c >> 4) as usize);
         if op == CIGAR_MATCH {
             let (mut n_ambi, mut n_diff) = (0i32, 0i32);
-            for l in 0..len {
-                let (cq, ct) = (qseq[qoff + l] as usize, tseq[toff + l] as usize);
-                if ct > 3 || cq > 3 {
-                    n_ambi += 1;
-                } else if ct != cq {
-                    n_diff += (mat[ct * 5 + cq] < 0) as i32;
+            let si0 = s as i64;
+            if s < 4503599627370496.0 && si0 as f64 == s {
+                // apple-speed 9a9d154: s is a whole number (always without log_gap): the same sums in integers, and
+                // eight A/C/G/T matches in a row at once when the four matches score the same (s only rises)
+                let (mut si, mut mi) = (si0, 0i64);
+                let (qs, ts) = (&qseq[qoff..qoff + len], &tseq[toff..toff + len]);
+                let mut l = 0;
+                while l < len {
+                    if diag > 0 && l + 8 <= len {
+                        let x = u64::from_ne_bytes(qs[l..l + 8].try_into().unwrap());
+                        let y = u64::from_ne_bytes(ts[l..l + 8].try_into().unwrap());
+                        if x == y && x & 0xfcfcfcfcfcfcfcfc == 0 {
+                            si += 8 * diag;
+                            l += 8;
+                            mi = mi.max(si);
+                            continue;
+                        }
+                    }
+                    let (cq, ct) = (qs[l] as usize, ts[l] as usize);
+                    if ct > 3 || cq > 3 {
+                        n_ambi += 1;
+                    } else if ct != cq {
+                        n_diff += (mat[ct * 5 + cq] < 0) as i32;
+                    }
+                    si += mat[ct * 5 + cq] as i64;
+                    if si < 0 {
+                        si = 0;
+                    } else {
+                        mi = mi.max(si);
+                    }
+                    l += 1;
                 }
-                s += mat[ct * 5 + cq] as f64;
-                if s < 0.0 {
-                    s = 0.0;
-                } else {
-                    max = if max > s { max } else { s };
+                s = si as f64;
+                max = if max > mi as f64 { max } else { mi as f64 };
+            } else {
+                for l in 0..len {
+                    let (cq, ct) = (qseq[qoff + l] as usize, tseq[toff + l] as usize);
+                    if ct > 3 || cq > 3 {
+                        n_ambi += 1;
+                    } else if ct != cq {
+                        n_diff += (mat[ct * 5 + cq] < 0) as i32;
+                    }
+                    s += mat[ct * 5 + cq] as f64;
+                    if s < 0.0 {
+                        s = 0.0;
+                    } else {
+                        max = if max > s { max } else { s };
+                    }
                 }
             }
             r.blen += len as i32 - n_ambi;
