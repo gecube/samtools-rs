@@ -946,8 +946,12 @@ fn mpileup(conf: &Conf, files: &[String], idx_files: Option<&[String]>) -> i32 {
         let (mut rd, mut h) = match crate::view::open_bam_or_cram(fname, 0, cram_ref.as_deref()) {
             Ok(x) => x,
             Err((0, e)) => {
+                // hts_open_format's line: the open printed it already when hts_hopen failed (its errno text comes
+                // back without Rust's "(os error N)")
+                if e.contains(" (os error") {
+                    eprintln!("[E::hts_open_format] Failed to open file \"{fname}\" : {}", e.split(" (os error").next().unwrap_or(""));
+                }
                 let e = e.split(" (os error").next().unwrap_or("");
-                eprintln!("[E::hts_open_format] Failed to open file \"{fname}\" : {e}");
                 eprintln!("[mpileup] failed to open {fname}: {e}");
                 return exit_fail();
             }

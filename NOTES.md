@@ -437,5 +437,7 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   e.g. "CRAM" with a version byte of 0) fails with EFTYPE, "Exec format error" (ENOEXEC: htslib's fallback, as it is
   built on Linux and macOS); uncompressed text of no known format is text_format, whose header read fails without a
   BGZF error. `samtools index -` reads a CRAM from stdin as samtools does (the `-.crai` it writes is identical).
-  collate.rs, fastq.rs and markdup.rs still print "No such file or directory" for any open failure, and plcmd.rs
-  prints its own hts_open_format line after the one the open printed (hts-conformance's cramhdr_* cases fail there).
+  collate, fastq, markdup and fixmate report the errno the open returned; samtools mpileup prints hts_open_format's
+  line itself only for an I/O error (the open printed it otherwise). fastq's "Error writing to FASTx files." after a
+  CRAM read error gives ERANGE, as samtools does with a CRAM input, or the error of syncing stdout when it was
+  open and cannot be synced (a pipe; /dev/null on Linux): EINVAL left by print_error's hts_flush.

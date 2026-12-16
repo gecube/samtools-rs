@@ -575,8 +575,8 @@ pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
     let prg = if o.fasta { "fasta" } else { "fastq" };
     let mut rd = match AlnIn::open_ref(&o.fn_input, o.nthreads, o.reference.as_deref()) {
         Ok(r) => r,
-        Err(_) => {
-            eprintln!("samtools bam2fq: Cannot read file \"{}\": No such file or directory", o.fn_input);
+        Err(e) => {
+            eprintln!("samtools bam2fq: Cannot read file \"{}\": {}", o.fn_input, crate::hts::strerror_text(match &e { crate::samin::OpenErr::Io(e) => e.raw_os_error().unwrap_or(2) }));
             return 1;
         }
     };
@@ -1006,10 +1006,22 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
     }
     if !valid {
         // print_error_errno with the errno samtools has here: ENOENT, left by htslib on the main thread before the
-        // first record; 0 (no reason given) when a multithreaded SAM reader read the records.
+        // first record; 0 (no reason given) when a multithreaded SAM reader read the records; ERANGE for CRAM
+        // (CHECK_RANGE in cram_set_voption refuses one of the options bam2fq sets on the input), unless the
+        // "Failed to read bam record" before it flushed a stdout that cannot be synced: print_error's hts_flush of
+        // samtools' stdout (opened unless -0, -1 and -2 are all given) ends in hflush's fdatasync (fsync on macOS),
+        // whose failure on a pipe (and /dev/null on Linux) is ignored but leaves its errno, EINVAL.
         let sam_mt = matches!(rd, AlnIn::Sam(s) if s.is_mt());
         if sam_mt {
             eprintln!("samtools bam2fq: Error writing to FASTx files.");
+        } else if matches!(rd, AlnIn::Cram(_)) {
+            let mut errno = 34; // ERANGE
+            if o.fnr.iter().any(|f| f.is_none())
+                && let Err(e) = sync_stdout()
+            {
+                errno = e;
+            }
+            crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", errno);
         } else {
             crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", 2);
         }
@@ -1022,6 +1034,23 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
 
 /// removesoftclips: drop soft-clipped bases (and their qualities) and the S operations, merging neighbouring
 /// operations of one kind; with a buffer, the original CIGAR, bases and qualities go to a tag (s0 by default).
+unsafe extern "C" {
+    #[cfg(not(target_os = "macos"))]
+    fn fdatasync(fd: i32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn fsync(fd: i32) -> i32;
+}
+
+/// hfile.c fd_flush on fd 1: fdatasync where the platform has it (Linux), fsync on macOS; Err(errno) on failure.
+fn sync_stdout() -> Result<(), i32> {
+    // SAFETY: syncing fd 1, which stays open for the life of the process; no memory is passed.
+    #[cfg(not(target_os = "macos"))]
+    let r = unsafe { fdatasync(1) };
+    #[cfg(target_os = "macos")]
+    let r = unsafe { fsync(1) };
+    if r < 0 { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) } else { Ok(()) }
+}
+
 pub fn remove_soft_clips(b: &mut Record, clipbuf: Option<&mut Vec<u8>>, tag: Option<[u8; 2]>) -> Result<(), ()> {
     let nc = b.n_cigar as usize;
     if nc == 0 {

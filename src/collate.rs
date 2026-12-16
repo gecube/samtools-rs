@@ -307,7 +307,7 @@ fn bamshuf(
     no_pg: bool,
     reference: Option<&str>,
 ) -> Result<(), ()> {
-    let mut rd = AlnIn::open_ref(fn_in, nthreads, reference).map_err(|_| eprintln!("samtools collate: Cannot open input file \"{fn_in}\": No such file or directory"))?;
+    let mut rd = AlnIn::open_ref(fn_in, nthreads, reference).map_err(|e| eprintln!("samtools collate: Cannot open input file \"{fn_in}\": {}", crate::hts::strerror_text(match &e { crate::samin::OpenErr::Io(e) => e.raw_os_error().unwrap_or(2) })))?;
     if nthreads > 0 {
         rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
     }
