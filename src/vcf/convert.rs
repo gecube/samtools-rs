@@ -471,8 +471,15 @@ fn gvcf_to_vcf(args: &[String], a: &Args, infname: &str) -> i32 {
             let (nend, v) = info_end(h, end_id, &cur);
             if nend == 1 {
                 end1 = v;
-                // END=. (bcf_int32_missing): the C compiler's (*end1)-1 does not wrap, the block is dropped
-                if have_peek && cur.rid == peek.rid && end1 - 1 >= peek.pos {
+                // END=. gives bcf_int32_missing (INT32_MIN), and C's int `(*end1)-1` then overflows: undefined
+                // behaviour. gcc on x86-64 Linux wraps it to INT32_MAX, so the block "overlaps" the next record and
+                // ends at it (one base written); clang on arm64 macOS compares in 64 bits, no overlap, and the
+                // loop below writes nothing for the block.
+                #[cfg(target_os = "linux")]
+                let end1_m1 = (end1 as i32).wrapping_sub(1) as i64;
+                #[cfg(not(target_os = "linux"))]
+                let end1_m1 = end1 - 1;
+                if have_peek && cur.rid == peek.rid && end1_m1 >= peek.pos {
                     if !warned {
                         crate::hts::hts_log_warning(
                             "gvcf_next_line",
