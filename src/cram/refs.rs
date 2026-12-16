@@ -61,6 +61,11 @@ impl Refs {
         self.lock().length(id)
     }
 
+    /// The @SQ UR tag cram_write_SAM_hdr sets on the written header (cram_populate_ref reads that header).
+    pub fn set_ur(&self, id: usize, ur: &[u8]) {
+        self.lock().ur[id] = Some(ur.to_vec());
+    }
+
     /// cram_load_reference(fd, fn) for an explicit reference.
     pub fn set_reference(&self, path: &str) -> Result<(), ()> {
         let mut inner = self.lock();
@@ -151,9 +156,6 @@ impl Inner {
         }
         let f = ur.strip_prefix("file:").unwrap_or(&ur).to_string();
         self.load_fai(names, &f, false)?;
-        if matches!(self.slots[id], Slot::Unknown) {
-            return Err(());
-        }
         Ok(())
     }
 
@@ -176,6 +178,19 @@ impl Inner {
             if self.populate(names, u).is_err() {
                 w("Failed to populate reference \"", "\"");
                 hts_warn!("[W::cram_get_ref] See https://www.htslib.org/doc/reference_seqs.html for further suggestions");
+                return None;
+            }
+            if matches!(self.slots[u], Slot::Unknown) {
+                // The UR file was loaded but lacks the sequence: cram_ref_load opens the entry's file, named by its
+                // M5 (bgzf_open_ref builds a .fai first), and fails quietly after that.
+                if let Some(m5) = &self.m5[u] {
+                    let f = String::from_utf8_lossy(m5).into_owned();
+                    if std::fs::metadata(format!("{f}.fai")).is_err()
+                        && let Err(e) = std::fs::File::open(&f)
+                    {
+                        hts_err!("[E::fai_build3_core] Failed to open the file {f} : {}", super::writer::strerror(&e));
+                    }
+                }
                 return None;
             }
         }

@@ -858,6 +858,8 @@ pub struct Slice {
     /// For each of `blocks`, the tag of a tag block.
     tag_keys: Vec<Option<u32>>,
     pub hdr_block: Option<Blk>,
+    /// The reference built from this slice's reads (embed_ref=2) and the position of its first byte.
+    built: Option<(std::sync::Arc<Vec<u8>>, i64)>,
 }
 
 impl Slice {
@@ -883,6 +885,7 @@ impl Slice {
             blocks: Vec::new(),
             tag_keys: Vec::new(),
             hdr_block: None,
+            built: None,
         }
     }
 
@@ -939,6 +942,19 @@ pub struct EncCtx<'a> {
     pub m5: &'a [Option<Vec<u8>>],
     /// The references whose M5 has been checked (shared by the containers encoding at once).
     pub validated: &'a std::sync::Mutex<Vec<bool>>,
+    /// fd->embed_ref, fd->no_ref and fd->no_ref_counter, which a container's encoding can change (fd->ref_lock).
+    pub fdref: &'a std::sync::Mutex<FdRef>,
+    /// The @SQ LN lengths (ref_id[i]->LN_length).
+    pub ln: &'a [i64],
+}
+
+/// The reference mode of the file (cram_fd): what new containers start with, changed when a reference cannot be had
+/// or built.
+#[derive(Clone, Copy, Debug)]
+pub struct FdRef {
+    pub embed_ref: i32,
+    pub no_ref: i32,
+    pub no_ref_counter: i32,
 }
 
 /// What the block compression of a container needs from the writer, the containers taken in file order: the
@@ -987,6 +1003,8 @@ pub struct Container {
     max_apos: i64,
     ref_id: i32,
     reference: Option<std::sync::Arc<Vec<u8>>>,
+    /// c->ref_start: the position (1-based) of the reference's first byte, 1 unless built from the reads.
+    ref_start: i64,
     ref_end: i64,
     stats: Vec<Stats>,
     tags_used: KHash<usize>,
@@ -1038,6 +1056,7 @@ impl Container {
             max_apos: 0,
             ref_id: 0,
             reference: None,
+            ref_start: 1,
             ref_end: 0,
             stats: (0..DS_END).map(|_| Stats::new()).collect(),
             tags_used: KHash::new(),
@@ -1145,8 +1164,12 @@ fn kputuw(md: &mut Vec<u8>, v: i64) {
 
 struct ReadCtx<'a> {
     no_ref: bool,
+    /// embed_ref == 2: the reference is built from the reads, so the records say which of MD and NM they lack.
+    embed2: bool,
     major: i32,
     reference: Option<&'a [u8]>,
+    /// c->ref_start - 1: the position of the reference's first byte (0 unless it was built from the reads).
+    ref_off: i64,
     ref_end: i64,
     sub: &'a [[u8; 32]; 32],
 }
@@ -1227,6 +1250,11 @@ fn process_one_read(
         md_buf.clear();
     }
     let no_ref = cx.no_ref;
+    let mut cf_tag = 0u8;
+    if cx.embed2 {
+        cf_tag = if has_md { 0 } else { 1 };
+        cf_tag |= if aux_find(b, b"NM") { 0 } else { 2 };
+    }
     let st = &mut c.stats;
     let s = &mut c.slices[sn];
 
@@ -1292,7 +1320,7 @@ fn process_one_read(
                         let rf = reff.unwrap_or(&[]);
                         while l < end {
                             let sp = at(&s.seqs[seq_start..], spos + l);
-                            let rp = at(rf, apos + l);
+                            let rp = at(rf, apos + l - cx.ref_off);
                             if rp == b'N' && sp == b'N' {
                                 verbatim_nm = true;
                                 verbatim_md = true;
@@ -1360,7 +1388,8 @@ fn process_one_read(
                         if apos < cx.ref_end {
                             md_buf.push(b'^');
                             let n = (cx.ref_end - apos).min(cig_len);
-                            md_buf.extend_from_slice(&rf[apos as usize..(apos + n) as usize]);
+                            let o = (apos - cx.ref_off) as usize;
+                            md_buf.extend_from_slice(&rf[o..o + n as usize]);
                         }
                     }
                     nm += cig_len as i32;
@@ -1468,7 +1497,7 @@ fn process_one_read(
     }
 
     // cram_encode_aux
-    let brg = encode_aux(ec, b, c, &mut cr, verbatim_nm, verbatim_md, nm, if has_md { Some(md_buf.as_slice()) } else { None }, no_ref)?;
+    let brg = encode_aux(ec, b, c, &mut cr, verbatim_nm, verbatim_md, nm, if has_md { Some(md_buf.as_slice()) } else { None }, cf_tag, no_ref)?;
     let st = &mut c.stats;
     let s = &mut c.slices[sn];
     cr.rg = brg.unwrap_or(-1);
@@ -1610,9 +1639,20 @@ fn encode_aux(
     verbatim_md: bool,
     nm: i32,
     md: Option<&[u8]>,
+    cf_tag: u8,
     no_ref: bool,
 ) -> Result<Option<i32>, ()> {
-    let aux_all = &b.data[b.aux_off()..];
+    // cF:i, the extra CRAM flags of an auto-generated reference: a copy of the tags with cFC<flags> appended
+    let with_cf;
+    let aux_all = if cf_tag != 0 && ec.major < 4 {
+        let mut v = Vec::with_capacity(b.data.len() - b.aux_off() + 4);
+        v.extend_from_slice(&b.data[b.aux_off()..]);
+        v.extend_from_slice(&[b'c', b'F', b'C', cf_tag]);
+        with_cf = v;
+        &with_cf[..]
+    } else {
+        &b.data[b.aux_off()..]
+    };
     let aux_size = aux_all.len();
     let td_start = c.td_blk.len();
     let mut brg = None;
@@ -1998,33 +2038,92 @@ impl Container {
     /// and the compression header. Err after htslib's messages (reference not found or not matching its M5).
     pub fn encode_records(&mut self, ec: &mut EncCtx) -> Result<(), ()> {
         let version = ec.major << 8 | ec.minor;
-        let embed_ref = self.embed_ref;
-        let mut no_ref = self.no_ref != 0;
+        let bams = std::mem::take(&mut self.bams);
+        if bams.is_empty() {
+            return Err(());
+        }
+        // Don't try embed ref if we repeatedly fail
+        {
+            let mut fd = ec.fdref.lock().unwrap_or_else(|e| e.into_inner());
+            let failed_embed = fd.no_ref_counter >= 5;
+            if !failed_embed && self.embed_ref == -2 && self.ref_id >= 0 {
+                hts_warn!("[W::cram_encode_container] Retrying embed_ref=2 mode for #{}/5", fd.no_ref_counter);
+                fd.no_ref = 0;
+                self.no_ref = 0;
+                fd.embed_ref = 2;
+                self.embed_ref = 2;
+            } else if failed_embed && self.embed_ref == -2 {
+                hts_warn!("[W::cram_encode_container] Keeping non-ref mode from now on");
+                fd.embed_ref = 0;
+                self.embed_ref = 0;
+            }
+        }
+        let sub = sub_matrix();
+        let nslices = self.curr_slice as usize;
+        let mut md_buf = Vec::new();
+        let mut embed_ref;
+        let mut no_ref;
+        'restart: loop {
+        embed_ref = self.embed_ref;
+        no_ref = self.no_ref != 0;
         if !no_ref {
-            let b0 = self.bams[0].tid;
+            let b0 = bams[0].tid;
+            let mut auto_ref = embed_ref > 1;
             if embed_ref <= 1 {
                 let r = if b0 == -1 { None } else { ec.refs.get(b0) };
                 if r.is_none() && b0 >= 0 {
-                    // the auto-generated reference (embed_ref=2) is not ported
-                    hts_err!("[E::cram_encode_container] Failed to load reference #{b0}");
-                    return Err(());
+                    if !self.pos_sorted {
+                        hts_warn!("[W::cram_encode_container] Failed to load reference #{b0}");
+                        hts_warn!("[W::cram_encode_container] Switching to non-ref mode");
+                        let mut fd = ec.fdref.lock().unwrap_or_else(|e| e.into_inner());
+                        self.embed_ref = 0;
+                        fd.embed_ref = 0;
+                        self.no_ref = 1;
+                        fd.no_ref = 1;
+                        continue 'restart;
+                    }
+                    if self.multi_seq || embed_ref == 0 {
+                        hts_err!("[E::cram_encode_container] Failed to load reference #{b0}");
+                        return Err(());
+                    }
+                    hts_warn!("[W::cram_encode_container] Failed to load reference #{b0}");
+                    hts_warn!("[W::cram_encode_container] Enabling embed_ref=2 mode to auto-generate reference");
+                    if embed_ref <= 0 {
+                        hts_warn!("[W::cram_encode_container] NOTE: the CRAM file will be bigger than using an external reference");
+                    }
+                    let mut fd = ec.fdref.lock().unwrap_or_else(|e| e.into_inner());
+                    embed_ref = 2;
+                    self.embed_ref = 2;
+                    fd.embed_ref = 2;
+                    auto_ref = true;
+                } else {
+                    if r.is_some() {
+                        validate_md5(ec, self.ref_seq_id)?;
+                    }
+                    self.ref_id = b0;
+                    if b0 >= 0 {
+                        self.ref_seq_id = b0;
+                        self.ref_start = 1;
+                        self.ref_end = r.as_ref().map(|v| v.len() as i64).unwrap_or(0);
+                        self.reference = r;
+                    }
                 }
-                if r.is_some() {
-                    validate_md5(ec, self.ref_seq_id)?;
-                }
+            }
+            if auto_ref {
+                // Auto-embed ref: built slice by slice below
                 self.ref_id = b0;
                 if b0 >= 0 {
-                    self.ref_seq_id = b0;
-                    self.ref_end = r.as_ref().map(|v| v.len() as i64).unwrap_or(0);
-                    self.reference = r;
+                    self.reference = None;
+                } else {
+                    // unmapped data: no reference to build
+                    embed_ref = 0;
+                    no_ref = true;
+                    self.no_ref = 1;
                 }
-            } else {
-                hts_err!("[E::cram_encode_container] embed_ref=2 is not supported by this port");
-                return Err(());
             }
             self.ref_seq_id = self.ref_id;
         } else {
-            self.ref_id = self.bams[0].tid;
+            self.ref_id = bams[0].tid;
             self.ref_seq_id = self.ref_id;
         }
         if !no_ref && let Some(used) = &self.refs_used {
@@ -2041,14 +2140,45 @@ impl Container {
             }
         }
 
-        let sub = sub_matrix();
-        let bams = std::mem::take(&mut self.bams);
         let mut r1 = 0usize;
-        let mut md_buf = Vec::new();
         let mut cur_ref: Option<std::sync::Arc<Vec<u8>>> = self.reference.clone();
+        let mut cur_off = self.ref_start - 1;
         let mut cur_end = self.ref_end;
-        let nslices = self.curr_slice as usize;
         for sn in 0..nslices {
+            if embed_ref == 2 {
+                let nrec = (self.slices[sn].num_records as usize).min(self.curr_c_rec as usize - r1);
+                let g = if self.ref_id < 0 { None } else { super::genref::generate(&bams[r1..r1 + nrec]) };
+                let Some(g) = g else {
+                    if sn > 0 {
+                        hts_err!("[E::cram_encode_container] Failed to build reference, switching to non-ref mode");
+                        return Err(());
+                    }
+                    hts_warn!("[W::cram_encode_container] Failed to build reference, switching to non-ref mode");
+                    let mut fd = ec.fdref.lock().unwrap_or_else(|e| e.into_inner());
+                    self.embed_ref = -2;
+                    fd.embed_ref = -2;
+                    self.no_ref = 1;
+                    fd.no_ref = 1;
+                    fd.no_ref_counter += 1;
+                    continue 'restart;
+                };
+                {
+                    let mut fd = ec.fdref.lock().unwrap_or_else(|e| e.into_inner());
+                    fd.no_ref_counter -= (fd.no_ref_counter > 0) as i32;
+                }
+                let r = std::sync::Arc::new(g.seq);
+                self.ref_start = g.start;
+                self.ref_end = g.end;
+                let rlen = ec.ln.get(self.ref_id as usize).copied().unwrap_or(0).max(ec.refs.length(self.ref_id));
+                if self.ref_end > rlen && rlen != 0 {
+                    self.ref_end = rlen;
+                }
+                self.slices[sn].built = Some((r.clone(), g.start));
+                self.reference = Some(r.clone());
+                cur_ref = Some(r);
+                cur_off = self.ref_start - 1;
+                cur_end = self.ref_end;
+            }
             let mut first_base = i64::MAX;
             let mut last_base = i64::MIN;
             let r1_start = r1;
@@ -2063,10 +2193,19 @@ impl Container {
                     };
                     validate_md5(ec, b.tid)?;
                     self.ref_seq_id = b.tid;
+                    cur_off = 0;
                     cur_end = r.len() as i64;
                     cur_ref = Some(r);
                 }
-                let rc = ReadCtx { no_ref, major: ec.major, reference: cur_ref.as_ref().map(|v| v.as_slice()), ref_end: cur_end, sub: &sub };
+                let rc = ReadCtx {
+                    no_ref,
+                    embed2: embed_ref == 2,
+                    major: ec.major,
+                    reference: cur_ref.as_ref().map(|v| v.as_slice()),
+                    ref_off: cur_off,
+                    ref_end: cur_end,
+                    sub: &sub,
+                };
                 process_one_read(&rc, ec, self, sn, b, r2 as i32, &mut md_buf)?;
                 let cr = self.slices[sn].crecs.last().unwrap();
                 if first_base > cr.apos {
@@ -2115,6 +2254,8 @@ impl Container {
                 }
             }
         }
+        break;
+        }
         self.bams = bams;
 
         self.stats[DS_RI].encoding();
@@ -2130,9 +2271,12 @@ impl Container {
         let no_ref = self.no_ref != 0;
         for s in self.slices.iter_mut().take(nslices) {
             if s.ref_seq_id >= 0 && !self.multi_seq && !no_ref {
-                let r = self.reference.as_ref().unwrap();
+                let (r, start) = match &s.built {
+                    Some((r, start)) => (r, *start),
+                    None => (self.reference.as_ref().unwrap(), 1),
+                };
                 // a slice past the end of a reference shorter than its @SQ LN has span 0 (C hashes nothing)
-                let st = (s.ref_seq_start - 1) as usize;
+                let st = (s.ref_seq_start - start) as usize;
                 let span = s.ref_seq_span as usize;
                 s.md5 = super::md5::md5(if span == 0 { &[] } else { &r[st..st + span] });
             } else {
@@ -2319,8 +2463,11 @@ impl Container {
         core.uplen();
         if embed_ref {
             let mut b = Blk::new(EXTERNAL, DS_REF as i32);
-            let r = reference.as_ref().unwrap();
-            let st = (s.ref_seq_start - 1) as usize;
+            let (r, start) = match &s.built {
+                Some((r, start)) => (r, *start),
+                None => (reference.as_ref().unwrap(), 1),
+            };
+            let st = (s.ref_seq_start - start) as usize;
             // span 0 (past the end of a short reference): an empty block, as BLOCK_APPEND of nothing
             b.data = if s.ref_seq_span > 0 { r[st..st + s.ref_seq_span as usize].to_vec() } else { Vec::new() };
             b.uplen();

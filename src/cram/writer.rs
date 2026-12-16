@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use super::encode::{self, Blk, CompCtx, CompOpts, Container, EncCtx, Metrics, DS_END, FILE_HEADER};
+use super::encode::{self, Blk, CompCtx, CompOpts, Container, EncCtx, FdRef, Metrics, DS_END, FILE_HEADER};
 use super::index::GzWriter;
 use super::refs::Refs;
 use crate::bam::{Header, Record};
@@ -118,9 +118,6 @@ impl CramOpts {
                 }
                 b"embed_ref" => {
                     o.embed_ref = int();
-                    if o.embed_ref == 2 {
-                        return unsupported(k, v);
-                    }
                 }
                 b"no_ref" => o.no_ref = int(),
                 b"seqs_per_slice" => o.set_seqs_per_slice(int()),
@@ -182,10 +179,21 @@ struct Shared {
     rg: HashMap<Vec<u8>, i32>,
     m5: Vec<Option<Vec<u8>>>,
     validated: Mutex<Vec<bool>>,
+    /// fd->embed_ref, fd->no_ref, fd->no_ref_counter (fd->ref_lock): new containers take them, encoding changes them.
+    fdref: Mutex<FdRef>,
+    /// @SQ LN of each reference.
+    ln: Vec<i64>,
 }
 
 impl Shared {
-    fn new(o: &CramOpts, refs: Refs, rg: HashMap<Vec<u8>, i32>, m5: Vec<Option<Vec<u8>>>, validated: Vec<bool>) -> Shared {
+    fn new(
+        o: &CramOpts,
+        refs: Refs,
+        rg: HashMap<Vec<u8>, i32>,
+        m5: Vec<Option<Vec<u8>>>,
+        validated: Vec<bool>,
+        ln: Vec<i64>,
+    ) -> Shared {
         Shared {
             major: o.major,
             minor: o.minor,
@@ -193,7 +201,13 @@ impl Shared {
             rg,
             m5,
             validated: Mutex::new(validated),
+            fdref: Mutex::new(FdRef { embed_ref: o.embed_ref, no_ref: o.no_ref, no_ref_counter: 0 }),
+            ln,
         }
+    }
+
+    fn fd(&self) -> std::sync::MutexGuard<'_, FdRef> {
+        self.fdref.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// cram_encode_container up to the compression.
@@ -205,6 +219,8 @@ impl Shared {
             rg_names: &self.rg,
             m5: &self.m5,
             validated: &self.validated,
+            fdref: &self.fdref,
+            ln: &self.ln,
         };
         c.encode_records(&mut ec)
     }
@@ -470,7 +486,7 @@ impl CramWriter {
         CramWriter {
             file_id,
             multi_seq_user: o.multi_seq,
-            shared: Arc::new(Shared::new(&o, Refs::new(Vec::new(), Vec::new(), Vec::new()), HashMap::new(), Vec::new(), Vec::new())),
+            shared: Arc::new(Shared::new(&o, Refs::new(Vec::new(), Vec::new(), Vec::new()), HashMap::new(), Vec::new(), Vec::new(), Vec::new())),
             o,
             ref_fn: None,
             sink: Some(Box::new(sink)),
@@ -630,10 +646,12 @@ impl CramWriter {
                 if let Some(f) = &self.ref_fn {
                     let p = full_path(f);
                     h.hrecs.as_mut().unwrap().vupdate(line, &[(b"UR", p.as_bytes())]);
+                    refs.set_ur(i, p.as_bytes());
                 }
             }
         }
-        self.shared = Arc::new(Shared::new(&self.o, refs, rg, m5, validated));
+        let ln = (0..nref).map(|i| h.hrecs.as_ref().unwrap().refs[i].len).collect();
+        self.shared = Arc::new(Shared::new(&self.o, refs, rg, m5, validated, ln));
         let text = h.hrecs.as_ref().unwrap().rebuild_text();
 
         // the header block, gzip-compressed for CRAM 3
@@ -676,8 +694,9 @@ impl CramWriter {
         if self.ctr.is_none() {
             let mut c = Container::new(self.o.seqs_per_slice, self.o.slices_per_container);
             c.record_counter = self.record_counter;
-            c.no_ref = self.o.no_ref;
-            c.embed_ref = self.o.embed_ref;
+            let fd = *self.shared.fd();
+            c.no_ref = fd.no_ref;
+            c.embed_ref = fd.embed_ref;
             self.ctr = Some(c);
         }
         let embed_ref = self.ctr.as_ref().unwrap().embed_ref;
@@ -738,12 +757,13 @@ impl CramWriter {
                 let c = self.ctr.as_mut().unwrap();
                 c.multi_seq = true;
                 c.pos_sorted = false;
-                if self.o.embed_ref > 0 && c.curr_rec == 0 && c.curr_slice == 0 {
+                let mut fd = self.shared.fd();
+                if fd.embed_ref > 0 && c.curr_rec == 0 && c.curr_slice == 0 {
                     hts_warn!("[W::cram_put_bam_seq] Changing from embed_ref to no_ref mode");
                     c.embed_ref = 0;
-                    self.o.embed_ref = 0;
+                    fd.embed_ref = 0;
                     c.no_ref = 1;
-                    self.o.no_ref = 1;
+                    fd.no_ref = 1;
                 }
                 if c.refs_used.is_none() {
                     c.refs_used = Some(vec![0; nref]);
@@ -819,8 +839,9 @@ impl CramWriter {
             let c = self.ctr.take().unwrap();
             self.flush_container(c)?;
             let mut c = Container::new(self.o.seqs_per_slice, self.o.slices_per_container);
-            c.no_ref = self.o.no_ref;
-            c.embed_ref = self.o.embed_ref;
+            let fd = *self.shared.fd();
+            c.no_ref = fd.no_ref;
+            c.embed_ref = fd.embed_ref;
             c.record_counter = self.record_counter;
             c.curr_ref = b.tid;
             self.ctr = Some(c);

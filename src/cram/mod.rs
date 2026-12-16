@@ -15,6 +15,7 @@ pub mod bz2;
 pub mod codec;
 pub mod encode;
 pub mod fqzcomp;
+pub mod genref;
 pub mod index;
 pub mod io;
 pub mod md5;
