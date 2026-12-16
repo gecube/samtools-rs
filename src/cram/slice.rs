@@ -293,7 +293,14 @@ pub fn decode_comp_hdr(b: &mut Block, major: u8) -> Option<CompHdr> {
             }
             None => {
                 if &key != b"TM" && &key != b"TV" {
-                    hts_warn!("[W::cram_decode_compression_header] Unrecognised key: {}{}", key[0] as char, key[1] as char);
+                    // "%.2s": the key's raw bytes, up to a NUL.
+                    if crate::hts::log_enabled(3) {
+                        let n = key.iter().position(|&c| c == 0).unwrap_or(2);
+                        let mut m = b"[W::cram_decode_compression_header] Unrecognised key: ".to_vec();
+                        m.extend_from_slice(&key[..n]);
+                        m.push(b'\n');
+                        let _ = std::io::Write::write_all(&mut std::io::stderr(), &m);
+                    }
                 }
             }
         }
