@@ -358,6 +358,12 @@ impl Bgzf {
         b
     }
 
+    /// Decompressing on the calling thread, a damaged block failing silently as with htslib's multithreaded
+    /// reader (sort reads its temporary files in batches on a pool of threads, as samtools reads them on its pool).
+    pub fn new_pooled(src: Src) -> Self {
+        Self::with_report(src, 0, false)
+    }
+
     fn with_report(mut src: Src, threads: usize, st: bool) -> Self {
         let src_pos = src.pos.clone();
         let src_tail = src.tail.clone();

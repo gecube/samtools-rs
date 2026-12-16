@@ -236,10 +236,7 @@ fn coord_key(b: &Record) -> u128 {
 /// The order bam_merge_simple writes in-memory runs (coordinate order) in, as merge_sources' heap gives it: the
 /// keys taken once per run (on threads), so the heap compares numbers, not records.
 fn merged_order(mem: &[Record], runs: &[Vec<u32>]) -> Vec<u32> {
-    let keys: Vec<Vec<u128>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = runs.iter().map(|r| sc.spawn(move || r.iter().map(|&i| coord_key(&mem[i as usize])).collect::<Vec<u128>>())).collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+    let keys = run_keys(mem, runs);
     let mut pos = vec![0usize; runs.len()];
     let less = |a: usize, b: usize, pos: &[usize]| (keys[a][pos[a]], a) < (keys[b][pos[b]], b);
     let sift_down = |heap: &mut Vec<usize>, mut i: usize, pos: &[usize]| {
@@ -295,19 +292,35 @@ fn write_ordered(
     has_each: bool,
     each: &mut dyn FnMut(&Header, &Record) -> Result<(), ()>,
 ) -> Result<(), String> {
+    write_each(h, order.len(), &|k| &mem[order[k] as usize], threads, sink, has_each, each, &mut Vec::new())
+}
+
+/// write_ordered for the records `get(0..n)`, encoded into `bufs` (kept for the next call).
+#[allow(clippy::too_many_arguments)]
+fn write_each<'a, G: Fn(usize) -> &'a Record + Sync>(
+    h: &Header,
+    n: usize,
+    get: &G,
+    threads: usize,
+    sink: &mut Sink,
+    has_each: bool,
+    each: &mut dyn FnMut(&Header, &Record) -> Result<(), ()>,
+    bufs: &mut Vec<Vec<u8>>,
+) -> Result<(), String> {
     if threads < 2 || !matches!(sink, Sink::Bam(..)) {
-        for &i in order {
-            let b = &mem[i as usize];
+        for k in 0..n {
+            let b = get(k);
             sink.write(h, b).and_then(|_| each(h, b)).map_err(|_| "write".to_string())?;
         }
         return Ok(());
     }
     // Parts of PART records, one per thread.
     const PART: usize = 8192;
-    let mut bufs: Vec<Vec<u8>> = (0..threads).map(|_| Vec::new()).collect();
+    let part = PART.min(n.div_ceil(threads).max(1));
+    bufs.resize_with(threads, Vec::new);
     let mut at = 0;
-    while at < order.len() {
-        let cuts: Vec<usize> = (0..=threads).map(|k| (at + k * PART).min(order.len())).collect();
+    while at < n {
+        let cuts: Vec<usize> = (0..=threads).map(|k| (at + k * part).min(n)).collect();
         let j = cuts[threads];
         let parts = threads;
         let ok = std::thread::scope(|sc| {
@@ -315,11 +328,11 @@ fn write_ordered(
                 .iter_mut()
                 .enumerate()
                 .map(|(k, buf)| {
-                    let idx = &order[cuts[k]..cuts[k + 1]];
+                    let (from, to) = (cuts[k], cuts[k + 1]);
                     sc.spawn(move || {
                         buf.clear();
-                        idx.iter().all(|&i| {
-                            let b = &mem[i as usize];
+                        (from..to).all(|i| {
+                            let b = get(i);
                             b.bam_writable() && b.write_bam(buf).is_ok()
                         })
                     })
@@ -328,8 +341,8 @@ fn write_ordered(
             hs.into_iter().all(|h| h.join().unwrap())
         });
         if !ok {
-            for &i in &order[at..j] {
-                let b = &mem[i as usize];
+            for i in at..j {
+                let b = get(i);
                 sink.write(h, b).and_then(|_| each(h, b)).map_err(|_| "write".to_string())?;
             }
         } else {
@@ -340,8 +353,8 @@ fn write_ordered(
                     continue;
                 }
                 let mut end = 0;
-                for &i in &order[cuts[k]..cuts[k + 1]] {
-                    let b = &mem[i as usize];
+                for i in cuts[k]..cuts[k + 1] {
+                    let b = get(i);
                     sink.note(b);
                     let buf = &bufs[k];
                     end += 4 + u32::from_le_bytes([buf[end], buf[end + 1], buf[end + 2], buf[end + 3]]) as usize;
@@ -774,6 +787,8 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 if srcs.is_empty() && order == Order::Coordinate && n_threads > 1 {
                     let ord = merged_order(&chunk, &runs);
                     write_ordered(&h, &chunk, &ord, n_threads, &mut sink, false, &mut |_, _| Ok(()))
+                } else if threads_io > 0 {
+                    merge_sources_mt(order, &h, &srcs, &chunk, &runs, threads_io, &mut sink, false, &mut |_, _| Ok(()))
                 } else {
                     merge_sources(order, &h, &srcs, &chunk, &runs, threads_io, &mut |hh, b| sink.write(hh, b))
                 }
@@ -858,6 +873,12 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     } else if tmp.files.is_empty() && order == Order::Coordinate && n_threads > 1 {
         let ord = merged_order(&chunk, &runs);
         write_ordered(&h, &chunk, &ord, n_threads, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
+            Some(c) => c.push(hh, b),
+            None => Ok(()),
+        })
+    } else if threads_io > 0 {
+        let srcs = tmp.files.clone();
+        merge_sources_mt(order, &h, &srcs, &chunk, &runs, threads_io, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
             Some(c) => c.push(hh, b),
             None => Ok(()),
         })
@@ -1010,6 +1031,280 @@ fn merge_sources(
         }
     }
     Ok(())
+}
+
+/// A temporary file's next records, read and decompressed on the pool (`read_batch`).
+struct FileBatch {
+    i: usize,
+    /// The file's reader, handed back for its next batch while there is more to read.
+    rd: Option<Bgzf>,
+    recs: Vec<Record>,
+    /// coord_key of each record (coordinate order only).
+    keys: Vec<u128>,
+    /// The batch ends at the end of the file.
+    end: bool,
+    /// The batch ends at a record that could not be read.
+    err: bool,
+}
+
+const BATCH_RECS: usize = 2048;
+const BATCH_BYTES: usize = 1 << 19;
+
+/// sam_read1 on a temporary file until a batch is full, the file ends or a read fails.
+/// Records written already, kept for read_batch to read into (their buffers reused).
+type Spare = std::sync::Arc<std::sync::Mutex<Vec<Record>>>;
+const SPARE_MAX: usize = 1 << 16;
+
+fn read_batch(mut rd: Bgzf, i: usize, n_targets: i32, coord: bool, spare: &Spare) -> FileBatch {
+    let mut f = FileBatch { i, rd: None, recs: Vec::with_capacity(BATCH_RECS), keys: Vec::new(), end: false, err: false };
+    if coord {
+        f.keys.reserve(BATCH_RECS);
+    }
+    let mut old = {
+        let mut sp = spare.lock().unwrap_or_else(|e| e.into_inner());
+        let n = sp.len();
+        sp.split_off(n.saturating_sub(BATCH_RECS))
+    };
+    let mut bytes = 0;
+    while f.recs.len() < BATCH_RECS && bytes < BATCH_BYTES {
+        let mut b = old.pop().unwrap_or_default();
+        match b.read(&mut rd) {
+            Ok(true) if b.tid < n_targets && b.tid >= -1 && b.mtid < n_targets && b.mtid >= -1 => {}
+            Ok(false) => {
+                f.end = true;
+                break;
+            }
+            _ => {
+                f.err = true;
+                break;
+            }
+        }
+        bytes += 36 + b.data.len();
+        if coord {
+            f.keys.push(coord_key(&b));
+        }
+        f.recs.push(b);
+    }
+    if !f.end && !f.err {
+        f.rd = Some(rd);
+    }
+    f
+}
+
+/// A merged record on its way to the output: from a temporary file, or an in-memory record by index.
+enum Item {
+    Own(Record),
+    Mem(u32),
+}
+
+/// The sources' current records, as merge_sources_mt's heap compares them.
+struct Heads<'a> {
+    order: Order,
+    mem: &'a [Record],
+    runs: &'a [Vec<u32>],
+    /// coord_key of the in-memory runs' records (coordinate order only).
+    mkeys: Vec<Vec<u128>>,
+    pos: Vec<usize>,
+    cur: Vec<FileBatch>,
+    at: Vec<usize>,
+}
+
+impl Heads<'_> {
+    #[inline]
+    fn rec(&self, i: usize) -> &Record {
+        let nf = self.cur.len();
+        if i < nf { &self.cur[i].recs[self.at[i]] } else { &self.mem[self.runs[i - nf][self.pos[i - nf]] as usize] }
+    }
+
+    #[inline]
+    fn less(&self, a: usize, b: usize) -> bool {
+        if self.order == Order::Coordinate {
+            let nf = self.cur.len();
+            let key = |i: usize| if i < nf { self.cur[i].keys[self.at[i]] } else { self.mkeys[i - nf][self.pos[i - nf]] };
+            (key(a), a) < (key(b), b)
+        } else {
+            heap_cmp(self.order, self.rec(a), self.rec(b)).then(a.cmp(&b)) == Ordering::Less
+        }
+    }
+
+    fn sift_down(&self, heap: &mut [usize], mut i: usize) {
+        let n = heap.len();
+        loop {
+            let l = 2 * i + 1;
+            if l >= n {
+                break;
+            }
+            let mut m = l;
+            if l + 1 < n && self.less(heap[l + 1], heap[l]) {
+                m = l + 1;
+            }
+            if self.less(heap[m], heap[i]) {
+                heap.swap(m, i);
+                i = m;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// coord_key of every record of the in-memory runs, a run per thread.
+fn run_keys(mem: &[Record], runs: &[Vec<u32>]) -> Vec<Vec<u128>> {
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = runs.iter().map(|r| sc.spawn(move || r.iter().map(|&i| coord_key(&mem[i as usize])).collect::<Vec<u128>>())).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// merge_sources with `threads` threads (bam_merge_simple with its thread pool): the temporary files read and
+/// decompressed in batches on a pool, the heap on this thread, and the merged records written to `sink` on a thread
+/// of their own as write_ordered writes them (encoded on threads, the blocks cut from those bytes as before). The
+/// same records in the same order, and the same errors after the same records.
+#[allow(clippy::too_many_arguments)]
+fn merge_sources_mt(
+    order: Order,
+    h: &Header,
+    files: &[String],
+    mem: &[Record],
+    runs: &[Vec<u32>],
+    threads: usize,
+    sink: &mut Sink,
+    has_each: bool,
+    each: &mut (dyn FnMut(&Header, &Record) -> Result<(), ()> + Send),
+) -> Result<(), String> {
+    let nf = files.len();
+    let ns = nf + runs.len();
+    let coord = order == Order::Coordinate;
+    let nt = h.n_targets();
+    let spare: Spare = Default::default();
+    let sp = spare.clone();
+    let mut pool: crate::tpool::Pool<(Bgzf, usize), FileBatch> =
+        crate::tpool::Pool::new(threads, move |(rd, i)| read_batch(rd, i, nt, coord, &sp));
+    for (i, f) in files.iter().enumerate() {
+        let src = open_src(f).map_err(|e| format!("fail to open \"{f}\": {e}"))?;
+        let mut rd = Bgzf::new_pooled(src);
+        Header::read(&mut rd).map_err(|_| format!("failed to read header from \"{f}\""))?;
+        pool.dispatch((rd, i));
+    }
+    let mut hd = Heads {
+        order,
+        mem,
+        runs,
+        mkeys: if coord { run_keys(mem, runs) } else { Vec::new() },
+        pos: vec![0; runs.len()],
+        cur: Vec::with_capacity(nf),
+        at: vec![0; nf],
+    };
+    for i in 0..nf {
+        let b = pool.next_result_wait().unwrap();
+        if b.recs.is_empty() && b.err {
+            return Err(format!("failed to read first record from \"{}\"", files[i]));
+        }
+        hd.cur.push(b);
+    }
+    // A file's next batch: arrived (`next`) or on the pool; one at a time, asked for when its batch before is taken.
+    let mut next: Vec<Option<FileBatch>> = (0..nf).map(|_| None).collect();
+    for i in 0..nf {
+        if let Some(rd) = hd.cur[i].rd.take() {
+            pool.dispatch((rd, i));
+        }
+    }
+    let mut heap: Vec<usize> =
+        (0..ns).filter(|&i| if i < nf { !hd.cur[i].recs.is_empty() } else { !runs[i - nf].is_empty() }).collect();
+    for i in (0..heap.len() / 2).rev() {
+        hd.sift_down(&mut heap, i);
+    }
+    let out_len = 4096 * threads.max(1);
+    std::thread::scope(|sc| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Item>>(1);
+        let (btx, brx) = std::sync::mpsc::channel::<Vec<Item>>();
+        let w = sc.spawn(move || -> Result<(), String> {
+            let mut bufs = Vec::new();
+            for mut batch in rx {
+                let get = |k: usize| match &batch[k] {
+                    Item::Own(r) => r,
+                    Item::Mem(i) => &mem[*i as usize],
+                };
+                write_each(h, batch.len(), &get, threads, sink, has_each, each, &mut bufs)?;
+                let mut sp = spare.lock().unwrap_or_else(|e| e.into_inner());
+                for it in batch.drain(..) {
+                    if let Item::Own(r) = it
+                        && sp.len() < SPARE_MAX
+                    {
+                        sp.push(r);
+                    }
+                }
+                drop(sp);
+                let _ = btx.send(batch);
+            }
+            Ok(())
+        });
+        let mut out: Vec<Item> = Vec::with_capacity(out_len);
+        let send = |out: &mut Vec<Item>| -> Result<(), String> {
+            let fresh = brx.try_recv().unwrap_or_else(|_| Vec::with_capacity(out_len));
+            tx.send(std::mem::replace(out, fresh)).map_err(|_| "write".to_string())
+        };
+        let r = (|| -> Result<(), String> {
+            while let Some(&top) = heap.first() {
+                let more = if top < nf {
+                    let r = std::mem::take(&mut hd.cur[top].recs[hd.at[top]]);
+                    out.push(Item::Own(r));
+                    hd.at[top] += 1;
+                    loop {
+                        let c = &hd.cur[top];
+                        if hd.at[top] < c.recs.len() {
+                            break true;
+                        }
+                        if c.err {
+                            // As sam_read1 after the record before: what is merged so far is written first.
+                            send(&mut out)?;
+                            return Err(format!("Error reading \"{}\"", files[top]));
+                        }
+                        if c.end {
+                            break false;
+                        }
+                        while next[top].is_none() {
+                            let b = pool.next_result_wait().unwrap();
+                            let j = b.i;
+                            next[j] = Some(b);
+                        }
+                        let mut b = next[top].take().unwrap();
+                        if let Some(rd) = b.rd.take() {
+                            pool.dispatch((rd, top));
+                        }
+                        hd.cur[top] = b;
+                        hd.at[top] = 0;
+                    }
+                } else {
+                    let j = top - nf;
+                    out.push(Item::Mem(runs[j][hd.pos[j]]));
+                    hd.pos[j] += 1;
+                    hd.pos[j] < runs[j].len()
+                };
+                if out.len() >= out_len {
+                    send(&mut out)?;
+                }
+                if !more {
+                    let last = heap.pop().unwrap();
+                    if !heap.is_empty() {
+                        heap[0] = last;
+                    }
+                }
+                if !heap.is_empty() {
+                    hd.sift_down(&mut heap, 0);
+                }
+            }
+            if !out.is_empty() {
+                send(&mut out)?;
+            }
+            Ok(())
+        })();
+        drop(tx);
+        match w.join().unwrap() {
+            Err(e) => Err(e),
+            Ok(()) => r,
+        }
+    })
 }
 
 // ---------------------------------------------------------------- merge
