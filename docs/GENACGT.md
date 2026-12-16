@@ -128,6 +128,31 @@ The pipeline's time is mostly fastq's gzip compression at level 6 (one thread in
 Without `-@` samtools loads only the part of the reference a slice covers; the port, like samtools with threads,
 loads whole sequences, hence its memory there.
 
+## Unpacking in parts in one read (`fastq-parts`, a prototype)
+
+GenACGT unpacks a BAM or CRAM in N parts with N chains, each reading and decoding the whole file:
+`view -u -@ 2 -e '<pair key> in [edges[i], edges[i+1])' [-T REF] in | collate -u -O -@ 2 -n 64 - collate<i> |
+fastq -n -F 0x900 -@ 2 -c 1 -1 part<i>_R1.fastq.gz -2 part<i>_R2.fastq.gz -0 /dev/null -s part<i>_single.fastq.gz -`
+(pair key `((pos < mpos) * pos + (pos >= mpos) * mpos) % 100`, edges `Pipelines.unpackEdges`). `samtools fastq-parts
+-p N [--unplaced-share F] -n 64 -@ T [--reference REF] in outdir` decodes the file once, sends each read to its part's
+own collate temporary files (`collate<i>.NNNN.bam`) and runs each part's second pass (collate's sort, fastq's writer)
+on a thread of its own. Each part's reads reach its collate in the order its `view -e` gives them, so the part files
+decompress to the chains' bytes. The port's gzip is not zlib's, so the .gz bytes differ; with `--samtools PATH` each
+part's collated reads go to `PATH fastq` with the same options as uncompressed BAM, and the .gz files are that
+samtools' own bytes as well.
+
+Checked against the chains run with samtools 1.25: N = 1, 2, 4, 6 on a BAM and CRAM 3.0/3.1 test file with lone
+mates, secondary and supplementary reads, single-end reads, reads with no quality, unplaced pairs and pairs whose
+mate fields disagree (sorted and unsorted), and on the corpus' pe small BAM and CRAM: every part file identical
+decompressed, and compressed with `--samtools`. Timed on 10M 151 bp pairs, N = 6, M5 Pro shared (load 9-34), medians
+of 3 (wall / CPU / peak memory of all processes):
+
+| input | 6 chains (samtools 1.25) | `fastq-parts -@ 8` | `fastq-parts -@ 8 --samtools` |
+|---|---|---|---|
+| BAM, query-grouped, 923 MB | 13.1 s / 104.9 s / 191 MB | 4.4 s / 34.2 s / 209 MB | 6.0 s / 43.6 s / 252 MB |
+| BAM, sorted, 590 MB | 12.9 s / 101.0 s / 189 MB | 5.0 s / 33.9 s / 210 MB | 6.3 s / 43.2 s / 249 MB |
+| CRAM 3.1 of it, 156 MB | 14.4 s / 123.3 s / 1121 MB | 4.6 s / 37.7 s / 459 MB | 5.6 s / 47.6 s / 482 MB |
+
 ## minibwa
 
 `bin/minibwa` takes GenACGT's calls unchanged:

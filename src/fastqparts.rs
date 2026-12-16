@@ -53,7 +53,7 @@ pub fn edges(parts: usize, unplaced_share: f64) -> Vec<i64> {
 
 /// Pipelines.pairKey, `((pos < mpos) * pos + (pos >= mpos) * mpos) % 100` with pos and mpos as `view -e` gives them.
 pub fn pair_key(b: &Record) -> i64 {
-    let (p, m) = (b.pos as i64 + 1, b.mpos as i64 + 1);
+    let (p, m) = (b.pos + 1, b.mpos + 1);
     (if p < m { p } else { m }) % 100
 }
 
