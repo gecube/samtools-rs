@@ -731,6 +731,8 @@ impl Header {
 
     fn parse_sample_line(&mut self, s: &[u8]) -> bool {
         const MANDATORY: &[u8] = b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+        // htslib's messages print the text from #CHROM on as it is, its final newline included.
+        let text = s;
         let mut s = s;
         while s.last() == Some(&b'\n') {
             s = &s[..s.len() - 1];
@@ -738,7 +740,7 @@ impl Header {
         if !s.starts_with(MANDATORY) {
             warn(&format!(
                 "[E::bcf_hdr_parse_sample_line] Could not parse the \"#CHROM..\" line, either the fields are incorrect or spaces are present instead of tabs:\n\t{}",
-                String::from_utf8_lossy(s)
+                String::from_utf8_lossy(text)
             ));
             return false;
         }
@@ -749,7 +751,7 @@ impl Header {
         let bad = || {
             warn(&format!(
                 "[E::bcf_hdr_parse_sample_line] Could not parse the \"#CHROM..\" line, either FORMAT is missing or spaces are present instead of tabs:\n\t{}",
-                String::from_utf8_lossy(s)
+                String::from_utf8_lossy(text)
             ));
             false
         };
@@ -950,6 +952,67 @@ impl Header {
         }
         b.push(b'\n');
         b
+    }
+
+    /// bcf_hdr_merge(dst, src) with dst given: src's lines dst lacks are added (generic lines by key, structured
+    /// ones by type and ID, other STR lines by key and ID; a newer ##fileformat wins), with htslib's warnings for
+    /// INFO/FORMAT tags defined with another length or type. Samples are not merged.
+    pub fn merge(&mut self, src: &Header) {
+        let ndst = self.hrecs.len();
+        let id_of = |r: &Hrec| r.find_key(b"ID").map(|k| r.vals[k].clone());
+        // bcf_hrec_dup: without the IDX key, so the line is numbered in dst.
+        let dup = |r: &Hrec| {
+            let mut c = r.clone();
+            if let Some(k) = c.find_key(b"IDX") {
+                c.keys.remove(k);
+                c.vals.remove(k);
+            }
+            c
+        };
+        let mut have: HashSet<(i32, Vec<u8>, Vec<u8>)> = HashSet::new();
+        for r in &self.hrecs {
+            if r.typ != HL_GEN as i32
+                && let Some(id) = id_of(r)
+            {
+                have.insert((r.typ, if r.typ == HL_STR as i32 { r.key.clone() } else { Vec::new() }, id));
+            }
+        }
+        for r in &src.hrecs {
+            if r.typ == HL_GEN as i32 {
+                if r.value.is_empty() {
+                    continue;
+                }
+                match self.hrecs[..ndst].iter().position(|d| d.typ == HL_GEN as i32 && d.key == r.key) {
+                    None => {
+                        self.add_hrec(dup(r));
+                    }
+                    Some(j) if r.key == b"fileformat" => {
+                        if version_of(&r.value) > version_of(&self.hrecs[j].value) {
+                            self.hrecs[j].value = r.value.clone();
+                            self.version = version_of(&r.value);
+                        }
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
+            let Some(id) = id_of(r) else { continue };
+            let key = (r.typ, if r.typ == HL_STR as i32 { r.key.clone() } else { Vec::new() }, id);
+            if !have.contains(&key) {
+                self.add_hrec(dup(r));
+                have.insert(key);
+            } else if r.typ == HL_INFO as i32 || r.typ == HL_FMT as i32 {
+                let hl = r.typ as usize;
+                let (a, b) = (src.id_info(src.id(&key.2), hl), self.id_info(self.id(&key.2), hl));
+                let name = String::from_utf8_lossy(&key.2);
+                if length_of(a) != length_of(b) {
+                    warn(&format!("[W::bcf_hdr_merge] Trying to combine \"{name}\" tag definitions of different lengths"));
+                }
+                if type_of(a) != type_of(b) {
+                    warn(&format!("[W::bcf_hdr_merge] Trying to combine \"{name}\" tag definitions of different types"));
+                }
+            }
+        }
     }
 
     /// bcf_hdr_dup: the header re-parsed from its own BCF text.

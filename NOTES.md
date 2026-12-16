@@ -48,7 +48,7 @@ bytes the contract compares is ported from the C.
 | `cram/fqzcomp.rs` | htscodecs fqzcomp_qual.c `fqz_decompress` (`fqz_read_parameters`, `read_array`, `fqz_update_ctx`, `decompress_new_read`) |
 | `cram/tok3.rs` | htscodecs tokenise_name3.c `tok3_decode_names`, `decode_name` |
 | `cram/bz2.rs`, `cram/md5.rs` | bzip2 blocks through the platform libbz2 (`BZ2_bzBuffToBuffDecompress`); MD5 for the slice reference checksums |
-| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfsort.c, vcfconcat.c (`--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
+| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfsort.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
 | `minibwa/main.rs` | minibwa r429 (lh3/minibwa 18bd00a) main.c: `main`, `usage`, `version` |
 | `minibwa/mapmain.rs` | map-main.c `main_map` (both option passes), `mb_map_file`, `worker_pipeline` (batches and fragments, "/1" "/2" trimming, sub-batches, per-batch insert sizes, output loop), `worker_for_se_batch`, `worker_for_pe`, `mb_insert_hdr`, `set_ins_size`, `yes_or_no`, `usage_map`; map-algo.c `mb_idx_load`; kthread.c `kt_for`/`kt_pipeline` as threads and channels |
 | `minibwa/index.rs` | index.c `main_index`, `mb_bwt_libsais`, `sa_to_bwt` |
@@ -194,7 +194,8 @@ bytes the contract compares is ported from the C.
   (bgzf's inflate failures) and cram_populate_ref's `[I::]` lines, which print a pointer. bcftools takes `--verbosity`
   (view, query, filter, index, sort, call, mpileup) as apply_verbosity does: a negative or non-numeric value is an
   error, and only a level above 3 is applied, so it cannot quieten htslib; concat's `-v`/`--verbose`/`--verbosity` is
-  its own verbose flag, 0 or 1 only. At bcftools levels above 3, the `[I::hts_idx_check_local]` lines of the VCF/BCF
+  its own verbose flag, 0 or 1 only (1, the default, prints "Checking the headers and starting positions of N files"
+  and "Concatenating FILE" with the seconds each took, so its stderr is not comparable). At bcftools levels above 3, the `[I::hts_idx_check_local]` lines of the VCF/BCF
   index lookups (synced reader, index -n/-s, sort, call) are not printed yet; mpileup's BAM index lookup prints its own.
 - idxstats and quickcheck read stdin (`-`). idxstats finds no index for it (idx_find_and_load's error, then "reverting
   to slow method"), and reads on from where the header ended; a file is reopened (for the decoding threads), stdin
@@ -248,7 +249,7 @@ bytes the contract compares is ported from the C.
   merged (temporary files, or more than one in-memory block: `-@`).
 - Not supported: CRAM output, plain gzip or uncompressed BAM input, `--write-index`, sort by tag,
   minhash or template-coordinate, merge `-R/-L/-b/-h/-r`, cat's CRAM options, reheader `-c`, faidx `-o` with regions
-  and FASTQ mode, and the view filters outside the contract (`-L`, `-r/-R`, `-d/-D`, `-s`, `-P`, `-p`, `-U`, `-M`,
+  and FASTQ mode, bcftools concat `-a` (the synced reader's merge; the checks before it are made), and the view filters outside the contract (`-L`, `-r/-R`, `-d/-D`, `-s`, `-P`, `-p`, `-U`, `-M`,
   `-X`); they exit 1 with a message.
 
 ### minibwa (slice 7)

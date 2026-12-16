@@ -864,6 +864,7 @@ pub fn main_concat(args: &[String]) -> i32 {
     // --naive's view of -O: whether one was given, and the type it last named (FT_VCF by default).
     let (mut explicit, mut naive_type) = (false, 'v');
     let mut verbose = true;
+    let (mut remove_dups, mut n_threads) = (None::<String>, 0i32);
     for (n, a) in ps {
         match n.as_str() {
             "o" => out = a,
@@ -881,7 +882,10 @@ pub fn main_concat(args: &[String]) -> i32 {
             "naive-force" => (naive, trust) = (true, true),
             "a" => overlaps = true,
             "no-version" => no_version = true,
-            // args->verbose (strtol base 0): 0 or 1 only; 1 (the default) prints --naive's progress lines.
+            "d" => remove_dups = Some(a),
+            "D" => remove_dups = Some("exact".into()),
+            "threads" => n_threads = crate::getopt::strtol(a.as_bytes(), 0).0 as i32,
+            // args->verbose (strtol base 0): 0 or 1 only; 1 prints the progress lines (concat_files).
             "v" => {
                 let (v, k) = crate::getopt::strtol(a.as_bytes(), 0);
                 if (k == 0 && !a.is_empty()) || (k != 0 && k != a.len()) || !(0..=1).contains(&v) {
@@ -900,6 +904,9 @@ pub fn main_concat(args: &[String]) -> i32 {
     if files.is_empty() {
         return fail1("Usage: bcftools concat [options] <A.vcf.gz> [<B.vcf.gz> [...]]\n");
     }
+    if remove_dups.is_some() && !overlaps {
+        return fail("The -D option is supported only with -a\n");
+    }
     if naive {
         if overlaps {
             return fail("The option --naive cannot be combined with --allow-overlaps\n");
@@ -907,51 +914,181 @@ pub fn main_concat(args: &[String]) -> i32 {
         let ot = explicit.then_some((naive_type == 'v' || naive_type == 'z', naive_type == 'z' || naive_type == 'b'));
         return concat_naive(&files, &out, trust, ot, verbose);
     }
-    let mut h: Option<Header> = None;
-    let mut w: Option<Writer> = None;
-    for (i, fname) in files.iter().enumerate() {
-        let mut r = match Reader::open(fname) {
+    let o = ConcatOpts { out, otype, no_version, verbose, allow_overlaps: overlaps, remove_dups, n_threads };
+    concat_files(args, &files, &o)
+}
+
+/// hts_open + bcf_hdr_read for concat, with htslib's messages; Err is the start of concat's own.
+fn concat_open(f: &str) -> Result<Reader, &'static str> {
+    match Reader::open(f) {
+        Ok(r) => Ok(r),
+        Err((None, OpenErr::Io(e))) => {
+            crate::hts::perror(&format!("[E::hts_open_format] Failed to open file \"{f}\" "), e.raw_os_error().unwrap_or(0));
+            Err("Failed to open: ")
+        }
+        Err((None, _)) => Err("Failed to open: "),
+        Err((Some(r), OpenErr::Format | OpenErr::Empty)) if !r.detected => {
+            warn("[E::bcf_hdr_read] Input is not detected as bcf or vcf format");
+            Err("Failed to parse header: ")
+        }
+        Err((Some(_), _)) => Err("Failed to parse header: "),
+    }
+}
+
+struct ConcatOpts {
+    out: String,
+    otype: String,
+    no_version: bool,
+    verbose: bool,
+    allow_overlaps: bool,
+    remove_dups: Option<String>,
+    n_threads: i32,
+}
+
+/// vcfconcat.c init_data and concat() without --naive. The headers are read first ("Checking the headers ..."):
+/// merged (bcf_hdr_merge), with the same samples in each. Each file is then copied as it is, its lines verbatim when
+/// VCF goes to VCF, else as records translated to the merged header, and a chromosome met again after another one
+/// stops it (error(), so what htslib still buffered of the output is lost). A read error ends a file quietly, as
+/// hts_getline/bcf_read loops do. --verbose 1 (the default) names each file with the time it took.
+fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
+    if o.verbose {
+        eprintln!("Checking the headers and starting positions of {} files", files.len());
+    }
+    let mut oh: Option<Header> = None;
+    for f in files {
+        let r = match concat_open(f) {
             Ok(r) => r,
-            Err(_) => return fail(&format!("Failed to open {}: unknown file type\n", fname)),
+            Err(m) => return fail(&format!("{m}{}\n", f)),
         };
-        if i == 0 {
-            let mut nh = r.header.dup();
-            if !no_version {
-                append_version(&mut nh, args, "concat");
-            }
-            let (mode, level) = match out_mode(&otype, &out) {
+        match oh.as_mut() {
+            None => oh = Some(Header::parse(&r.header.format(false)).unwrap_or_else(|| r.header.dup())),
+            Some(h) => h.merge(&r.header),
+        }
+        let h = oh.as_ref().unwrap();
+        if r.header.n_samples() != h.n_samples() {
+            return fail(&format!(
+                "Different number of samples in {}. Perhaps \"bcftools merge\" is what you are looking for?\n",
+                f
+            ));
+        }
+        if r.header.samples != h.samples {
+            return fail(&format!(
+                "Different sample names in {}. Perhaps \"bcftools merge\" is what you are looking for?\n",
+                f
+            ));
+        }
+    }
+    let mut h = oh.unwrap();
+    if !o.no_version {
+        append_version(&mut h, args, "concat");
+    }
+    let (mode, level) = match out_mode(&o.otype, &o.out) {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-            let mut nw = match Writer::create(&out, mode, level) {
-                Ok(w) => w,
-                Err(e) => return fail(&format!("{}: {}\n", out, e)),
-            };
-            let _ = nw.write_header(&nh);
-            h = Some(nh);
-            w = Some(nw);
+    let mut w = match Writer::create(&o.out, mode, level) {
+        Ok(w) => w,
+        Err(e) => return fail(&format!("{}: {}\n", o.out, e)),
+    };
+    let _ = w.write_header(&h);
+    if o.allow_overlaps {
+        if let Some(d) = &o.remove_dups
+            && !matches!(d.as_str(), "snps" | "indels" | "both" | "any" | "all" | "none" | "exact")
+        {
+            w.abandon();
+            return fail(&format!("The -D string \"{}\" not recognised.\n", d));
         }
-        let hh = h.as_ref().unwrap();
-        let ww = w.as_mut().unwrap();
-        let mut rec = Record::default();
-        loop {
-            match r.read(&mut rec) {
-                Err(()) => {
-                    std::mem::forget(w.take());
-                    return fail("Error: VCF parse error\n");
+        // bcf_sr_add_reader with require_index.
+        for f in files {
+            let why = match Reader::open_sr(f) {
+                Err(_) => "unknown file type",
+                Ok(r) if r.comp != Comp::Bgzf => "not compressed with bgzip",
+                Ok(r) if find_index(f, r.is_bcf).is_none() => "could not load index",
+                Ok(_) => continue,
+            };
+            w.abandon();
+            return fail(&format!("Failed to open {}: {}\n", f, why));
+        }
+        w.abandon();
+        return fail("concat: --allow-overlaps (-a) is not supported by this port\n");
+    }
+    let mut seen = vec![false; h.n_ctg()];
+    let mut prev_chr = -1i32;
+    let mut rec = Record::default();
+    for f in files {
+        let t0 = std::time::Instant::now();
+        if o.verbose {
+            eprint!("Concatenating {}", f);
+        }
+        let mut r = match concat_open(f) {
+            Ok(r) => r,
+            Err(m) => {
+                w.abandon();
+                return fail(&format!("\n{m}{}\n", f));
+            }
+        };
+        r.set_threads(o.n_threads);
+        if !r.is_bcf && matches!(mode, 'v' | 'z') {
+            // VCF to VCF: each line as it is (hts_getline), checked by its CHROM and POS only.
+            while let Ok(Some(line)) = r.read_raw_line() {
+                let tab = line.iter().position(|&c| c == b'\t').unwrap_or(line.len());
+                let name = &line[..tab];
+                let chr = h.rid(name);
+                if chr < 0 {
+                    w.abandon();
+                    return fail(&format!(
+                        "\nThe sequence \"{}\" not defined in the header: {}\n(Quick workaround: index the file.)\n",
+                        String::from_utf8_lossy(name),
+                        f
+                    ));
                 }
-                Ok(false) => break,
-                Ok(true) => {}
+                if prev_chr != chr && seen[chr as usize] {
+                    w.abandon();
+                    return fail(&format!(
+                        "\nThe chromosome block {} is not contiguous, consider running with -a.\n",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                let after = line.get(tab + 1..).unwrap_or(&[]);
+                if crate::getopt::strtol(after, 10).1 == 0 {
+                    w.abandon();
+                    return fail(&format!("Could not parse line: {}\n", String::from_utf8_lossy(&line)));
+                }
+                seen[chr as usize] = true;
+                prev_chr = chr;
+                let mut l = line;
+                l.push(b'\n');
+                if w.write_raw(&l).is_err() {
+                    w.abandon();
+                    return fail(&format!("\nFailed to write {} bytes\n", l.len() - 1));
+                }
             }
-            rec.unpack();
-            translate(&r.header, hh, &mut rec);
-            if ww.write(hh, &mut rec).is_err() {
-                std::mem::forget(w.take());
-                return 1;
+        } else {
+            while let Ok(true) = r.read(&mut rec) {
+                rec.unpack();
+                translate(&r.header, &h, &mut rec);
+                if rec.rid >= 0 && (rec.rid as usize) < seen.len() {
+                    if prev_chr != rec.rid && seen[rec.rid as usize] {
+                        w.abandon();
+                        return fail(&format!(
+                            "\nThe chromosome block {} is not contiguous, consider running with -a.\n",
+                            String::from_utf8_lossy(h.ctg_name(rec.rid))
+                        ));
+                    }
+                    seen[rec.rid as usize] = true;
+                }
+                prev_chr = rec.rid;
+                if w.write(&h, &mut rec).is_err() {
+                    w.abandon();
+                    return fail("\nFailed to write\n");
+                }
             }
+        }
+        if o.verbose {
+            eprintln!("\t{:.6} seconds", t0.elapsed().as_secs_f64());
         }
     }
-    if w.take().unwrap().close().is_err() {
+    if w.close().is_err() {
         return 1;
     }
     0

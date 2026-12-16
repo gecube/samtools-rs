@@ -149,6 +149,8 @@ pub struct Reader {
     pub max_unpack: u8,
     /// A damaged input (BGZF/BCF read error), as opposed to a VCF parse error.
     pub read_err: bool,
+    /// The input was taken for VCF or BCF (bcf_hdr_read went on to parse a header, which may have failed).
+    pub detected: bool,
     bg: Option<Blocks>,
     text: Option<Box<dyn BufRead + Send>>,
     blk: Vec<u8>,
@@ -205,6 +207,7 @@ impl Reader {
             no_eof: false,
             max_unpack: 0,
             read_err: false,
+            detected: false,
             bg: None,
             text: None,
             blk: Vec::new(),
@@ -256,6 +259,7 @@ impl Reader {
         }
         if peek.len() >= 3 && &peek[..3] == b"BCF" {
             r.is_bcf = true;
+            r.detected = true;
             let res = r.read_bcf_header();
             return match res {
                 Ok(()) => Ok(r),
@@ -265,6 +269,7 @@ impl Reader {
         if r.peek(16) != b"##fileformat=VCF" {
             return Err((Some(r), OpenErr::Format));
         }
+        r.detected = true;
         let res = r.read_vcf_header();
         if res.is_ok() && name != "-" {
             // vcf_hdr_read: contigs named by a tabix/CSI index next to the file but missing from the header are added.
