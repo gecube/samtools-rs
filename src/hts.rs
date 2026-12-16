@@ -308,6 +308,8 @@ pub fn open_src(path: &str) -> io::Result<Src> {
 pub enum Rd {
     St(bgzf::io::Reader<Src>),
     Mt(bgzf::io::MultithreadedReader<Src>),
+    /// htslib's way: batches of blocks inflated with libdeflate on the threads (crate::bgzf_mt).
+    Own(crate::bgzf_mt::MtReader),
 }
 
 pub struct Bgzf {
@@ -342,6 +344,18 @@ impl Bgzf {
     /// reader does (merge: samtools reads its inputs on the calling thread).
     pub fn new_st_errors(src: Src, threads: usize) -> Self {
         Self::with_report(src, threads, true)
+    }
+
+    /// As `new`, the threads inflating batches of blocks as htslib's multithreaded reader does (crate::bgzf_mt),
+    /// for the readers whose main thread does the most work per byte (view's BAM input).
+    pub fn new_batched(src: Src, threads: usize) -> Self {
+        let mut b = Self::with_report(src, 0, threads == 0);
+        if threads > 0
+            && let Rd::St(r) = b.rd
+        {
+            b.rd = Rd::Own(crate::bgzf_mt::MtReader::new(r.into_inner(), threads));
+        }
+        b
     }
 
     fn with_report(mut src: Src, threads: usize, st: bool) -> Self {
@@ -421,6 +435,7 @@ impl Bgzf {
         match &self.rd {
             Rd::St(r) => r.position(),
             Rd::Mt(r) => r.position(),
+            Rd::Own(r) => r.position(),
         }
     }
 
@@ -434,7 +449,7 @@ impl Bgzf {
                 let rem = if vp.compressed() < r.position() { r.fill_buf().ok()?.to_vec() } else { Vec::new() };
                 Some((rem, r.into_inner()))
             }
-            Rd::Mt(_) => None,
+            Rd::Mt(_) | Rd::Own(_) => None,
         }
     }
 
@@ -443,6 +458,7 @@ impl Bgzf {
         match &self.rd {
             Rd::St(r) => u64::from(r.virtual_position()),
             Rd::Mt(r) => u64::from(r.virtual_position()),
+            Rd::Own(r) => r.virtual_position(),
         }
     }
 
@@ -454,6 +470,7 @@ impl Bgzf {
                 use noodles_bgzf::io::Seek as _;
                 r.seek_to_virtual_position(vp).map(|_| ())
             }
+            Rd::Own(r) => r.seek_to_virtual_position(voff),
         }
     }
 
@@ -489,6 +506,7 @@ impl Bgzf {
         let buf = match &mut self.rd {
             Rd::St(r) => r.fill_buf(),
             Rd::Mt(r) => r.fill_buf(),
+            Rd::Own(r) => r.fill_buf(),
         };
         match buf {
             Ok(b) => Ok(b.first().copied()),
@@ -512,6 +530,7 @@ impl Bgzf {
             let buf = match &mut self.rd {
                 Rd::St(r) => r.fill_buf(),
                 Rd::Mt(r) => r.fill_buf(),
+                Rd::Own(r) => r.fill_buf(),
             };
             let buf = match buf {
                 Ok(b) => b,
@@ -539,6 +558,7 @@ impl Bgzf {
             match &mut self.rd {
                 Rd::St(r) => r.consume(n),
                 Rd::Mt(r) => r.consume(n),
+                Rd::Own(r) => r.consume(n),
             }
             if done {
                 break;
@@ -563,6 +583,7 @@ impl Bgzf {
             let r = match &mut self.rd {
                 Rd::St(r) => r.read(&mut buf[n..]),
                 Rd::Mt(r) => r.read(&mut buf[n..]),
+                Rd::Own(r) => r.read(&mut buf[n..]),
             };
             let e = match r {
                 Ok(0) => match self.at_end() {

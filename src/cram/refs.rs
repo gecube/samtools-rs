@@ -194,6 +194,9 @@ impl Inner {
                 return None;
             }
         }
+        // Sorted input moves on to the next reference for good: the earlier ones go before it is loaded (as
+        // cram_ref_load frees the last one first), and containers still encoding against them keep them until done.
+        self.cache.retain(|(i, _)| *i > id);
         let d = match &self.slots[u] {
             Slot::Fasta { fa, .. } => {
                 let mut s = self.fastas[*fa].fetch_seq(&names[u])?;

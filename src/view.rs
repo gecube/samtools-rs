@@ -358,7 +358,7 @@ pub fn open_bam_or_cram_fai(
         let h = c.header();
         return Ok((Rd::Cram(Box::new(c)), h));
     }
-    let mut rd = Bgzf::new(src, threads);
+    let mut rd = Bgzf::new_batched(src, threads);
     let h = Header::read(&mut rd).map_err(|_| (1, String::new()))?;
     Ok((Rd::Bam(rd), h))
 }

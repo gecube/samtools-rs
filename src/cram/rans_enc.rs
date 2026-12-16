@@ -17,14 +17,51 @@ pub const RANS_ORDER_X32: u32 = 0x04;
 pub const RANS_ORDER_STRIPE_NO0: u32 = 1 << 16;
 pub const RANS_ORDER_SIMD_AUTO: u32 = 1 << 17;
 
+thread_local! {
+    /// The order-1 symbol tables and counts, kept between calls as htscodecs keeps them (htscodecs_tls_alloc): a
+    /// table is 1 MiB, and the name tokeniser compresses many small streams.
+    static SYMS: std::cell::RefCell<Vec<Sym>> = const { std::cell::RefCell::new(Vec::new()) };
+    static F1: std::cell::RefCell<Vec<[u32; 256]>> = const { std::cell::RefCell::new(Vec::new()) };
+    static G4: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A 256 x 256 symbol table (its rows are set before they are used, so it is not cleared).
+fn syms_take() -> Vec<Sym> {
+    let mut v = SYMS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if v.len() != 256 * 256 {
+        v = vec![Sym::default(); 256 * 256];
+    }
+    v
+}
+
+fn syms_put(v: Vec<Sym>) {
+    SYMS.with(|c| *c.borrow_mut() = v);
+}
+
+/// 256 x 256 zeroed counts.
+fn f1_take() -> Vec<[u32; 256]> {
+    let mut v = F1.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if v.len() != 256 {
+        v = vec![[0u32; 256]; 256];
+    } else {
+        v.iter_mut().for_each(|r| r.fill(0));
+    }
+    v
+}
+
+fn f1_put(v: Vec<[u32; 256]>) {
+    F1.with(|c| *c.borrow_mut() = v);
+}
+
 /// RansEncSymbol (rANS_byte.h / rANS_word.h).
 #[derive(Clone, Copy, Default)]
 struct Sym {
     x_max: u32,
     rcp_freq: u32,
     bias: u32,
-    cmpl_freq: u32,
-    rcp_shift: u32,
+    /// 16 bytes in all, as the C's: the order-1 tables (256 x 256) stay smaller in the cache.
+    cmpl_freq: u16,
+    rcp_shift: u16,
 }
 
 /// RansEncSymbolInit; `l_shift` is 8 (rANS_byte.h, L = 1<<23) or 16 (rANS_word.h, L = 1<<15, x_max one less).
@@ -45,13 +82,13 @@ fn sym_init(start: u32, freq: u32, scale_bits: u32, word: bool) -> Sym {
         }
         ((((1u64 << (shift + 31)) + freq as u64 - 1) / freq as u64) as u32, shift - 1, start)
     };
-    Sym { x_max, rcp_freq, bias, cmpl_freq, rcp_shift: rcp_shift + 32 }
+    Sym { x_max, rcp_freq, bias, cmpl_freq: cmpl_freq as u16, rcp_shift: (rcp_shift + 32) as u16 }
 }
 
 #[inline(always)]
 fn advance(x: u32, s: &Sym) -> u32 {
     let q = ((x as u64 * s.rcp_freq as u64) >> s.rcp_shift) as u32;
-    x.wrapping_add(s.bias).wrapping_add(q.wrapping_mul(s.cmpl_freq))
+    x.wrapping_add(s.bias).wrapping_add(q.wrapping_mul(s.cmpl_freq as u32))
 }
 
 /// Backwards output buffer: `p` is the C's `ptr`. Sized for `n` symbols on `nx` states: a symbol adds at most 12
@@ -163,7 +200,12 @@ fn hist1_4(inp: &[u8], f: &mut [[u32; 256]], t: &mut [u32; 256]) {
     f[0][inp[0] as usize] += 1;
     if n >= 1 << 16 {
         // Pairs counted in four interleaved tables, so runs of one symbol do not serialise on one counter.
-        let mut g = vec![0u32; 4 << 16];
+        let mut g = G4.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        if g.len() != 4 << 16 {
+            g = vec![0u32; 4 << 16];
+        } else {
+            g.fill(0);
+        }
         let (g0, rest) = g.split_at_mut(1 << 16);
         let (g1, rest) = rest.split_at_mut(1 << 16);
         let (g2, g3) = rest.split_at_mut(1 << 16);
@@ -187,6 +229,7 @@ fn hist1_4(inp: &[u8], f: &mut [[u32; 256]], t: &mut [u32; 256]) {
         for k in 0..1 << 16 {
             f[k >> 8][k & 255] += g0[k] + g1[k] + g2[k] + g3[k];
         }
+        G4.with(|c| *c.borrow_mut() = g);
     } else {
         for p in inp.windows(2) {
             f[p[0] as usize][p[1] as usize] += 1;
@@ -717,7 +760,7 @@ fn o0_nx(inp: &[u8], nx: usize, cap: u32) -> Option<Vec<u8>> {
 /// encode_freq1: the order-1 tables (possibly rANS-0 compressed) and symbols; returns the shift.
 fn encode_freq1(inp: &[u8], nway: usize, syms: &mut [Sym], out: &mut Vec<u8>) -> u32 {
     let n = inp.len();
-    let mut f = vec![[0u32; 256]; 256];
+    let mut f = f1_take();
     let mut t = [0u32; 256];
     hist1_4(inp, &mut f, &mut t);
     let isz = n / nway;
@@ -770,6 +813,7 @@ fn encode_freq1(inp: &[u8], nway: usize, syms: &mut [Sym], out: &mut Vec<u8>) ->
             }
         }
     }
+    f1_put(f);
     shift
 }
 
@@ -783,7 +827,7 @@ fn o1_nx(inp: &[u8], nx: usize, cap: u32) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::new();
-    let mut syms = vec![Sym::default(); 256 * 256];
+    let mut syms = syms_take();
     encode_freq1(inp, nx, &mut syms, &mut out);
 
     let mut b = Back::new(n, nx);
@@ -827,6 +871,7 @@ fn o1_nx(inp: &[u8], nx: usize, cap: u32) -> Option<Vec<u8>> {
         b.flush(r[z]);
     }
     out.extend_from_slice(b.body());
+    syms_put(syms);
     Some(out)
 }
 

@@ -4,6 +4,60 @@
 
 use std::collections::HashMap;
 
+/// FxHash's multiply-rotate: the encoder's maps (value counts, mate names, tag lines) are never iterated in an order
+/// that matters, so the hash decides only the speed, and SipHash was a few per cent of the encoding.
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut c = bytes.chunks_exact(8);
+        for w in &mut c {
+            self.add(u64::from_le_bytes(w.try_into().unwrap()));
+        }
+        let r = c.remainder();
+        if !r.is_empty() {
+            let mut b = [0u8; 8];
+            b[..r.len()].copy_from_slice(r);
+            self.add(u64::from_le_bytes(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.add(v);
+    }
+    #[inline]
+    fn write_i32(&mut self, v: i32) {
+        self.add(v as u32 as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.add(v as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
 use super::{rans_enc, tok3_enc};
 use crate::bam::Record;
 use crate::khash::KHash;
@@ -414,10 +468,51 @@ pub fn par_run<T: Send, F: FnOnce() -> T + Send>(threads: usize, jobs: Vec<F>) -
 
 /// cram_compress_block3 (and cram_compress_block2): `metrics` None compresses with gzip only.
 pub fn compress_block(o: &CompOpts, b: &mut Blk, metrics: Option<&mut Metrics>, method: i32, level: i32) -> Result<(), ()> {
-    compress_block3(o, b, metrics, method, level, false)
+    compress_block3(o, b, metrics, method, level, false, None)
 }
 
-fn compress_block3(o: &CompOpts, b: &mut Blk, metrics: Option<&mut Metrics>, mut method: i32, mut level: i32, recurse: bool) -> Result<(), ()> {
+/// Blocks at least this large whose method the metrics have settled (no trial) are compressed later, on the
+/// threads, when the containers are compressed ahead (see Spec).
+pub const SPEC_MIN: i32 = 4096;
+
+/// Compressing a container ahead of the ones before it are written: a block whose method is settled is left for
+/// later (`deferred`: method, level, strategy), and the metrics go on as if it came out smaller than it is, which
+/// is checked when it has been compressed. `orig`: the data of a block compressed here, kept to start over.
+#[derive(Default)]
+pub struct Spec {
+    pub deferred: Option<(i32, i32, i32)>,
+    pub orig: Option<Vec<u8>>,
+}
+
+/// The data of a block compressed here replaces its own, kept in `spec` when there is one.
+fn set_data(b: &mut Blk, c: Vec<u8>, spec: &mut Option<&mut Spec>) {
+    let old = std::mem::replace(&mut b.data, c);
+    if let Some(sp) = spec.as_deref_mut()
+        && sp.orig.is_none()
+    {
+        sp.orig = Some(old);
+    }
+}
+
+/// A settled method's compression of a deferred block (the Fixed branch of cram_compress_block3).
+pub fn compress_deferred(data: &[u8], meth: i32, level: i32, strat: i32) -> Option<Vec<u8>> {
+    compress_by_method(data, meth, level, strat)
+}
+
+/// The external method number of an internal one (methmap).
+pub fn methmap(m: i32) -> i32 {
+    METHMAP[m as usize]
+}
+
+fn compress_block3(
+    o: &CompOpts,
+    b: &mut Blk,
+    metrics: Option<&mut Metrics>,
+    mut method: i32,
+    mut level: i32,
+    recurse: bool,
+    mut spec: Option<&mut Spec>,
+) -> Result<(), ()> {
     let orig_method = method;
     if b.method != RAW {
         return Ok(());
@@ -496,7 +591,7 @@ fn compress_block3(o: &CompOpts, b: &mut Blk, metrics: Option<&mut Metrics>, mut
                     }
                 }
                 if let Some(c) = c_best {
-                    b.data = c;
+                    set_data(b, c, &mut spec);
                     b.method = method_best;
                     b.comp = sz_best as i32;
                 }
@@ -572,6 +667,12 @@ fn compress_block3(o: &CompOpts, b: &mut Blk, metrics: Option<&mut Metrics>, mut
                 m.input_avg_sz = (m.input_avg_sz as f64 * 0.8) as i32;
                 let strat = m.strat;
                 let meth = m.method;
+                if us >= SPEC_MIN
+                    && let Some(sp) = spec.as_deref_mut()
+                {
+                    sp.deferred = Some((meth, if meth == GZIP_1 { 1 } else { level }, strat));
+                    return Ok(());
+                }
                 match compress_by_method(&b.data[..us as usize], meth, if meth == GZIP_1 { 1 } else { level }, strat) {
                     None => {
                         if !recurse {
@@ -583,14 +684,14 @@ fn compress_block3(o: &CompOpts, b: &mut Blk, metrics: Option<&mut Metrics>, mut
                             m.trial = NTRIALS;
                             m.next_trial = TRIAL_SPAN;
                             m.revised_method = orig_method;
-                            return compress_block3(o, b, Some(m), meth, level, true);
+                            return compress_block3(o, b, Some(m), meth, level, true, spec);
                         }
                         return Err(());
                     }
                     Some(c) => {
                         if (c.len() as i64) < us as i64 {
                             b.comp = c.len() as i32;
-                            b.data = c;
+                            set_data(b, c, &mut spec);
                             b.method = meth;
                         }
                     }
@@ -604,7 +705,7 @@ fn compress_block3(o: &CompOpts, b: &mut Blk, metrics: Option<&mut Metrics>, mut
             };
             if (c.len() as i64) < us as i64 {
                 b.comp = c.len() as i32;
-                b.data = c;
+                set_data(b, c, &mut spec);
                 b.method = GZIP;
             }
         }
@@ -620,14 +721,14 @@ fn compress_block3(o: &CompOpts, b: &mut Blk, metrics: Option<&mut Metrics>, mut
 #[derive(Clone)]
 pub struct Stats {
     freqs: Vec<i32>,
-    h: HashMap<i32, i32>,
+    h: FxMap<i32, i32>,
     pub nvals: i32,
     nsamp: i64,
 }
 
 impl Stats {
     fn new() -> Stats {
-        Stats { freqs: vec![0; MAX_STAT_VAL as usize], h: HashMap::new(), nvals: 0, nsamp: 0 }
+        Stats { freqs: vec![0; MAX_STAT_VAL as usize], h: FxMap::default(), nvals: 0, nsamp: 0 }
     }
 
     /// cram_stats_add
@@ -851,7 +952,7 @@ pub struct Slice {
     base_blk: Vec<u8>,
     soft_blk: Vec<u8>,
     name_blk: Vec<u8>,
-    pair: [HashMap<Vec<u8>, u32>; 2],
+    pair: [FxMap<Vec<u8>, u32>; 2],
     aux_blocks: Vec<(u32, Vec<u8>)>,
     /// The blocks written: CORE first.
     pub blocks: Vec<Blk>,
@@ -860,6 +961,8 @@ pub struct Slice {
     pub hdr_block: Option<Blk>,
     /// The reference built from this slice's reads (embed_ref=2) and the position of its first byte.
     built: Option<(std::sync::Arc<Vec<u8>>, i64)>,
+    /// c->ref_end for it.
+    built_end: i64,
 }
 
 impl Slice {
@@ -880,12 +983,13 @@ impl Slice {
             base_blk: Vec::new(),
             soft_blk: Vec::new(),
             name_blk: Vec::new(),
-            pair: [HashMap::new(), HashMap::new()],
+            pair: [FxMap::default(), FxMap::default()],
             aux_blocks: Vec::new(),
             blocks: Vec::new(),
             tag_keys: Vec::new(),
             hdr_block: None,
             built: None,
+            built_end: 0,
         }
     }
 
@@ -937,7 +1041,7 @@ pub struct EncCtx<'a> {
     pub minor: i32,
     pub refs: &'a super::refs::Refs,
     /// hrecs->rg[] names: the RG data series' values.
-    pub rg_names: &'a HashMap<Vec<u8>, i32>,
+    pub rg_names: &'a FxMap<Vec<u8>, i32>,
     /// @SQ M5 values (validate_md5).
     pub m5: &'a [Option<Vec<u8>>],
     /// The references whose M5 has been checked (shared by the containers encoding at once).
@@ -946,6 +1050,8 @@ pub struct EncCtx<'a> {
     pub fdref: &'a std::sync::Mutex<FdRef>,
     /// The @SQ LN lengths (ref_id[i]->LN_length).
     pub ln: &'a [i64],
+    /// Records of encoded containers, for new ones to reuse (fd->bl, the spare bam lists).
+    pub spare: &'a std::sync::Mutex<Vec<Vec<Record>>>,
 }
 
 /// The reference mode of the file (cram_fd): what new containers start with, changed when a reference cannot be had
@@ -1005,6 +1111,8 @@ pub struct Container {
     reference: Option<std::sync::Arc<Vec<u8>>>,
     /// c->ref_start: the position (1-based) of the reference's first byte, 1 unless built from the reads.
     ref_start: i64,
+    /// prepare's outcome: the container's embed_ref and no_ref for its records, or its failure.
+    prep: Option<Result<(i32, bool), ()>>,
     ref_end: i64,
     stats: Vec<Stats>,
     tags_used: KHash<usize>,
@@ -1014,7 +1122,7 @@ pub struct Container {
     /// The number of references (the RI data series' values) it holds (fd->last_RI_count).
     pub ri_count: i32,
     td_blk: Vec<u8>,
-    td_hash: HashMap<Vec<u8>, i32>,
+    td_hash: FxMap<Vec<u8>, i32>,
     n_tl: i32,
     codecs: Vec<Option<Codec>>,
     pub comp_hdr_block: Option<Blk>,
@@ -1057,6 +1165,7 @@ impl Container {
             ref_id: 0,
             reference: None,
             ref_start: 1,
+            prep: None,
             ref_end: 0,
             stats: (0..DS_END).map(|_| Stats::new()).collect(),
             tags_used: KHash::new(),
@@ -1064,7 +1173,7 @@ impl Container {
             new_tags: Vec::new(),
             ri_count: 0,
             td_blk: Vec::new(),
-            td_hash: HashMap::new(),
+            td_hash: FxMap::default(),
             n_tl: 0,
             codecs: vec![None; DS_END],
             comp_hdr_block: None,
@@ -1318,7 +1427,25 @@ fn process_one_read(
                             return Err(());
                         }
                         let rf = reff.unwrap_or(&[]);
+                        // where the read and the reference both cover the whole stretch, runs of 8 equal bases are
+                        // passed over at once (only an N in them matters)
+                        let r0 = apos - cx.ref_off;
+                        let s0 = seq_start as i64 + spos;
+                        let whole = end > 0 && r0 >= 0 && r0 + end <= rf.len() as i64 && s0 + end <= s.seqs.len() as i64;
                         while l < end {
+                            if whole && l + 8 <= end {
+                                let x = u64::from_ne_bytes(s.seqs[(s0 + l) as usize..(s0 + l) as usize + 8].try_into().unwrap());
+                                let y = u64::from_ne_bytes(rf[(r0 + l) as usize..(r0 + l) as usize + 8].try_into().unwrap());
+                                if x == y {
+                                    let v = x ^ 0x4e4e_4e4e_4e4e_4e4e;
+                                    if v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080 != 0 {
+                                        verbatim_nm = true;
+                                        verbatim_md = true;
+                                    }
+                                    l += 8;
+                                    continue;
+                                }
+                            }
                             let sp = at(&s.seqs[seq_start..], spos + l);
                             let rp = at(rf, apos + l - cx.ref_off);
                             if rp == b'N' && sp == b'N' {
@@ -1657,7 +1784,7 @@ fn encode_aux(
     let td_start = c.td_blk.len();
     let mut brg = None;
     let mut a = 0usize;
-    let qn = String::from_utf8_lossy(b.qname()).into_owned();
+    let qn = || String::from_utf8_lossy(b.qname()).into_owned();
     while aux_size as isize - a as isize >= 1 && aux_all[a] != 0 {
         if a as isize >= aux_size as isize - 3 {
             return Err(());
@@ -1674,7 +1801,7 @@ fn encode_aux(
                 }
             }
             if p == aux_size && aux_all[p - 1] != 0 {
-                hts_err!("[E::cram_encode_aux] Unterminated RG:Z tag for read \"{qn}\"");
+                hts_err!("[E::cram_encode_aux] Unterminated RG:Z tag for read \"{}\"", qn());
                 return Err(());
             }
             let rgname = &aux_all[rg_start..p - 1];
@@ -1714,7 +1841,7 @@ fn encode_aux(
                     }
                 }
                 if p == aux_size && aux_all[p - 1] != 0 {
-                    hts_err!("[E::cram_encode_aux] Unterminated MD:Z tag for read \"{qn}\"");
+                    hts_err!("[E::cram_encode_aux] Unterminated MD:Z tag for read \"{}\"", qn());
                     return Err(());
                 }
                 a = p;
@@ -1810,10 +1937,11 @@ fn encode_aux(
                 }
                 if p == aux_size && aux_all[p - 1] != 0 {
                     hts_err!(
-                        "[E::cram_encode_aux] Unterminated {}{}:{} tag for read \"{qn}\"",
+                        "[E::cram_encode_aux] Unterminated {}{}:{} tag for read \"{}\"",
                         aux[0] as char,
                         aux[1] as char,
-                        aux[2] as char
+                        aux[2] as char,
+                        qn()
                     );
                     return Err(());
                 }
@@ -1983,14 +2111,15 @@ fn encode_compression_header(c: &Container, ap_delta: bool, no_ref: bool, embed_
 /// The bytes the records write into their blocks (cram_encode_slice_read), CORE bits included.
 struct SliceOut {
     core: Bits,
-    ext: HashMap<i32, Vec<u8>>,
+    /// The external blocks by content id (the data series' ids), None until allocated.
+    ext: Vec<Option<Vec<u8>>>,
 }
 
 impl SliceOut {
     fn int(&mut self, cd: &Option<Codec>, v: i32) {
         match cd {
             Some(Codec::External(id)) => {
-                let o = self.ext.entry(*id).or_default();
+                let o = self.ext[*id as usize].get_or_insert_default();
                 itf8_put(o, v);
             }
             Some(Codec::Beta { offset, nbits }) => self.core.put((v as i64 + *offset as i64) as u64, *nbits),
@@ -2000,7 +2129,7 @@ impl SliceOut {
 
     fn bytes(&mut self, cd: &Option<Codec>, v: &[u8]) {
         match cd {
-            Some(Codec::External(id)) => self.ext.entry(*id).or_default().extend_from_slice(v),
+            Some(Codec::External(id)) => self.ext[*id as usize].get_or_insert_default().extend_from_slice(v),
             Some(Codec::Beta { offset, nbits }) => {
                 for &x in v {
                     self.core.put((x as i64 + *offset as i64) as u64, *nbits);
@@ -2011,7 +2140,7 @@ impl SliceOut {
                 self.bytes(&Some((**val).clone()), v);
             }
             Some(Codec::ByteArrayStop(stop, id)) => {
-                let o = self.ext.entry(*id).or_default();
+                let o = self.ext[*id as usize].get_or_insert_default();
                 o.extend_from_slice(v);
                 o.push(*stop);
             }
@@ -2037,9 +2166,17 @@ impl Container {
     /// cram_encode_container, up to the compression: the records of every slice into blocks, the slice headers
     /// and the compression header. Err after htslib's messages (reference not found or not matching its M5).
     pub fn encode_records(&mut self, ec: &mut EncCtx) -> Result<(), ()> {
-        let version = ec.major << 8 | ec.minor;
-        let bams = std::mem::take(&mut self.bams);
-        if bams.is_empty() {
+        self.prepare(ec)?;
+        self.encode_rest(ec)
+    }
+
+    /// The part of cram_encode_container that goes by and changes the file's reference mode (fd->embed_ref,
+    /// fd->no_ref, fd->no_ref_counter): the reference fetched or built for each slice, or the switch to no
+    /// reference. With threads it runs on the writing thread before the container goes to them, container after
+    /// container, so the next container starts from the mode this one leaves, as without threads.
+    pub fn prepare(&mut self, ec: &mut EncCtx) -> Result<(), ()> {
+        if self.bams.is_empty() {
+            self.prep = Some(Err(()));
             return Err(());
         }
         // Don't try embed ref if we repeatedly fail
@@ -2058,9 +2195,15 @@ impl Container {
                 self.embed_ref = 0;
             }
         }
-        let sub = sub_matrix();
         let nslices = self.curr_slice as usize;
-        let mut md_buf = Vec::new();
+        let bams = std::mem::take(&mut self.bams);
+        let r = self.prepare_refs(ec, &bams, nslices);
+        self.bams = bams;
+        self.prep = Some(r);
+        r.map(|_| ())
+    }
+
+    fn prepare_refs(&mut self, ec: &mut EncCtx, bams: &[Record], nslices: usize) -> Result<(i32, bool), ()> {
         let mut embed_ref;
         let mut no_ref;
         'restart: loop {
@@ -2140,14 +2283,13 @@ impl Container {
             }
         }
 
-        let mut r1 = 0usize;
-        let mut cur_ref: Option<std::sync::Arc<Vec<u8>>> = self.reference.clone();
-        let mut cur_off = self.ref_start - 1;
-        let mut cur_end = self.ref_end;
-        for sn in 0..nslices {
-            if embed_ref == 2 {
+
+        if embed_ref == 2 {
+            let mut r1 = 0usize;
+            for sn in 0..nslices {
                 let nrec = (self.slices[sn].num_records as usize).min(self.curr_c_rec as usize - r1);
                 let g = if self.ref_id < 0 { None } else { super::genref::generate(&bams[r1..r1 + nrec]) };
+                r1 += nrec;
                 let Some(g) = g else {
                     if sn > 0 {
                         hts_err!("[E::cram_encode_container] Failed to build reference, switching to non-ref mode");
@@ -2174,10 +2316,37 @@ impl Container {
                     self.ref_end = rlen;
                 }
                 self.slices[sn].built = Some((r.clone(), g.start));
-                self.reference = Some(r.clone());
-                cur_ref = Some(r);
-                cur_off = self.ref_start - 1;
-                cur_end = self.ref_end;
+                self.slices[sn].built_end = self.ref_end;
+                self.reference = Some(r);
+            }
+        }
+        return Ok((embed_ref, no_ref));
+        }
+    }
+
+    /// The records of the prepared container into its slices' blocks, the compression header.
+    pub fn encode_rest(&mut self, ec: &mut EncCtx) -> Result<(), ()> {
+        let version = ec.major << 8 | ec.minor;
+        let (embed_ref, no_ref) = match self.prep.take() {
+            Some(Ok(v)) => v,
+            _ => return Err(()),
+        };
+        let bams = std::mem::take(&mut self.bams);
+        let sub = sub_matrix();
+        let nslices = self.curr_slice as usize;
+        let mut md_buf = Vec::new();
+        {
+        let mut r1 = 0usize;
+        let mut cur_ref: Option<std::sync::Arc<Vec<u8>>> = self.reference.clone();
+        let mut cur_off = self.ref_start - 1;
+        let mut cur_end = self.ref_end;
+        for sn in 0..nslices {
+            if embed_ref == 2
+                && let Some((r, start)) = &self.slices[sn].built
+            {
+                cur_ref = Some(r.clone());
+                cur_off = start - 1;
+                cur_end = self.slices[sn].built_end;
             }
             let mut first_base = i64::MAX;
             let mut last_base = i64::MIN;
@@ -2254,9 +2423,13 @@ impl Container {
                 }
             }
         }
-        break;
         }
-        self.bams = bams;
+        // Link our bams[] array onto the spare bam list for reuse
+        let mut sp = ec.spare.lock().unwrap_or_else(|e| e.into_inner());
+        if sp.len() < 4 {
+            sp.push(bams);
+        }
+        drop(sp);
 
         self.stats[DS_RI].encoding();
         let multi_ref = self.stats[DS_RI].nvals > 1;
@@ -2329,13 +2502,24 @@ impl Container {
         // compression header
         let ap_delta = self.pos_sorted;
         self.comp_hdr_block = Some(encode_compression_header(self, ap_delta, no_ref, embed_ref));
+        // the reference is in the blocks now: let it go while the container waits to be compressed and written
+        self.reference = None;
+        for sl in self.slices.iter_mut() {
+            sl.built = None;
+        }
         Ok(())
     }
 
     /// The rest of cram_encode_container, the containers taken in file order: the tags it used first into
     /// fd->tags_used, its blocks compressed (cram_compress_slice), the landmarks.
     pub fn compress(&mut self, cx: &mut CompCtx) -> Result<(), ()> {
-        let version = cx.o.major << 8 | cx.minor;
+        self.compress_blocks(cx, None)?;
+        self.layout(cx);
+        Ok(())
+    }
+
+    /// The blocks' compression, with `ahead` (see Spec): the blocks left for later and the data replaced.
+    pub fn compress_blocks(&mut self, cx: &mut CompCtx, mut ahead: Option<&mut Vec<Ahead>>) -> Result<(), ()> {
         let mut has_metrics: HashMap<u32, bool> = HashMap::new();
         for &key in &self.new_tags {
             cx.tag_metrics.entry(key).or_default();
@@ -2345,8 +2529,20 @@ impl Container {
         }
         let nslices = self.curr_slice as usize;
         for i in 0..nslices {
-            compress_slice(&mut self.slices[i], cx, &has_metrics)?;
+            compress_slice(&mut self.slices[i], cx, &has_metrics, ahead.as_deref_mut().map(|a| (i, a)))?;
         }
+        Ok(())
+    }
+
+    /// A block of slice `si` (for the blocks compressed later).
+    pub fn block_mut(&mut self, si: usize, bi: usize) -> &mut Blk {
+        &mut self.slices[si].blocks[bi]
+    }
+
+    /// The rest of cram_encode_container once the blocks are compressed: the landmarks and the length.
+    pub fn layout(&mut self, cx: &CompCtx) {
+        let version = cx.o.major << 8 | cx.minor;
+        let nslices = self.curr_slice as usize;
 
         // landmarks
         let hdr_size = self.comp_hdr_block.as_ref().unwrap().file_size();
@@ -2373,7 +2569,6 @@ impl Container {
             }
         }
         self.length += slice_offset;
-        Ok(())
     }
 
     /// cram_encode_slice
@@ -2386,7 +2581,7 @@ impl Container {
         s.record_counter = record_counter;
 
         // blocks by data series: [content id] -> data
-        let mut out = SliceOut { core: Bits::new(), ext: HashMap::new() };
+        let mut out = SliceOut { core: Bits::new(), ext: vec![None; DS_END] };
         // the blocks cram_allocate_block creates, in data-series order
         let mut alloc: Vec<i32> = Vec::new();
         for id in DS_QS..DS_TN {
@@ -2395,7 +2590,7 @@ impl Container {
             }
         }
         for &id in &alloc {
-            out.ext.entry(id).or_default();
+            out.ext[id as usize].get_or_insert_default();
         }
 
         let mut last_pos = s.ref_seq_start;
@@ -2473,7 +2668,7 @@ impl Container {
             b.uplen();
             blocks[DS_REF] = Some(b);
         }
-        for (id, data) in out.ext.drain() {
+        for (id, data) in out.ext.into_iter().enumerate().filter_map(|(i, d)| d.map(|d| (i as i32, d))) {
             let mut b = Blk::new(EXTERNAL, id);
             b.data = data;
             b.uplen();
@@ -2541,7 +2736,7 @@ impl Container {
         // the records are kept for the index of a multi-ref slice; their bulk is not
         s.seqs = Vec::new();
         s.features = Vec::new();
-        s.pair = [HashMap::new(), HashMap::new()];
+        s.pair = [FxMap::default(), FxMap::default()];
         Ok(())
     }
 }
@@ -2568,7 +2763,16 @@ fn validate_md5(ec: &mut EncCtx, id: i32) -> Result<(), ()> {
 /// cram_compress_slice: each block by its own metrics (a data series', a tag's, or none), so the blocks are
 /// compressed independently, in parallel with threads: one job per block, its passes in cram_compress_slice's
 /// order (the data series it names first, then every block still RAW with method_f).
-fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bool>) -> Result<(), ()> {
+/// A block of a container compressed ahead: left for later (Spec), or compressed and its data kept.
+pub struct Ahead {
+    pub slice: usize,
+    pub blk: usize,
+    /// Method, level, strategy; whether more passes would follow if it did not come out smaller.
+    pub deferred: Option<(i32, i32, i32, bool)>,
+    pub orig: Option<Vec<u8>>,
+}
+
+fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bool>, ahead: Option<(usize, &mut Vec<Ahead>)>) -> Result<(), ()> {
     let o = cx.o;
     let level = o.level;
     let v31 = (o.major << 8 | cx.minor) >= 0x301;
@@ -2618,7 +2822,7 @@ fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bo
     first[DS_RN] = Some((method_rn, level));
     first[DS_NS] = Some((method, level));
 
-    type Job<'b> = (&'b mut Blk, Option<&'b mut Metrics>, Vec<(i32, i32)>);
+    type Job<'b> = (usize, &'b mut Blk, Option<&'b mut Metrics>, Vec<(i32, i32)>);
     let mut ds_metrics: Vec<Option<&mut Metrics>> = cx.metrics.iter_mut().map(Some).collect();
     let mut tag_metrics: HashMap<u32, &mut Metrics> = cx
         .tag_metrics
@@ -2629,37 +2833,56 @@ fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bo
     let mut jobs: Vec<Job> = Vec::new();
     let (core, rest) = s.blocks.split_first_mut().unwrap();
     if level > 5 && core.uncomp > 500 {
-        jobs.push((core, None, vec![(1 << GZIP, 1)]));
+        jobs.push((0, core, None, vec![(1 << GZIP, 1)]));
     }
-    for (b, key) in rest.iter_mut().zip(&s.tag_keys[1..]) {
+    for (i, (b, key)) in rest.iter_mut().zip(&s.tag_keys[1..]).enumerate() {
         match key {
             Some(k) => {
                 let m = tag_metrics.remove(k);
-                jobs.push((b, m, vec![(method, level)]));
+                jobs.push((i + 1, b, m, vec![(method, level)]));
             }
             None => {
                 let id = b.id as usize;
                 let mut passes: Vec<(i32, i32)> = first[id].into_iter().collect();
                 passes.push((method_f, level));
                 let m = ds_metrics[id].take();
-                jobs.push((b, m, passes));
+                jobs.push((i + 1, b, m, passes));
             }
         }
     }
-    let run = |(b, mut m, passes): Job| -> Result<(), ()> {
-        for (meth, lvl) in passes {
-            compress_block(&o, b, m.as_deref_mut(), meth, lvl)?;
+    let spec = ahead.is_some();
+    // Ok(Some(..)) when compressed ahead: what was left for later, and the data replaced
+    type Done = Option<(usize, Option<(i32, i32, i32, bool)>, Option<Vec<u8>>)>;
+    let run = |(bi, b, mut m, passes): Job| -> Result<Done, ()> {
+        if !spec {
+            for (meth, lvl) in passes {
+                compress_block(&o, b, m.as_deref_mut(), meth, lvl)?;
+            }
+            return Ok(None);
         }
-        Ok(())
+        let mut sp = Spec::default();
+        let n = passes.len();
+        for (k, (meth, lvl)) in passes.into_iter().enumerate() {
+            compress_block3(&o, b, m.as_deref_mut(), meth, lvl, false, Some(&mut sp))?;
+            if let Some((dm, dl, ds)) = sp.deferred {
+                return Ok(Some((bi, Some((dm, dl, ds, k + 1 < n)), sp.orig)));
+            }
+        }
+        Ok(Some((bi, None, sp.orig)))
     };
-    if o.threads > 1 {
+    let done: Vec<Done> = if o.threads > 1 && !spec {
         // the largest first, so that a big block does not start last
-        jobs.sort_by_key(|j| std::cmp::Reverse(j.0.uncomp));
+        jobs.sort_by_key(|j| std::cmp::Reverse(j.1.uncomp));
         let fs: Vec<_> = jobs.into_iter().map(|j| move || run(j)).collect();
-        par_run(o.threads, fs).into_iter().collect::<Result<Vec<()>, ()>>()?;
+        par_run(o.threads, fs).into_iter().collect::<Result<Vec<Done>, ()>>()?
     } else {
-        for j in jobs {
-            run(j)?;
+        jobs.into_iter().map(run).collect::<Result<Vec<Done>, ()>>()?
+    };
+    if let Some((si, out)) = ahead {
+        for (blk, deferred, orig) in done.into_iter().flatten() {
+            if deferred.is_some() || orig.is_some() {
+                out.push(Ahead { slice: si, blk, deferred, orig });
+            }
         }
     }
     Ok(())

@@ -3,7 +3,7 @@
 //! container encoded and written (cram_flush_container), the .crai lines of --write-index (cram_index_slice) and
 //! the EOF container (cram_close).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -169,6 +169,10 @@ pub struct CramWriter {
     /// Set by a failed write or encode: nothing more is written, close fails.
     failed: bool,
     threads: usize,
+    /// Records to reuse for the container's copies.
+    spare_recs: Vec<Record>,
+    /// The reference of the last single-reference container prepared (-1: none).
+    prep_tid: i32,
 }
 
 /// The parts of cram_fd a container's records need while they are encoded (on any thread).
@@ -176,20 +180,22 @@ struct Shared {
     major: i32,
     minor: i32,
     refs: Refs,
-    rg: HashMap<Vec<u8>, i32>,
+    rg: encode::FxMap<Vec<u8>, i32>,
     m5: Vec<Option<Vec<u8>>>,
     validated: Mutex<Vec<bool>>,
     /// fd->embed_ref, fd->no_ref, fd->no_ref_counter (fd->ref_lock): new containers take them, encoding changes them.
     fdref: Mutex<FdRef>,
     /// @SQ LN of each reference.
     ln: Vec<i64>,
+    /// Records of encoded containers, to be reused (fd->bl).
+    spare: Mutex<Vec<Vec<Record>>>,
 }
 
 impl Shared {
     fn new(
         o: &CramOpts,
         refs: Refs,
-        rg: HashMap<Vec<u8>, i32>,
+        rg: encode::FxMap<Vec<u8>, i32>,
         m5: Vec<Option<Vec<u8>>>,
         validated: Vec<bool>,
         ln: Vec<i64>,
@@ -203,6 +209,7 @@ impl Shared {
             validated: Mutex::new(validated),
             fdref: Mutex::new(FdRef { embed_ref: o.embed_ref, no_ref: o.no_ref, no_ref_counter: 0 }),
             ln,
+            spare: Mutex::new(Vec::new()),
         }
     }
 
@@ -212,6 +219,20 @@ impl Shared {
 
     /// cram_encode_container up to the compression.
     fn encode_records(&self, c: &mut Container) -> Result<(), ()> {
+        self.with_ctx(|ec| c.encode_records(ec))
+    }
+
+    /// Container::prepare: the reference mode, on the writing thread (an error is kept for the encoder).
+    fn prepare(&self, c: &mut Container) {
+        let _ = self.with_ctx(|ec| c.prepare(ec));
+    }
+
+    /// Container::encode_rest, on an encoding thread.
+    fn encode_rest(&self, c: &mut Container) -> Result<(), ()> {
+        self.with_ctx(|ec| c.encode_rest(ec))
+    }
+
+    fn with_ctx<T>(&self, f: impl FnOnce(&mut EncCtx) -> T) -> T {
         let mut ec = EncCtx {
             major: self.major,
             minor: self.minor,
@@ -221,8 +242,9 @@ impl Shared {
             validated: &self.validated,
             fdref: &self.fdref,
             ln: &self.ln,
+            spare: &self.spare,
         };
-        c.encode_records(&mut ec)
+        f(&mut ec)
     }
 }
 
@@ -250,6 +272,29 @@ impl Sink {
         }
         self.pos += b.len() as u64;
         Ok(())
+    }
+
+    fn cx(&mut self) -> CompCtx<'_> {
+        CompCtx {
+            o: self.o,
+            minor: self.minor,
+            use_rans: self.use_rans,
+            use_tok: self.use_tok,
+            metrics: &mut self.metrics,
+            tag_metrics: &mut self.tag_metrics,
+            tags_global: &mut self.tags_global,
+        }
+    }
+
+    /// The state the compression goes by, to start over from.
+    fn snapshot(&self) -> Snap {
+        Snap { metrics: self.metrics.clone(), tag_metrics: self.tag_metrics.clone(), tags_global: self.tags_global.clone() }
+    }
+
+    fn restore(&mut self, s: &Snap) {
+        self.metrics.clone_from(&s.metrics);
+        self.tag_metrics.clone_from(&s.tag_metrics);
+        self.tags_global = s.tags_global.clone();
     }
 
     /// The rest of cram_flush_container_mt for a container whose records are encoded: the metrics reset at a
@@ -344,30 +389,142 @@ impl Sink {
 /// A job for the record encoders: the container's number in the file, the container, the metrics reset.
 type Job = (u64, Container, bool);
 
+/// The compression state (Sink's metrics and fd->tags_used) as it was before a container.
+struct Snap {
+    metrics: Vec<Metrics>,
+    tag_metrics: HashMap<u32, Metrics>,
+    tags_global: crate::khash::KHash<u8>,
+}
+
+/// A block left for the compressing threads: container number, its index in the container's `ahead`, the data,
+/// method, level, strategy.
+type CJob = (u64, usize, Vec<u8>, i32, i32, i32);
+
+/// What the encoders and the compressing threads hand the writer thread (with more than one thread).
+struct Inbox {
+    encoded: BTreeMap<u64, (Result<Container, ()>, bool)>,
+    /// Compressed blocks: container number, index, the data given, the compressed data (None: failed).
+    results: Vec<(u64, usize, Vec<u8>, Option<Vec<u8>>)>,
+    /// The encoders are done.
+    closed: bool,
+}
+
+struct Ahead2 {
+    inbox: Mutex<Inbox>,
+    cv: Condvar,
+    jobs: Mutex<(VecDeque<CJob>, bool)>,
+    jcv: Condvar,
+}
+
+/// A container compressed ahead of the ones before it are written.
+struct Flight {
+    seq: u64,
+    c: Result<Container, ()>,
+    reset: bool,
+    snap: Option<Snap>,
+    /// Compressing it ahead failed: it is compressed again in turn, as without threads.
+    plan_err: bool,
+    ahead: Vec<encode::Ahead>,
+    /// For each of `ahead` left for later: the data given back, and its compression.
+    res: Vec<Option<(Vec<u8>, Option<Vec<u8>>)>>,
+    pending: usize,
+}
+
 /// What the writer thread tells the caller: the containers written, the last one's RI count, a failure.
 struct PipeState {
     done: Mutex<(u64, i32)>,
     cv: Condvar,
     failed: AtomicBool,
+    /// The containers whose records are encoded.
+    encoded: Mutex<u64>,
+    encoded_cv: Condvar,
 }
 
 /// Containers encoded on `threads` worker threads at once (their records, cram_encode_container up to the
-/// compression), and compressed and written in file order by one writer thread, its blocks compressed in parallel.
-/// Only the compression goes by state from the containers before, so the bytes are those written without threads.
+/// compression), after the calling thread has settled their reference mode in order (Container::prepare), and
+/// compressed and written in file order by one writer thread: with one thread there, with more ahead of their turn
+/// (start_ahead). Only the reference mode and the compression go by state from the containers before, so the bytes
+/// are those written without threads.
 struct Pipe {
     jobs: Option<SyncSender<Job>>,
     workers: Vec<JoinHandle<()>>,
     writer: Option<JoinHandle<Box<Sink>>>,
     state: Arc<PipeState>,
     submitted: u64,
+    /// The writer thread's inbox when it compresses ahead (more than one thread).
+    ahead: Option<Arc<Ahead2>>,
 }
 
 impl Pipe {
-    fn start(threads: usize, shared: Arc<Shared>, mut sink: Box<Sink>) -> Pipe {
+    fn start(threads: usize, shared: Arc<Shared>, sink: Box<Sink>) -> Pipe {
+        if threads > 1 {
+            return Self::start_ahead(threads, shared, sink);
+        }
+        Self::start_inorder(threads, shared, sink)
+    }
+
+    /// With more than one thread: the containers are encoded on the threads, and compressed ahead of their turn (see
+    /// Spec): the blocks whose method the metrics have settled go to the threads, so that the containers' blocks
+    /// compress at once, and the writer thread checks, in file order, that each came out as the metrics assumed,
+    /// starting over from there without threads where one did not. The bytes are those written without threads.
+    fn start_ahead(threads: usize, shared: Arc<Shared>, sink: Box<Sink>) -> Pipe {
+        let (jtx, jrx) = sync_channel::<Job>(1);
+        let jrx = Arc::new(Mutex::new(jrx));
+        let state = Arc::new(PipeState {
+            done: Mutex::new((0, 0)),
+            cv: Condvar::new(),
+            failed: AtomicBool::new(false),
+            encoded: Mutex::new(0),
+            encoded_cv: Condvar::new(),
+        });
+        let ab = Arc::new(Ahead2 {
+            inbox: Mutex::new(Inbox { encoded: BTreeMap::new(), results: Vec::new(), closed: false }),
+            cv: Condvar::new(),
+            jobs: Mutex::new((VecDeque::new(), false)),
+            jcv: Condvar::new(),
+        });
+        let max_enc = 2;
+        let mut workers = Vec::new();
+        for _ in 0..threads {
+            let (jrx, shared, state, ab) = (jrx.clone(), shared.clone(), state.clone(), ab.clone());
+            workers.push(std::thread::spawn(move || {
+                loop {
+                    let job = jrx.lock().unwrap().recv();
+                    let Ok((seq, mut c, reset)) = job else { break };
+                    let r = if state.failed.load(Ordering::Relaxed) {
+                        Err(())
+                    } else {
+                        shared.encode_rest(&mut c).map(|_| c)
+                    };
+                    *state.encoded.lock().unwrap() += 1;
+                    state.encoded_cv.notify_all();
+                    let mut g = ab.inbox.lock().unwrap();
+                    // the writer thread takes them in order: wait while too many are ahead of it
+                    while g.encoded.len() >= max_enc && g.encoded.keys().next().is_some_and(|&k| k < seq) {
+                        g = ab.cv.wait(g).unwrap();
+                    }
+                    g.encoded.insert(seq, (r, reset));
+                    drop(g);
+                    ab.cv.notify_all();
+                }
+            }));
+        }
+        let (st, ab2) = (state.clone(), ab.clone());
+        let writer = std::thread::spawn(move || run_ahead(sink, st, ab2, threads));
+        Pipe { jobs: Some(jtx), workers, writer: Some(writer), state, submitted: 0, ahead: Some(ab) }
+    }
+
+    fn start_inorder(threads: usize, shared: Arc<Shared>, mut sink: Box<Sink>) -> Pipe {
         let (jtx, jrx) = sync_channel::<Job>(1);
         let jrx = Arc::new(Mutex::new(jrx));
         let (rtx, rrx) = sync_channel::<(u64, Result<Container, ()>, bool)>(1);
-        let state = Arc::new(PipeState { done: Mutex::new((0, 0)), cv: Condvar::new(), failed: AtomicBool::new(false) });
+        let state = Arc::new(PipeState {
+            done: Mutex::new((0, 0)),
+            cv: Condvar::new(),
+            failed: AtomicBool::new(false),
+            encoded: Mutex::new(0),
+            encoded_cv: Condvar::new(),
+        });
         let mut workers = Vec::new();
         for _ in 0..threads {
             let (jrx, rtx, shared, state) = (jrx.clone(), rtx.clone(), shared.clone(), state.clone());
@@ -379,8 +536,10 @@ impl Pipe {
                     let r = if state.failed.load(Ordering::Relaxed) {
                         Err(())
                     } else {
-                        shared.encode_records(&mut c).map(|_| c)
+                        shared.encode_rest(&mut c).map(|_| c)
                     };
+                    *state.encoded.lock().unwrap() += 1;
+                    state.encoded_cv.notify_all();
                     if rtx.send((seq, r, reset)).is_err() {
                         break;
                     }
@@ -420,7 +579,7 @@ impl Pipe {
             }
             sink
         });
-        Pipe { jobs: Some(jtx), workers, writer: Some(writer), state, submitted: 0 }
+        Pipe { jobs: Some(jtx), workers, writer: Some(writer), state, submitted: 0, ahead: None }
     }
 
     fn submit(&mut self, c: Container, reset: bool) -> Result<(), ()> {
@@ -430,6 +589,14 @@ impl Pipe {
         let seq = self.submitted;
         self.submitted += 1;
         self.jobs.as_ref().unwrap().send((seq, c, reset)).map_err(|_| ())
+    }
+
+    /// Waits until the records of every container submitted are encoded.
+    fn wait_encoded(&self) {
+        let mut e = self.state.encoded.lock().unwrap();
+        while *e < self.submitted && !self.state.failed.load(Ordering::Relaxed) {
+            e = self.state.encoded_cv.wait(e).unwrap();
+        }
     }
 
     /// Waits for every container submitted to be written: the last one's RI count, Err after a failure.
@@ -447,9 +614,216 @@ impl Pipe {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
+        if let Some(ab) = &self.ahead {
+            ab.inbox.lock().unwrap().closed = true;
+            ab.cv.notify_all();
+        }
         let sink = self.writer.take().unwrap().join().unwrap_or_else(|_| std::process::abort());
         (sink, !self.state.failed.load(Ordering::Relaxed))
     }
+}
+
+/// The writer thread compressing ahead (Pipe::start_ahead), with its compressing threads.
+fn run_ahead(mut sink: Box<Sink>, st: Arc<PipeState>, ab: Arc<Ahead2>, threads: usize) -> Box<Sink> {
+    let pool: Vec<JoinHandle<()>> = (0..threads)
+        .map(|_| {
+            let ab = ab.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let job = {
+                        let mut q = ab.jobs.lock().unwrap();
+                        loop {
+                            if let Some(j) = q.0.pop_front() {
+                                break Some(j);
+                            }
+                            if q.1 {
+                                break None;
+                            }
+                            q = ab.jcv.wait(q).unwrap();
+                        }
+                    };
+                    let Some((seq, idx, data, m, l, s)) = job else { break };
+                    let c = encode::compress_deferred(&data, m, l, s);
+                    ab.inbox.lock().unwrap().results.push((seq, idx, data, c));
+                    ab.cv.notify_all();
+                }
+            })
+        })
+        .collect();
+    let max_flight = threads + 2;
+    let mut fl: VecDeque<Flight> = VecDeque::new();
+    let mut next_plan = 0u64;
+    loop {
+        // write the containers whose blocks are all back, in order
+        while fl.front().is_some_and(|f| f.pending == 0) {
+            let f = fl.pop_front().unwrap();
+            land(&mut sink, &st, &ab, f, &mut fl);
+        }
+        let mut g = ab.inbox.lock().unwrap();
+        if !g.results.is_empty() {
+            let rs = std::mem::take(&mut g.results);
+            drop(g);
+            for r in rs {
+                take_result(&mut fl, r);
+            }
+            continue;
+        }
+        if fl.len() < max_flight
+            && let Some((c, reset)) = g.encoded.remove(&next_plan)
+        {
+            drop(g);
+            ab.cv.notify_all();
+            let mut f = Flight { seq: next_plan, c, reset, snap: None, plan_err: false, ahead: Vec::new(), res: Vec::new(), pending: 0 };
+            next_plan += 1;
+            plan(&mut sink, &st, &ab, &mut f);
+            fl.push_back(f);
+            continue;
+        }
+        if g.closed && g.encoded.is_empty() && fl.is_empty() {
+            break;
+        }
+        drop(ab.cv.wait(g).unwrap());
+    }
+    ab.jobs.lock().unwrap().1 = true;
+    ab.jcv.notify_all();
+    for p in pool {
+        let _ = p.join();
+    }
+    sink
+}
+
+fn take_result(fl: &mut VecDeque<Flight>, (seq, idx, data, c): (u64, usize, Vec<u8>, Option<Vec<u8>>)) {
+    if let Some(f) = fl.iter_mut().find(|f| f.seq == seq) {
+        f.res[idx] = Some((data, c));
+        f.pending -= 1;
+    }
+}
+
+/// Compresses a container ahead: the metrics reset, their state kept, the blocks compressed or left to the threads.
+fn plan(sink: &mut Sink, st: &PipeState, ab: &Ahead2, f: &mut Flight) {
+    if st.failed.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(c) = &mut f.c else { return };
+    if f.reset {
+        for m in sink.metrics.iter_mut() {
+            m.reset();
+        }
+    }
+    f.snap = Some(sink.snapshot());
+    f.ahead.clear();
+    if c.compress_blocks(&mut sink.cx(), Some(&mut f.ahead)).is_err() {
+        f.plan_err = true;
+    }
+    f.res = (0..f.ahead.len()).map(|_| None).collect();
+    let mut q = ab.jobs.lock().unwrap();
+    for (i, a) in f.ahead.iter().enumerate() {
+        if let Some((m, l, s, _)) = a.deferred {
+            let data = std::mem::take(&mut c.block_mut(a.slice, a.blk).data);
+            q.0.push_back((f.seq, i, data, m, l, s));
+            f.pending += 1;
+        }
+    }
+    drop(q);
+    ab.jcv.notify_all();
+}
+
+/// Puts a container's blocks back as they were before it was compressed ahead.
+fn unplan(f: &mut Flight) {
+    let Ok(c) = &mut f.c else { return };
+    for (i, a) in f.ahead.drain(..).enumerate() {
+        let b = c.block_mut(a.slice, a.blk);
+        if a.deferred.is_some() {
+            if let Some((data, _)) = f.res[i].take() {
+                b.data = data;
+            }
+        } else if let Some(o) = a.orig {
+            b.data = o;
+        }
+        b.method = encode::RAW;
+        b.comp = b.uncomp;
+    }
+    f.res.clear();
+    f.plan_err = false;
+}
+
+/// The container first in file order, its blocks all back: written when they came out as the metrics assumed,
+/// else compressed again from the state before it, and the ones after it compressed ahead again from there.
+fn land(sink: &mut Sink, st: &PipeState, ab: &Ahead2, mut f: Flight, fl: &mut VecDeque<Flight>) {
+    let mut ri = 0;
+    if !st.failed.load(Ordering::Relaxed) {
+        match &mut f.c {
+            Err(()) => {
+                sink.encode_failed();
+                st.failed.store(true, Ordering::Relaxed);
+            }
+            Ok(c) => {
+                ri = c.ri_count;
+                let mut ok = !f.plan_err;
+                if ok {
+                    for (i, a) in f.ahead.iter().enumerate() {
+                        let (Some((_, _, _, more)), Some((_, r))) = (a.deferred, &f.res[i]) else { continue };
+                        let b = c.block_mut(a.slice, a.blk);
+                        match r {
+                            Some(v) if (v.len() as i64) < b.uncomp as i64 => {}
+                            Some(_) if !more => {}
+                            _ => ok = false,
+                        }
+                    }
+                }
+                if ok {
+                    for (i, a) in f.ahead.iter().enumerate() {
+                        let (Some((m, _, _, _)), Some((data, r))) = (a.deferred, f.res[i].take()) else { continue };
+                        let b = c.block_mut(a.slice, a.blk);
+                        match r {
+                            Some(v) if (v.len() as i64) < b.uncomp as i64 => {
+                                b.comp = v.len() as i32;
+                                b.data = v;
+                                b.method = encode::methmap(m);
+                            }
+                            _ => b.data = data,
+                        }
+                    }
+                    c.layout(&sink.cx());
+                    if sink.write_container(c).is_err() {
+                        st.failed.store(true, Ordering::Relaxed);
+                    }
+                } else {
+                    // start over from the state before this container, without threads for it
+                    while fl.iter().any(|g| g.pending > 0) {
+                        let mut g = ab.inbox.lock().unwrap();
+                        while g.results.is_empty() {
+                            g = ab.cv.wait(g).unwrap();
+                        }
+                        let rs = std::mem::take(&mut g.results);
+                        drop(g);
+                        for r in rs {
+                            take_result(fl, r);
+                        }
+                    }
+                    let snap = f.snap.take().unwrap();
+                    unplan(&mut f);
+                    sink.restore(&snap);
+                    let c = f.c.as_mut().unwrap();
+                    let r = c.compress(&mut sink.cx());
+                    if r.is_err() {
+                        sink.encode_failed();
+                        st.failed.store(true, Ordering::Relaxed);
+                    } else if sink.write_container(c).is_err() {
+                        st.failed.store(true, Ordering::Relaxed);
+                    }
+                    for g in fl.iter_mut() {
+                        unplan(g);
+                        plan(sink, st, ab, g);
+                    }
+                }
+            }
+        }
+    }
+    drop(f);
+    let mut d = st.done.lock().unwrap();
+    *d = (d.0 + 1, ri);
+    st.cv.notify_all();
 }
 
 /// full_path: an absolute name for a reference given as relative (getcwd + "/").
@@ -486,7 +860,7 @@ impl CramWriter {
         CramWriter {
             file_id,
             multi_seq_user: o.multi_seq,
-            shared: Arc::new(Shared::new(&o, Refs::new(Vec::new(), Vec::new(), Vec::new()), HashMap::new(), Vec::new(), Vec::new(), Vec::new())),
+            shared: Arc::new(Shared::new(&o, Refs::new(Vec::new(), Vec::new(), Vec::new()), Default::default(), Vec::new(), Vec::new(), Vec::new())),
             o,
             ref_fn: None,
             sink: Some(Box::new(sink)),
@@ -501,6 +875,8 @@ impl CramWriter {
             index_bytes: None,
             failed: false,
             threads: 0,
+            spare_recs: Vec::new(),
+            prep_tid: -1,
         }
     }
 
@@ -598,7 +974,7 @@ impl CramWriter {
             sq_line.push(line);
             names.push(name);
         }
-        let rg: HashMap<Vec<u8>, i32> = hr.rg_names().into_iter().enumerate().map(|(i, n)| (n, i as i32)).collect();
+        let rg: encode::FxMap<Vec<u8>, i32> = hr.rg_names().into_iter().enumerate().map(|(i, n)| (n, i as i32)).collect();
         let refs = Refs::new(names.clone(), m5.clone(), ur);
         if let Some(r) = reference {
             if refs.set_reference(r).is_err() {
@@ -813,7 +1189,23 @@ impl CramWriter {
             }
             c.s_num_bases += qlen;
         }
-        c.bams.push(b.clone());
+        // a spare record's buffer for the copy (bam_copy1 into the container's bams)
+        if self.spare_recs.is_empty()
+            && let Some(v) = self.shared.spare.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        {
+            self.spare_recs = v;
+        }
+        let c = self.ctr.as_mut().unwrap();
+        match self.spare_recs.pop() {
+            Some(mut r) => {
+                let mut data = std::mem::take(&mut r.data);
+                data.clear();
+                data.extend_from_slice(&b.data);
+                r = Record { data, ..*b };
+                c.bams.push(r);
+            }
+            None => c.bams.push(b.clone()),
+        }
         c.curr_rec += 1;
         c.curr_c_rec += 1;
         c.s_aux_bytes += (b.data.len() - b.aux_off()) as i64;
@@ -855,10 +1247,23 @@ impl CramWriter {
     fn flush_container(&mut self, mut c: Container) -> Result<(), ()> {
         let reset = (c.n_mapped as f64) < 0.3 * c.curr_rec as f64 && self.last_mapped as f64 > 0.7 * c.max_rec as f64;
         self.last_mapped = (c.n_mapped as i64 * (c.max_rec as i64 + 1) / (c.curr_rec as i64 + 1)) as i32;
-        if self.threads > 1 {
+        if self.threads >= 1 {
             if self.pipe.is_none() {
                 let sink = self.sink.take().unwrap();
                 self.pipe = Some(Pipe::start(self.threads, self.shared.clone(), sink));
+            }
+            // the reference mode here, in container order; the records on the threads
+            if !self.pipe.as_ref().unwrap().state.failed.load(Ordering::Relaxed) {
+                // On to the next reference (sorted input): the containers still encoding against the last one
+                // finish first, so that it is freed before the next is loaded, as htslib's are.
+                let tid = c.bams.first().map_or(-1, |b| b.tid);
+                if !c.multi_seq && tid >= 0 && self.prep_tid >= 0 && tid != self.prep_tid {
+                    self.pipe.as_ref().unwrap().wait_encoded();
+                }
+                if !c.multi_seq {
+                    self.prep_tid = tid;
+                }
+                self.shared.prepare(&mut c);
             }
             if self.pipe.as_mut().unwrap().submit(c, reset).is_err() {
                 self.failed = true;

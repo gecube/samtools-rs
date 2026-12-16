@@ -4,6 +4,7 @@
 
 const HASH_UPPER: f64 = 0.77;
 
+#[derive(Clone)]
 pub struct KHash<V: Default> {
     pub n_buckets: u32,
     pub size: u32,
