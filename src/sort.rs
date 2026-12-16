@@ -1207,9 +1207,11 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         // with the multithreaded reader (same records, faster).
         let th = if uncomp { 0 } else { nthreads };
         let hin = if kind == crate::textin::Kind::Sam {
-            crate::samin::SamIn::with_threads(src, compressed, th).ok().and_then(|mut s| s.read_header().ok().map(|h| (h, Rd::Sam(s))))
+            // SAM is parsed as samtools parses merge inputs: on one thread (sam_set_threads would change how a
+            // line that does not parse is lost).
+            crate::samin::SamIn::with_threads(src, compressed, 0).ok().and_then(|mut s| s.read_header().ok().map(|h| (h, Rd::Sam(s))))
         } else {
-            let mut rd = Bgzf::new(src, th);
+            let mut rd = Bgzf::new_st_errors(src, th);
             Header::read(&mut rd).ok().map(|h| (h, Rd::Bam(rd)))
         };
         let (mut hin, rd) = match hin {

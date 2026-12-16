@@ -111,7 +111,21 @@ bytes the contract compares is ported from the C.
 - The BAI is built by the ported htslib algorithm with an emulated khash, written uncompressed like htslib's
   ("wu"); `-c`/`-m` (CSI) are refused.
 - The index's final offset is the offset after the last record, not noodles' position after the EOF read.
-- A BGZF stream cut inside a block header is an error (noodles reports a clean EOF).
+- A BGZF stream cut inside a block fails as htslib's bgzf_read_block does, with its message: "Failed to read BGZF
+  header at offset N" (noodles takes a cut header for a clean EOF) or "Failed to read BGZF block data at offset N
+  expected X bytes; hread returned Y" (the header comes from the last 128 KiB read, kept for this, so a pipe gets it
+  too), then bgzf_read's "Read block operation failed with error E after N of M bytes" (the bytes of the read the
+  caller asked for: bam_read1's 4, 32, ...; bcf_read1's 32, shared, indiv) or bgzf_peek's; getline (SAM, VCF text) adds
+  nothing. fp->errcode then fails later reads and the close: view's "error closing ...: -1", bcftools view's
+  "[E::bcf_sr_destroy1] Error on closing". With `-@` (`--threads` for bcftools view and index) htslib's reader thread
+  meets the cut silently and the read fails with error 4: only bgzf_read's line. samtools merge reads its inputs on
+  the calling thread: the port still decodes BAM inputs on `-@` threads but reports the cut as without them, and
+  parses SAM inputs on one thread. How far the C got before the cut with threads depends on timing (fastq -@'s
+  "processed N reads", BCF and SAM with threads), so that is not compared. bcftools' synced reader (view, query,
+  filter, call) hands records on a position at a time, once the next position's first record is read; a read or
+  parse error drops what it holds. filter's error() leaves the output as htslib had flushed it (Writer::abandon).
+  fastq's "Error writing to FASTx files." gives errno ENOENT, as htslib leaves it on macOS (none after SAM read with
+  `-@`). cat reads stdin (`-`).
 - `-@ N` switches noodles-bgzf to its multithreaded reader, compresses the BGZF blocks written on N threads, and, for
   SAM output, formats in batches on N threads with htslib's batch rule: identical output, and on a corrupt record the
   same truncation as samtools (the whole batch holding it is dropped, unlike without `-@`).

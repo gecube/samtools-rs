@@ -819,9 +819,12 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         }
     }
     // check_sam_close on the input.
-    if let Rd::Sam(si) = &rd
-        && let Err(r) = si.close_status()
-    {
+    let closed = match &rd {
+        Rd::Sam(si) => si.close_status(),
+        Rd::Bam(b) if b.failed() => Err(-1),
+        _ => Ok(()),
+    };
+    if let Err(r) = closed {
         eprintln!("samtools view: error closing \"{fn_in}\": {r}");
         ret = 1;
     }

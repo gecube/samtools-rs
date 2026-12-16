@@ -448,10 +448,13 @@ fn tbx_meta(names: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// bcf_index_build3: a CSI (min_shift > 0) or TBI (0) for a BGZF VCF or BCF; the uncompressed index bytes,
-/// or the error code (-2 open, -3 not BGZF, -1 other).
-pub fn build_index(path: &str, min_shift: i32) -> Result<Vec<u8>, i32> {
+/// or the error code (-2 open, -3 not BGZF, -1 other). `n_threads` as hts_set_threads on the input.
+pub fn build_index(path: &str, min_shift: i32, n_threads: i32) -> Result<Vec<u8>, i32> {
     let mut r = match Reader::open(path) {
-        Ok(r) => r,
+        Ok(mut r) => {
+            r.set_threads(n_threads);
+            r
+        }
         Err((Some(r), _)) => {
             return Err(if r.comp != Comp::Bgzf { -3 } else { -1 });
         }

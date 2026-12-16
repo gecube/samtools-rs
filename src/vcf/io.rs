@@ -33,6 +33,12 @@ struct Blocks {
     last_empty: bool,
     /// fp->no_eof_block: bgzf_check_EOF found no EOF block, or its absence was reported at the end of the data.
     no_eof_block: bool,
+    /// fp->errcode after a block cut short (BGZF_ERR_HEADER 2, BGZF_ERR_IO 4; | BGZF_ERR_ZLIB 1 once bgzf_read
+    /// reported it): later reads fail, and hts_close fails.
+    errcode: i32,
+    /// Read by htslib's multithreaded BGZF reader (--threads): its thread finds a block cut short and says nothing;
+    /// the read then fails with BGZF_ERR_IO.
+    mt: bool,
 }
 
 impl Blocks {
@@ -51,6 +57,9 @@ impl Blocks {
 
     /// The next block with data: Ok(Some((addr, data))), Ok(None) at EOF, Err on a damaged block.
     fn next(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
+        if self.errcode != 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
         if self.ateof {
             return Ok(None);
         }
@@ -67,7 +76,10 @@ impl Blocks {
                 return Ok(None);
             }
             let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad BGZF block");
-            if n < 18 || h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 || h[3] & 4 == 0 {
+            if n < 18 {
+                return Err(self.cut(true, n, 0));
+            }
+            if h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 || h[3] & 4 == 0 {
                 return Err(bad());
             }
             let xlen = u16::from_le_bytes([h[10], h[11]]) as usize;
@@ -79,8 +91,9 @@ impl Blocks {
                 return Err(bad());
             }
             let mut rest = vec![0u8; bsize - 18];
-            if self.read_exactish(&mut rest)? < rest.len() {
-                return Err(bad());
+            let got = self.read_exactish(&mut rest)?;
+            if got < rest.len() {
+                return Err(self.cut(false, got, rest.len()));
             }
             let base = self.addr;
             self.addr += bsize as u64;
@@ -98,6 +111,24 @@ impl Blocks {
             }
             return Ok(Some((base, out)));
         }
+    }
+
+    /// bgzf_read_block on a block cut short by the end of the data: its header, or its data (`got` of `want`
+    /// bytes). htslib's message (not from the multithreaded reader) and fp->errcode.
+    fn cut(&mut self, header: bool, got: usize, want: usize) -> io::Error {
+        if self.mt {
+            self.errcode = 4;
+        } else if header {
+            self.errcode |= 2;
+            warn(&format!("[E::bgzf_read_block] Failed to read BGZF header at offset {}", self.addr));
+        } else {
+            self.errcode |= 4;
+            warn(&format!(
+                "[E::bgzf_read_block] Failed to read BGZF block data at offset {} expected {want} bytes; hread returned {got}",
+                self.addr
+            ));
+        }
+        io::Error::from(io::ErrorKind::UnexpectedEof)
     }
 
     fn seek(&mut self, addr: u64) -> io::Result<()> {
@@ -195,6 +226,8 @@ impl Reader {
                     ateof: false,
                     last_empty: false,
                     no_eof_block: false,
+                    errcode: 0,
+                    mt: false,
                 });
             }
             Comp::Gzip => match Gunzip::new(src) {
@@ -252,6 +285,19 @@ impl Reader {
             Ok(()) => Ok(r),
             Err(e) => Err((Some(r), e)),
         }
+    }
+
+    /// What --threads changes for reading (bcf_sr_set_threads, hts_set_threads): how a BGZF block cut short is
+    /// reported.
+    pub fn set_threads(&mut self, n: i32) {
+        if let Some(bg) = &mut self.bg {
+            bg.mt = n > 0;
+        }
+    }
+
+    /// hts_close fails: a BGZF block could not be read.
+    pub fn bgzf_failed(&self) -> bool {
+        self.bg.as_ref().is_some_and(|b| b.errcode != 0)
     }
 
     fn peek(&mut self, n: usize) -> &[u8] {
@@ -396,6 +442,18 @@ impl Reader {
         }
         while self.blk.len() - self.blk_pos < n {
             if !self.next_block() {
+                if let Some(bg) = self.bg.as_mut()
+                    && bg.errcode != 0
+                {
+                    // bgzf_read: the bytes of the current block were taken, then the next block failed.
+                    warn(&format!(
+                        "[E::bgzf_read] Read block operation failed with error {} after {} of {n} bytes",
+                        bg.errcode,
+                        self.blk.len() - self.blk_pos
+                    ));
+                    bg.errcode |= 1;
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                }
                 if self.at_eof_err() {
                     if self.blk.len() == self.blk_pos {
                         self.set_tell_eof();
@@ -546,12 +604,17 @@ impl Reader {
         sh.clear();
         ind.clear();
         let ns = l_shared - 24;
-        match self.read_into(ns + l_indiv, |b| {
-            sh.extend_from_slice(&b[..ns]);
-            ind.extend_from_slice(&b[ns..]);
-        }) {
+        // bcf_read1_core: the shared part, then the per-sample part (bgzf_read's report of a block cut short counts
+        // the bytes of the one it was reading).
+        match self.read_into(ns, |b| sh.extend_from_slice(b)) {
             Ok(true) => {}
             _ => return Err(()),
+        }
+        if l_indiv > 0 {
+            match self.read_into(l_indiv, |b| ind.extend_from_slice(b)) {
+                Ok(true) => {}
+                _ => return Err(()),
+            }
         }
         if rec.rid < 0 || rec.rid as usize >= self.header.ctgs.len() {
             warn(&format!(
@@ -608,6 +671,8 @@ pub(crate) struct HFile {
     inner: Box<dyn Write + Send>,
     buf: Vec<u8>,
     cap: usize,
+    /// Set by Writer::abandon: the buffered bytes are dropped, not written.
+    discard: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HFile {
@@ -627,7 +692,7 @@ impl HFile {
             Some(m) if m.blksize() > 0 => m.blksize() as usize,
             _ => 128 * 1024,
         };
-        HFile { inner, buf: Vec::with_capacity(cap), cap }
+        HFile { inner, buf: Vec::with_capacity(cap), cap, discard: Default::default() }
     }
 
     fn flush_buffer(&mut self) -> io::Result<()> {
@@ -671,6 +736,9 @@ impl Write for HFile {
 
 impl Drop for HFile {
     fn drop(&mut self) {
+        if self.discard.load(std::sync::atomic::Ordering::Relaxed) {
+            self.buf.clear();
+        }
         let _ = self.flush_buffer();
         let _ = self.inner.flush();
     }
@@ -682,13 +750,22 @@ pub struct Writer {
     bg: Option<BgzfOut>,
     plain: Option<Box<dyn Write + Send>>,
     buf: Vec<u8>,
+    discard: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Writer {
+    /// The output as error()'s exit leaves it: what htslib had written stays, what it still held (the hFILE buffer,
+    /// the BGZF block being filled) is lost.
+    pub fn abandon(self) {
+        self.discard.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// mode is one of "v", "z", "b", "u" (bcftools -O); level -1 is the default.
     pub fn create(name: &str, mode: char, level: i32) -> io::Result<Writer> {
         let path = if name.is_empty() || name == "-" { None } else { Some(name) };
-        let out: Box<dyn Write + Send> = Box::new(HFile::new(open_out(path)?, path));
+        let hf = HFile::new(open_out(path)?, path);
+        let discard = hf.discard.clone();
+        let out: Box<dyn Write + Send> = Box::new(hf);
         let lvl = |l: i32| if l < 0 { None } else { Some(l.min(9) as u8) };
         let (is_bcf, bg, plain) = match mode {
             'z' => (false, Some(BgzfOut::new(out, lvl(level), 0)), None),
@@ -696,7 +773,7 @@ impl Writer {
             'u' => (true, Some(BgzfOut::new(out, Some(0), 0)), None),
             _ => (false, None, Some(out)),
         };
-        Ok(Writer { is_bcf, bg, plain, buf: Vec::new() })
+        Ok(Writer { is_bcf, bg, plain, buf: Vec::new(), discard })
     }
 
     fn out(&mut self, b: &[u8]) -> io::Result<()> {

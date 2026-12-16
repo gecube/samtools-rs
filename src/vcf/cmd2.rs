@@ -557,6 +557,7 @@ pub fn main_index(args: &[String]) -> i32 {
     let mut min_shift = 14;
     let mut stats = 0;
     let mut out = String::new();
+    let mut n_threads = 0i32;
     for (n, a) in ps {
         match n.as_str() {
             "c" => tbi = false,
@@ -573,6 +574,7 @@ pub fn main_index(args: &[String]) -> i32 {
             "n" => stats |= 2,
             "a" => stats |= 4,
             "o" | "output-file" => out = a,
+            "threads" => n_threads = crate::getopt::strtol(a.as_bytes(), 10).0 as i32,
             "v" => {
                 if let Err(m) = super::cmd::apply_verbosity(&a) {
                     return fail(&m);
@@ -628,7 +630,7 @@ pub fn main_index(args: &[String]) -> i32 {
             return fail(&format!("index: the input is probably truncated, use -f to index anyway: {}\n", fname));
         }
     }
-    match build_index(&fname, min_shift) {
+    match build_index(&fname, min_shift, n_threads) {
         Err(-2) => fail(&format!("index: failed to open \"{}\"\n", fname)),
         Err(-3) => fail(&format!("index: \"{}\" is in a format that cannot be usefully indexed\n", fname)),
         Err(_) => fail(&format!("index: failed to create index for \"{}\"\n", fname)),
@@ -1462,6 +1464,11 @@ pub fn main_filter(args: &[String]) -> i32 {
                 return 1;
             }
         }
+    }
+    if src.err {
+        // error() exits before the output is closed: what htslib still had buffered never reaches it.
+        w.abandon();
+        return src.finish(false);
     }
     if w.close().is_err() {
         return 255;

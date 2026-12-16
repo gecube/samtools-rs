@@ -1006,7 +1006,14 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
         }
     }
     if !valid {
-        eprintln!("samtools bam2fq: Error writing to FASTx files.: Undefined error: 0");
+        // print_error_errno with the errno samtools has here: ENOENT, left by htslib on the main thread before the
+        // first record; 0 (no reason given) when a multithreaded SAM reader read the records.
+        let sam_mt = matches!(rd, AlnIn::Sam(s) if s.is_mt());
+        if sam_mt {
+            eprintln!("samtools bam2fq: Error writing to FASTx files.");
+        } else {
+            crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", 2);
+        }
     }
     eprintln!("[M::bam2fq_mainloop] discarded {n_single} singletons");
     eprintln!("[M::bam2fq_mainloop] processed {n_reads} reads");

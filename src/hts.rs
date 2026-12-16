@@ -128,7 +128,13 @@ pub struct Src {
     /// Bytes read ahead by peek() and not yet handed out.
     pre: Vec<u8>,
     pre_off: usize,
+    /// The last HIST bytes handed out, by stream offset modulo HIST (single-threaded BGZF only): the header of a
+    /// block cut short, for bgzf_read_block's message, even on a pipe.
+    hist: Option<Arc<std::sync::Mutex<Box<[u8]>>>>,
 }
+
+/// More than a BGZF block (64 KiB) with its header.
+const HIST: usize = 1 << 17;
 
 impl Src {
     fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -219,7 +225,13 @@ impl Read for Src {
         } else {
             self.raw_read(buf)?
         };
-        self.pos.fetch_add(n as u64, Ordering::Relaxed);
+        let at = self.pos.fetch_add(n as u64, Ordering::Relaxed);
+        if let Some(h) = &self.hist {
+            let mut h = h.lock().unwrap();
+            for (i, &c) in buf[n.saturating_sub(HIST)..n].iter().enumerate() {
+                h[(at as usize + n.saturating_sub(HIST) + i) % HIST] = c;
+            }
+        }
         if n >= 4 {
             self.tail.store(u32::from_le_bytes([buf[n - 4], buf[n - 3], buf[n - 2], buf[n - 1]]), Ordering::Relaxed);
         } else if n > 0 {
@@ -252,7 +264,14 @@ impl Seek for Src {
 
 pub fn open_src(path: &str) -> io::Result<Src> {
     let kind = if path == "-" { SrcKind::Stdin(stdin_src()) } else { SrcKind::File(File::open(path)?) };
-    Ok(Src { kind, pos: Arc::new(AtomicU64::new(0)), tail: Arc::new(AtomicU32::new(u32::MAX)), pre: Vec::new(), pre_off: 0 })
+    Ok(Src {
+        kind,
+        pos: Arc::new(AtomicU64::new(0)),
+        tail: Arc::new(AtomicU32::new(u32::MAX)),
+        pre: Vec::new(),
+        pre_off: 0,
+        hist: None,
+    })
 }
 
 pub enum Rd {
@@ -270,19 +289,94 @@ pub struct Bgzf {
     /// fp->no_eof_block: a missing EOF block was found by bgzf_check_EOF or reported at the end of the data, so the
     /// end of the data does not report it (again).
     no_eof_block: bool,
+    /// fp->errcode after a block cut short: BGZF_ERR_HEADER (2) or BGZF_ERR_IO (4), and BGZF_ERR_ZLIB (1) once
+    /// bgzf_read has reported it. Later reads fail at once, and closing the file fails (-1).
+    errcode: i32,
+    /// The source's history (Src::hist), when block errors are reported as the single-threaded reader does.
+    hist: Option<Arc<std::sync::Mutex<Box<[u8]>>>>,
 }
+
+/// BGZF_ERR_ZLIB, BGZF_ERR_HEADER, BGZF_ERR_IO
+const ERR_ZLIB: i32 = 1;
+const ERR_HEADER: i32 = 2;
+const ERR_IO: i32 = 4;
 
 impl Bgzf {
     /// `threads` as samtools' -@ (extra threads); 0 means single-threaded.
     pub fn new(src: Src, threads: usize) -> Self {
+        Self::with_report(src, threads, threads == 0)
+    }
+
+    /// As `new`, decompressing on `threads` threads but reporting a damaged block as htslib's single-threaded
+    /// reader does (merge: samtools reads its inputs on the calling thread).
+    pub fn new_st_errors(src: Src, threads: usize) -> Self {
+        Self::with_report(src, threads, true)
+    }
+
+    fn with_report(mut src: Src, threads: usize, st: bool) -> Self {
         let src_pos = src.pos.clone();
         let src_tail = src.tail.clone();
         let has_eof = src.check_eof();
+        let hist = st.then(|| Arc::new(std::sync::Mutex::new(vec![0u8; HIST].into_boxed_slice())));
+        src.hist = hist.clone();
         let rd = match NonZero::new(threads) {
             None => Rd::St(bgzf::io::Reader::new(src)),
             Some(n) => Rd::Mt(bgzf::io::MultithreadedReader::with_worker_count(n, src)),
         };
-        Bgzf { rd, src_pos, src_tail, has_eof, no_eof_block: false }
+        Bgzf { rd, src_pos, src_tail, has_eof, no_eof_block: false, errcode: 0, hist }
+    }
+
+    /// `n` bytes of the stream from offset `off`, while they are still in the history.
+    fn hist_at(&self, off: u64, n: usize) -> Option<Vec<u8>> {
+        let h = self.hist.as_ref()?.lock().ok()?;
+        let end = self.src_pos.load(Ordering::Relaxed);
+        if off + n as u64 > end || end - off > HIST as u64 {
+            return None;
+        }
+        Some((0..n).map(|i| h[(off as usize + i) % HIST]).collect())
+    }
+
+    /// fp->errcode is set: hts_close (bgzf_close) on this file returns -1.
+    pub fn failed(&self) -> bool {
+        self.errcode != 0
+    }
+
+    /// bgzf_read_block on a block cut short by the end of the data, the header (`header`: fewer than 18 bytes
+    /// left) or its data: htslib's message, and fp->errcode. The multithreaded reader's thread finds it, says
+    /// nothing, and the reader ends with BGZF_ERR_IO (mt_destroy). The error to hand on.
+    fn block_cut(&mut self, header: bool) -> io::Error {
+        let err = io::Error::new(io::ErrorKind::UnexpectedEof, "truncated BGZF block");
+        if self.hist.is_none() {
+            self.errcode = ERR_IO;
+            return err;
+        }
+        let addr = self.block_end();
+        let got = self.src_pos.load(Ordering::Relaxed).saturating_sub(addr);
+        if header {
+            self.errcode |= ERR_HEADER;
+            hts_err!("[E::bgzf_read_block] Failed to read BGZF header at offset {addr}");
+            return err;
+        }
+        self.errcode |= ERR_IO;
+        if let Some(h) = self.hist_at(addr, 18) {
+            let remaining = u16::from_le_bytes([h[16], h[17]]) as i64 + 1 - 18;
+            hts_err!(
+                "[E::bgzf_read_block] Failed to read BGZF block data at offset {addr} expected {remaining} bytes; hread returned {}",
+                got as i64 - 18
+            );
+        }
+        err
+    }
+
+    /// bgzf_read's report of a failed bgzf_read_block, `n` bytes into a read of `len`.
+    fn read_failed(&mut self, n: usize, len: usize) {
+        hts_err!("[E::bgzf_read] Read block operation failed with error {} after {n} of {len} bytes", self.errcode);
+        self.errcode |= ERR_ZLIB;
+    }
+
+    /// A read error from noodles: a block cut short gets htslib's report (see block_cut); others pass as they are.
+    fn read_err(&mut self, e: io::Error) -> io::Error {
+        if e.kind() == io::ErrorKind::UnexpectedEof && self.errcode == 0 { self.block_cut(false) } else { e }
     }
 
     /// bgzf_check_EOF: Ok(1) the EOF block is there, Ok(0) not, Ok(2) the stream cannot seek, Err(errno).
@@ -338,7 +432,7 @@ impl Bgzf {
         // header cut short by EOF as a clean EOF; htslib fails ("Failed to read BGZF
         // header"). Bytes consumed past the last whole block mean such a stub.
         if self.src_pos.load(Ordering::Relaxed) > self.block_end() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated BGZF block header"));
+            return Err(self.block_cut(true));
         }
         // bgzf_read_block at the end of the data: the last block was not empty, so there was no EOF
         // block. Reported once, and not when bgzf_check_EOF found it missing already: in practice on a
@@ -353,11 +447,25 @@ impl Bgzf {
     /// bgzf_peek: the next byte without consuming it; None at the end of the data.
     pub fn peek_byte(&mut self) -> io::Result<Option<u8>> {
         use std::io::BufRead;
-        let buf = match &mut self.rd {
-            Rd::St(r) => r.fill_buf()?,
-            Rd::Mt(r) => r.fill_buf()?,
+        let peek_failed = |b: &mut Self, e: io::Error| {
+            hts_err!("[E::bgzf_peek] Read block operation failed with error {}", b.errcode);
+            b.errcode = ERR_ZLIB;
+            e
         };
-        Ok(buf.first().copied())
+        if self.errcode != 0 {
+            return Err(peek_failed(self, io::Error::from(io::ErrorKind::UnexpectedEof)));
+        }
+        let buf = match &mut self.rd {
+            Rd::St(r) => r.fill_buf(),
+            Rd::Mt(r) => r.fill_buf(),
+        };
+        match buf {
+            Ok(b) => Ok(b.first().copied()),
+            Err(e) => {
+                let e = self.read_err(e);
+                Err(if self.errcode != 0 { peek_failed(self, e) } else { e })
+            }
+        }
     }
 
     /// bgzf_getline with '\n': a line without its '\n' (and a '\r' before it). Ok(false) at the end of the data.
@@ -366,6 +474,9 @@ impl Bgzf {
         use std::io::BufRead;
         line.clear();
         let mut any = false;
+        if self.errcode != 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
         loop {
             let buf = match &mut self.rd {
                 Rd::St(r) => r.fill_buf(),
@@ -374,7 +485,7 @@ impl Bgzf {
             let buf = match buf {
                 Ok(b) => b,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => return Err(self.read_err(e)),
             };
             if buf.is_empty() {
                 self.at_end()?;
@@ -413,20 +524,31 @@ impl Bgzf {
     #[inline]
     pub fn read_full(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut n = 0;
+        if self.errcode != 0 && !buf.is_empty() {
+            self.read_failed(0, buf.len());
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
         while n < buf.len() {
             let r = match &mut self.rd {
                 Rd::St(r) => r.read(&mut buf[n..]),
                 Rd::Mt(r) => r.read(&mut buf[n..]),
             };
-            match r {
-                Ok(0) => {
-                    self.at_end()?;
-                    break;
+            let e = match r {
+                Ok(0) => match self.at_end() {
+                    Ok(()) => break,
+                    Err(e) => e,
+                },
+                Ok(k) => {
+                    n += k;
+                    continue;
                 }
-                Ok(k) => n += k,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => self.read_err(e),
+            };
+            if self.errcode != 0 {
+                self.read_failed(n, buf.len());
             }
+            return Err(e);
         }
         Ok(n)
     }

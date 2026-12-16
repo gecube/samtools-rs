@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use crate::bam::Header;
 use crate::getopt::{getopt_long, lo, HasArg::*};
 use crate::hrecs::Hrecs;
-use crate::hts::{BGZF_EOF, Bgzf, Format, detect_path, open_src};
+use crate::hts::{BGZF_EOF, Bgzf, Format, Src, detect_path, open_src};
 use crate::out::open_out;
 
 /// BGZF-compresses `data` into blocks (default level), without an EOF block.
@@ -124,6 +124,25 @@ fn warn_if_known_stderr(line: &[u8]) {
     crate::hts::hts_log_warning("known_stderr", hint);
 }
 
+/// The format of a cat input; "-" (stdin) is detected from its first bytes, read into the source kept in `stdin`
+/// for the read that follows (once: a second "-" reads what is left).
+fn cat_detect(f: &str, stdin: &mut Option<Src>) -> std::io::Result<Format> {
+    if f != "-" {
+        return detect_path(f).map(|(k, _)| k);
+    }
+    if stdin.is_some() {
+        return Ok(Format::Bam);
+    }
+    let (kind, _, src) = crate::textin::open_detect(f)?;
+    *stdin = Some(src);
+    Ok(match kind {
+        crate::textin::Kind::Bam => Format::Bam,
+        crate::textin::Kind::Cram => Format::Cram,
+        crate::textin::Kind::Empty => Format::Empty,
+        _ => Format::Other,
+    })
+}
+
 pub fn cat_main(args: &[Vec<u8>]) -> i32 {
     let longs = [lo("no-PG", No, 1), lo("verbosity", Required, 1002)];
     let usage = || eprintln!("Usage: samtools cat [options] <in1.bam>  [... <inN.bam>]");
@@ -181,7 +200,9 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
         usage();
         return 1;
     }
-    match detect_path(&infns[0]) {
+    // "-" is stdin: detected from its first bytes, which stay buffered for the read that follows.
+    let mut stdin_src: Option<Src> = None;
+    match cat_detect(&infns[0], &mut stdin_src).map(|k| (k, ())) {
         Ok((Format::Bam, _)) => {}
         Ok((Format::Cram, _)) => {
             eprintln!("samtools cat: CRAM input is not supported by this port");
@@ -200,11 +221,18 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
     let mut new_h: Option<Header> = hfile;
     let mut inputs = Vec::new();
     for f in &infns {
-        if !matches!(detect_path(f), Ok((Format::Bam, _))) {
+        if !matches!(cat_detect(f, &mut stdin_src), Ok(Format::Bam)) {
             eprintln!("samtools cat: File {f} is of different format!");
             return 1;
         }
-        let Ok(src) = open_src(f) else {
+        let src = match stdin_src.take() {
+            Some(src) if f == "-" => Ok(src),
+            other => {
+                stdin_src = other;
+                open_src(f)
+            }
+        };
+        let Ok(src) = src else {
             eprintln!("samtools cat: fail to open file '{f}'");
             return 1;
         };

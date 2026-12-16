@@ -205,8 +205,19 @@ impl SamIn {
         crate::catrh::sam_text_header(&text)
     }
 
+    /// sam_set_threads was given threads: the records come from the multithreaded reader.
+    pub fn is_mt(&self) -> bool {
+        self.mt.is_some()
+    }
+
     /// hts_close's answer for the input: Err(-errcode) after a multithreaded parse failure.
     pub fn close_status(&self) -> Result<(), i32> {
+        // sam_state_destroy's status | bgzf_close's -1 for a BGZF stream that failed to read.
+        if let Text::Bgzf(b) = &self.lines
+            && b.failed()
+        {
+            return Err(-1);
+        }
         match &self.mt {
             Some(m) if m.failed => Err(-5),
             _ => Ok(()),

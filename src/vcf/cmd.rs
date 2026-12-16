@@ -254,6 +254,11 @@ pub struct Source {
     /// (htslib's BCF_SR_REGIONS_OVERLAP, BCF_SR_TARGETS_OVERLAP); 1 and 0 by default.
     pub reg_overlap: u8,
     pub tgt_overlap: u8,
+    /// reader_fill_buffer's buffer when streaming: the records read and not yet handed on, the data's end seen,
+    /// records to reuse.
+    look: std::collections::VecDeque<Record>,
+    look_eof: bool,
+    spare: Vec<Record>,
 }
 
 /// The span bcf_sr checks against regions or targets for an overlap mode (0 POS, 1 record, 2 variant:
@@ -309,6 +314,9 @@ impl Source {
             idx: None,
             reg_overlap: 1,
             tgt_overlap: 0,
+            look: std::collections::VecDeque::new(),
+            look_eof: false,
+            spare: Vec::new(),
         };
         if !regions.is_empty() {
             if s.r.comp != Comp::Bgzf {
@@ -349,6 +357,43 @@ impl Source {
             return None;
         }
         l.first_offset(tid)
+    }
+
+    /// The next record when streaming, as the synced reader hands it on (reader_fill_buffer): the records of one
+    /// position go out once the first record of the next position has been read, or the data has ended; a read or
+    /// parse error drops what is buffered.
+    fn read_buffered(&mut self, rec: &mut Record) -> Result<bool, ()> {
+        let full = |l: &std::collections::VecDeque<Record>| l.len() >= 2 && l.back().map(|r| r.pos) != l.front().map(|r| r.pos);
+        if !full(&self.look) && !self.look_eof {
+            loop {
+                let mut r = self.spare.pop().unwrap_or_default();
+                match self.r.read(&mut r) {
+                    Err(()) => {
+                        self.spare.push(r);
+                        self.spare.extend(self.look.drain(..));
+                        return Err(());
+                    }
+                    Ok(false) => {
+                        self.spare.push(r);
+                        self.look_eof = true;
+                        break;
+                    }
+                    Ok(true) => {
+                        self.look.push_back(r);
+                        if full(&self.look) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        match self.look.pop_front() {
+            None => Ok(false),
+            Some(r) => {
+                self.spare.push(std::mem::replace(rec, r));
+                Ok(true)
+            }
+        }
     }
 
     /// The next record passing regions/targets.
@@ -396,7 +441,7 @@ impl Source {
                     }
                 }
             } else {
-                match self.r.read(rec) {
+                match self.read_buffered(rec) {
                     Err(()) => {
                         self.err = true;
                         return false;
@@ -432,7 +477,14 @@ impl Source {
             return 0;
         }
         eprintln!("Error: {}", msg);
-        if is_view { code } else { 255 }
+        if !is_view {
+            return 255;
+        }
+        // bcf_sr_destroy: hts_close fails on a BGZF stream that could not be read.
+        if self.r.bgzf_failed() {
+            eprintln!("[E::bcf_sr_destroy1] Error on closing {}", self.r.name);
+        }
+        code
     }
 }
 
@@ -1449,6 +1501,7 @@ fn main_view(args: &[String]) -> i32 {
     let (mut reg_file, mut tgt_file, mut smpl_file, mut header_only, mut no_header, mut no_version, mut drop_gt, mut trim, mut force) =
         (false, false, false, false, false, false, false, false, false);
     let (mut min_al, mut max_al) = (0usize, 0usize);
+    let mut n_threads = 0i32;
     for (n, a) in ps {
         match n.as_str() {
             "O" => match parse_otype(&a) {
@@ -1489,6 +1542,7 @@ fn main_view(args: &[String]) -> i32 {
             "i" => incl = a,
             "e" => excl = a,
             "force-samples" => force = true,
+            "threads" => n_threads = crate::getopt::strtol(a.as_bytes(), 10).0 as i32,
             "verbosity" => {
                 if let Err(m) = apply_verbosity(&a) {
                     return fail(&m);
@@ -1502,6 +1556,7 @@ fn main_view(args: &[String]) -> i32 {
         Ok(s) => s,
         Err(e) => return fail(&format!("{}\n", e)),
     };
+    src.r.set_threads(n_threads);
     let calc_ac = trim || !samples.is_empty();
     if calc_ac {
         src.r.header.append(b"##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes\">");
