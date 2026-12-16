@@ -33,6 +33,7 @@ mod markdup;
 mod numfmt;
 mod out;
 mod parsam;
+mod plcmd;
 mod posixre;
 mod region;
 mod samfmt;
@@ -102,6 +103,7 @@ fn main() {
         b"import" => import::import_main(sub),
         b"markdup" => markdup::markdup_main(sub),
         b"coverage" => coverage::coverage_main(sub),
+        b"mpileup" => plcmd::mpileup_main(sub),
         b"version" | b"--version" => {
             println!(
                 "samtools 1.25 (samtools-rs {})\nA Rust port of samtools 1.25's command-line interface, its output checked against \
