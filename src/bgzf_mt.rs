@@ -8,17 +8,27 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use crate::hts::Src;
 
-/// Blocks a batch holds at most (up to 512 KiB of data).
+/// Blocks a batch holds at most (up to 512 KiB of data). The first batches after the start or a seek hold 1, 2 and 4,
+/// so that a region query that needs a block or two does not wait for (or inflate) a whole batch.
 const BATCH: usize = 8;
+
+/// Batches in flight at most, whatever -@: with 8 blocks and their compressed frames each, about 24 MiB, so that a
+/// chain of a few processes at -@ 8 or more stays modest.
+const MAX_DEPTH: usize = 32;
+
+/// Batches in flight at the start and after a seek; each full batch taken lets one more go, up to the depth.
+const FIRST_DEPTH: usize = 2;
 
 /// One batch: compressed frames on the way in, inflated data on the way out.
 struct Batch {
+    /// The run (start or seek) it was read in: batches of an earlier run are dropped when they come back.
+    run: u64,
     seq: u64,
     comp: Vec<u8>,
     /// Each block's compressed size (its frame's bytes in `comp`, in order).
@@ -32,28 +42,41 @@ struct Batch {
     eof: bool,
 }
 
-/// The work queue the inflating threads share.
+impl Batch {
+    fn empty() -> Batch {
+        Batch { run: 0, seq: 0, comp: Vec::new(), csize: Vec::new(), usize_: Vec::new(), data: Vec::new(), err: None, eof: false }
+    }
+}
+
+/// The work queue the inflating threads share (the flag: the reader is dropped, they end).
 struct Queue {
     jobs: Mutex<(std::collections::VecDeque<Batch>, bool)>,
     cv: Condvar,
 }
 
+/// The reading thread of one run, from the start or a seek to the end of the data or the next seek.
 struct Running {
     reader: Option<JoinHandle<Src>>,
-    workers: Vec<JoinHandle<()>>,
-    queue: Arc<Queue>,
-    done_rx: Receiver<Batch>,
-    /// Batches that came back before their turn.
-    pending: BTreeMap<u64, Batch>,
     /// Returns emptied batches to the reading thread, and bounds the batches in flight.
     recycle_tx: SyncSender<Batch>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Batches handed to the reading thread so far (up to the depth).
+    granted: usize,
 }
 
 pub struct MtReader {
     state: Option<Running>,
     paused: Option<Src>,
+    /// The inflating threads, started with the first run and kept across seeks.
+    pool: Vec<JoinHandle<()>>,
     workers: usize,
+    depth: usize,
+    queue: Arc<Queue>,
+    done_tx: Option<Sender<Batch>>,
+    done_rx: Receiver<Batch>,
+    /// Batches that came back before their turn.
+    pending: BTreeMap<u64, Batch>,
+    run: u64,
     next_seq: u64,
     /// The batch being read: its blocks, the current one, and the offset in its data.
     cur: Option<Batch>,
@@ -85,20 +108,22 @@ fn read_upto(r: &mut Src, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-fn reader_loop(mut src: Src, queue: Arc<Queue>, recycle_rx: Receiver<Batch>, stop: Arc<std::sync::atomic::AtomicBool>) -> Src {
+fn reader_loop(mut src: Src, run: u64, queue: Arc<Queue>, recycle_rx: Receiver<Batch>, stop: Arc<std::sync::atomic::AtomicBool>) -> Src {
     let mut seq = 0u64;
     while let Ok(mut b) = recycle_rx.recv() {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        b.run = run;
         b.seq = seq;
+        let limit = BATCH.min(1 << seq.min(3));
         b.comp.clear();
         b.csize.clear();
         b.usize_.clear();
         b.data.clear();
         b.err = None;
         b.eof = false;
-        while b.csize.len() < BATCH {
+        while b.csize.len() < limit {
             let at = b.comp.len();
             b.comp.resize(at + 18, 0);
             let n = match read_upto(&mut src, &mut b.comp[at..]) {
@@ -191,7 +216,7 @@ fn inflate_batch(d: &mut libdeflater::Decompressor, b: &mut Batch) {
     }
 }
 
-fn worker_loop(queue: Arc<Queue>, done_tx: std::sync::mpsc::Sender<Batch>) {
+fn worker_loop(queue: Arc<Queue>, done_tx: Sender<Batch>) {
     let mut d = libdeflater::Decompressor::new();
     loop {
         let mut b = {
@@ -216,10 +241,20 @@ fn worker_loop(queue: Arc<Queue>, done_tx: std::sync::mpsc::Sender<Batch>) {
 impl MtReader {
     /// `workers` inflating threads (samtools' -@).
     pub fn new(src: Src, workers: usize) -> MtReader {
+        let workers = workers.max(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         MtReader {
             state: None,
             paused: Some(src),
-            workers: workers.max(1),
+            pool: Vec::new(),
+            workers,
+            // in flight: two batches per thread, as htslib keeps a queue of blocks per thread
+            depth: (2 * workers + 2).min(MAX_DEPTH),
+            queue: Arc::new(Queue { jobs: Mutex::new((Default::default(), false)), cv: Condvar::new() }),
+            done_tx: Some(done_tx),
+            done_rx,
+            pending: BTreeMap::new(),
+            run: 0,
             next_seq: 0,
             cur: None,
             blk: 0,
@@ -235,66 +270,67 @@ impl MtReader {
         if self.state.is_some() {
             return;
         }
-        let src = self.paused.take().expect("reader source");
-        let queue = Arc::new(Queue { jobs: Mutex::new((Default::default(), false)), cv: Condvar::new() });
-        // in flight: a few batches per thread, as htslib keeps a queue of blocks per thread
-        let depth = 2 * self.workers + 2;
-        let (recycle_tx, recycle_rx) = sync_channel::<Batch>(depth);
-        for _ in 0..depth {
-            let b = Batch { seq: 0, comp: Vec::new(), csize: Vec::new(), usize_: Vec::new(), data: Vec::new(), err: None, eof: false };
-            recycle_tx.send(b).unwrap();
+        if let Some(done_tx) = self.done_tx.take() {
+            self.pool = (0..self.workers)
+                .map(|_| {
+                    let (q, tx) = (self.queue.clone(), done_tx.clone());
+                    std::thread::spawn(move || worker_loop(q, tx))
+                })
+                .collect();
         }
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let src = self.paused.take().expect("reader source");
+        let (recycle_tx, recycle_rx) = sync_channel::<Batch>(self.depth);
+        let granted = FIRST_DEPTH.min(self.depth);
+        for _ in 0..granted {
+            recycle_tx.send(Batch::empty()).unwrap();
+        }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let workers = (0..self.workers)
-            .map(|_| {
-                let (q, tx) = (queue.clone(), done_tx.clone());
-                std::thread::spawn(move || worker_loop(q, tx))
-            })
-            .collect();
-        let (q, st) = (queue.clone(), stop.clone());
-        let reader = std::thread::spawn(move || reader_loop(src, q, recycle_rx, st));
+        self.run += 1;
+        let (run, q, st) = (self.run, self.queue.clone(), stop.clone());
+        let reader = std::thread::spawn(move || reader_loop(src, run, q, recycle_rx, st));
         self.next_seq = 0;
-        self.state = Some(Running { reader: Some(reader), workers, queue, done_rx, pending: BTreeMap::new(), recycle_tx, stop });
+        self.state = Some(Running { reader: Some(reader), recycle_tx, stop, granted });
     }
 
-    /// Stops the threads and takes the source back.
+    /// Stops the reading thread and takes the source back; the batches of this run still on their way are dropped.
     fn pause(&mut self) {
         let Some(mut r) = self.state.take() else { return };
         r.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        // wake the reading thread if it waits for a batch
-        let spare = Batch { seq: 0, comp: Vec::new(), csize: Vec::new(), usize_: Vec::new(), data: Vec::new(), err: None, eof: false };
-        let _ = r.recycle_tx.try_send(spare);
+        // the reading thread, if it waits for a batch, wakes when the channel closes
         drop(r.recycle_tx);
         let src = r.reader.take().unwrap().join().expect("BGZF reader thread");
-        {
-            let mut q = r.queue.jobs.lock().unwrap();
-            q.1 = true;
-        }
-        r.queue.cv.notify_all();
-        drop(r.done_rx);
-        for w in r.workers {
-            let _ = w.join();
-        }
+        self.queue.jobs.lock().unwrap().0.clear();
+        self.pending.clear();
+        self.cur = None;
         self.paused = Some(src);
-        if let Some(b) = self.cur.take() {
-            drop(b);
+    }
+
+    /// Gives an emptied batch back to the reading thread, and once the reads go on past the small first batches
+    /// (not a region query that ends within a few blocks), one more while the batches in flight are fewer than the
+    /// depth.
+    fn recycle(&mut self, b: Batch) {
+        if let Some(r) = &mut self.state {
+            let more = b.seq >= 3;
+            let _ = r.recycle_tx.try_send(b);
+            if more && r.granted < self.depth && r.recycle_tx.try_send(Batch::empty()).is_ok() {
+                r.granted += 1;
+            }
         }
     }
 
     /// The next batch in order, None at the end.
     fn next_batch(&mut self) -> Option<Batch> {
         self.resume();
-        let r = self.state.as_mut().unwrap();
         loop {
-            if let Some(b) = r.pending.remove(&self.next_seq) {
+            if let Some(b) = self.pending.remove(&self.next_seq) {
                 self.next_seq += 1;
                 return Some(b);
             }
-            match r.done_rx.recv() {
-                Ok(b) => {
-                    r.pending.insert(b.seq, b);
+            match self.done_rx.recv() {
+                Ok(b) if b.run == self.run => {
+                    self.pending.insert(b.seq, b);
                 }
+                Ok(_) => {}
                 Err(_) => return None,
             }
         }
@@ -328,9 +364,7 @@ impl MtReader {
                     self.cpos += self.csz;
                     self.csz = 0;
                 }
-                if let Some(r) = &self.state {
-                    let _ = r.recycle_tx.try_send(b);
-                }
+                self.recycle(b);
                 if let Some(e) = err {
                     self.ended = true;
                     return Err(e);
@@ -381,9 +415,35 @@ impl MtReader {
         if self.remaining().is_empty() { (self.cpos + self.csz) << 16 } else { (self.cpos << 16) | self.off as u64 }
     }
 
+    /// A seek to a block of the current batch, at or after the current block (an index query's next chunk often
+    /// starts where the last one ended): the threads go on. The same blocks and data as a seek that reads them again.
+    fn seek_in_batch(&mut self, c: u64, u: usize) -> bool {
+        let Some(b) = &self.cur else { return false };
+        let (mut p, mut ustart) = (self.cpos, self.blk_start);
+        for k in self.blk..b.csize.len().min(b.usize_.len()) {
+            if p > c {
+                break;
+            }
+            let n = b.usize_[k] as usize;
+            if p == c {
+                if n == 0 || u > n {
+                    break;
+                }
+                (self.blk, self.blk_start, self.cpos, self.csz, self.off) = (k, ustart, p, b.csize[k] as u64, u);
+                return true;
+            }
+            p += b.csize[k] as u64;
+            ustart += n;
+        }
+        false
+    }
+
     /// Seeks to a virtual offset: the threads stop, the source seeks, and they start again from there.
     pub fn seek_to_virtual_position(&mut self, voff: u64) -> io::Result<()> {
         let (c, u) = (voff >> 16, (voff & 0xffff) as usize);
+        if self.seek_in_batch(c, u) {
+            return Ok(());
+        }
         self.pause();
         self.paused.as_mut().unwrap().seek(SeekFrom::Start(c))?;
         self.cur = None;
@@ -434,5 +494,10 @@ impl Read for MtReader {
 impl Drop for MtReader {
     fn drop(&mut self) {
         self.pause();
+        self.queue.jobs.lock().unwrap().1 = true;
+        self.queue.cv.notify_all();
+        for w in self.pool.drain(..) {
+            let _ = w.join();
+        }
     }
 }

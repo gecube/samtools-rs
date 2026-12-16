@@ -346,16 +346,10 @@ impl Bgzf {
         Self::with_report(src, threads, true)
     }
 
-    /// As `new`, the threads inflating batches of blocks as htslib's multithreaded reader does (crate::bgzf_mt),
-    /// for the readers whose main thread does the most work per byte (view's BAM input).
+    /// As `new`, for the readers whose main thread does the most work per byte (view's BAM input): with -@ and
+    /// SAMTOOLS_RS_ACCEL=bgzf, as every reader then, batches of blocks inflated on the threads (crate::bgzf_mt).
     pub fn new_batched(src: Src, threads: usize) -> Self {
-        let mut b = Self::with_report(src, 0, threads == 0);
-        if threads > 0
-            && let Rd::St(r) = b.rd
-        {
-            b.rd = Rd::Own(crate::bgzf_mt::MtReader::new(r.into_inner(), threads));
-        }
-        b
+        Self::new(src, threads)
     }
 
     /// Decompressing on the calling thread, a damaged block failing silently as with htslib's multithreaded
@@ -372,6 +366,8 @@ impl Bgzf {
         src.hist = hist.clone();
         let rd = match NonZero::new(threads) {
             None => Rd::St(bgzf::io::Reader::new(src)),
+            // SAMTOOLS_RS_ACCEL=bgzf: htslib's way, batches of blocks inflated with libdeflate on the threads
+            Some(n) if crate::accel::bgzf() => Rd::Own(crate::bgzf_mt::MtReader::new(src, n.get())),
             Some(n) => Rd::Mt(bgzf::io::MultithreadedReader::with_worker_count(n, src)),
         };
         Bgzf { rd, src_pos, src_tail, has_eof, no_eof_block: false, errcode: 0, hist }

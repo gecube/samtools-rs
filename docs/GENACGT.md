@@ -84,7 +84,8 @@ workflow runs slice 5, mpileup and call, both ways):
 | unset or empty | the plain code |
 | `neon` | BAQ for four reads at once with NEON (Apple silicon), bit for bit the scalar result: in bcftools `mpileup` and `mpileup-call` the reads of a column, in samtools `mpileup` with `-f` and one input up to 64 reads taken ahead on the current reference |
 | `gvcf` | in `mpileup-call` with `--gvcf`: a position where every passing base is the reference goes straight into call's gVCF block, without building the record mpileup would write and call would read; taken only where the full path is certain to end in that block |
-| `all` | both |
+| `bgzf` | every BAM and BGZF input read with `-@` (view, sort and merge inputs, markdup, collate, fixmate, fastq, flagstat, index, import of BGZF FASTQ) goes through the port's own reader: one thread reads batches of up to 8 blocks, the `-@` threads inflate them with libdeflate, about two batches per thread in flight (at most 32), starting small after an index seek; without `-@` the input is inflated on the calling thread as before. Damaged input (a block cut short, no EOF block, a bad block header) gives htslib's messages and exit status as without the flag |
+| `all` | all three |
 
 `SAMTOOLS_RS_ACCEL_STATS=1` prints to stderr the share of positions the `gvcf` path took.
 

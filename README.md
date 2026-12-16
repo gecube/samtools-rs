@@ -26,8 +26,10 @@ floating point is the oracle's bit for bit (C's float/double types, its fused mu
 libm).
 
 `bcftools mpileup-call <mpileup args> -- <call args>` is the port's own: mpileup and call in one process, the output the
-pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`) turns on NEON BAQ (bcftools and samtools mpileup)
-and, in `mpileup-call --gvcf`, a fast path for reference-only positions; the output is the same either way. On
+pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`, `bgzf`) turns on NEON BAQ (bcftools and samtools mpileup)
+and, in `mpileup-call --gvcf`, a fast path for reference-only positions; `bgzf` reads BAM and BGZF input with `-@`
+through the port's own reader (batches of blocks inflated with libdeflate on the threads, read ahead in proportion to
+`-@`) instead of noodles' multithreaded one; the output is the same either way. On
 GenACGT's gVCF arguments (a synthetic 30x genome, 5 Mb, Apple M4 Pro) that is 1.9 s against bcftools' 5.3 s (2.2 s
 against 7.8 s CPU).
 
