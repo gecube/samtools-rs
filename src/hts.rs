@@ -53,6 +53,34 @@ unsafe extern "C" {
     fn strerror(errnum: i32) -> *const std::ffi::c_char;
 }
 
+pub const ENOEXEC: i32 = 8;
+pub const EINVAL: i32 = 22;
+
+/// strerror as the platform's libc words it.
+pub fn strerror_text(errno: i32) -> String {
+    // SAFETY: strerror returns a NUL-terminated string that stays valid until the next call; it is copied at once.
+    unsafe { std::ffi::CStr::from_ptr(strerror(errno)) }.to_string_lossy().into_owned()
+}
+
+/// hts_hopen's failure as hts_open_format reports it: hts_hopen's line, then hts_open_format's with the errno.
+pub fn log_hopen_failure(path: &str, errno: i32) {
+    hts_err!("[E::hts_hopen] Failed to open file {path}");
+    hts_err!("[E::hts_open_format] Failed to open file \"{path}\" : {}", strerror_text(errno));
+}
+
+/// hts_detect_format2 for data that is neither compressed nor of a known format: text_format when its first 1024
+/// bytes are text (is_text_only: no control character but TAB, CR and LF), else unknown_format, which hts_hopen
+/// refuses with EFTYPE (ENOEXEC where the platform has no EFTYPE, as htslib is built on Linux and macOS).
+pub fn is_unknown_binary(head: &[u8]) -> bool {
+    !head.is_empty() && !head.iter().take(1024).all(|&c| c >= b' ' || c == b'\t' || c == b'\r' || c == b'\n')
+}
+
+/// hts_hopen's refusal of an unknown binary format (errno EFTYPE): both lines; returns that errno's text.
+pub fn refuse_unknown_format(path: &str) -> String {
+    log_hopen_failure(path, ENOEXEC);
+    strerror_text(ENOEXEC)
+}
+
 /// perror(prefix) for a given errno, as the platform's libc words it.
 pub fn perror(prefix: &str, errno: i32) {
     // SAFETY: strerror returns a NUL-terminated string that stays valid until the next call; it is copied at once.

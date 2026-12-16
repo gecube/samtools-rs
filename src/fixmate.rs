@@ -480,8 +480,8 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
     let fn_out = String::from_utf8_lossy(&p.operands[1]).into_owned();
     let mut rd = match AlnIn::open_ref(&fn_in, nthreads, reference.as_deref()) {
         Ok(r) => r,
-        Err(_) => {
-            eprintln!("samtools fixmate: cannot open input file: No such file or directory");
+        Err(crate::samin::OpenErr::Io(e)) => {
+            eprintln!("samtools fixmate: cannot open input file: {}", crate::hts::strerror_text(e.raw_os_error().unwrap_or(2)));
             return 1;
         }
     };

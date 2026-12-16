@@ -30,7 +30,7 @@ pub fn read_header_file(path: &str) -> Result<Header, ()> {
         }
         Ok((Format::Cram, _)) => {
             let src = open_src(path).map_err(|_| ())?;
-            crate::cram::CramReader::open(src, path).map(|c| c.header())
+            crate::cram::CramReader::open(src, path).map(|c| c.header()).map_err(|_| ())
         }
         Ok(_) => {
             let data = std::fs::read(path).map_err(|_| ())?;

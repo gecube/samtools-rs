@@ -227,8 +227,19 @@ impl Drop for CramReader {
 }
 
 impl CramReader {
+    /// hts_hopen of a CRAM: cram_dopen, whose failure (a file definition or header container that cannot be read,
+    /// a header that does not parse) is reported as hts_hopen and hts_open_format report it. Err carries the errno:
+    /// EINVAL, as cram_dopen sets it with the fix proposed in htslib#2240. A deliberate difference: htslib 1.25
+    /// sets none and reports whatever errno was left (NOTES.md, "Deliberate differences").
+    pub fn open(src: Src, path: &str) -> Result<CramReader, i32> {
+        Self::dopen(src, path).map_err(|()| {
+            crate::hts::log_hopen_failure(path, crate::hts::EINVAL);
+            crate::hts::EINVAL
+        })
+    }
+
     /// cram_dopen for reading: file definition and SAM header; `path` names it for generated read names.
-    pub fn open(src: Src, path: &str) -> Result<CramReader, ()> {
+    fn dopen(src: Src, path: &str) -> Result<CramReader, ()> {
         let mut inp = Input::new(src);
         let mut def = [0u8; 26];
         if !inp.read_exact(&mut def) || &def[..4] != b"CRAM" {

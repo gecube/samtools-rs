@@ -99,18 +99,22 @@ impl AlnIn {
     /// sam_open_format (with a "reference=" option, --reference, for CRAM) and format detection. `threads` for
     /// BGZF decompression of BAM.
     pub fn open_ref(path: &str, threads: usize, reference: Option<&str>) -> Result<AlnIn, OpenErr> {
-        let (kind, compressed, src) = open_detect(path).map_err(OpenErr::Io)?;
+        let (kind, compressed, mut src) = open_detect(path).map_err(OpenErr::Io)?;
         match kind {
             Kind::Bam => Ok(AlnIn::Bam(Bgzf::new(src, threads))),
             Kind::Cram => {
+                let mut c = crate::cram::CramReader::open(src, path).map_err(|e| OpenErr::Io(io::Error::from_raw_os_error(e)))?;
                 let bad = || OpenErr::Io(io::Error::from_raw_os_error(8));
-                let mut c = crate::cram::CramReader::open(src, path).map_err(|_| bad())?;
                 if let Some(r) = reference {
                     c.set_reference(r).map_err(|_| bad())?;
                 }
                 Ok(AlnIn::Cram(Box::new(c)))
             }
             Kind::Sam => Ok(AlnIn::Sam(SamIn::with_threads(src, compressed, threads).map_err(OpenErr::Io)?)),
+            Kind::Other if !compressed && src.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false) => {
+                crate::hts::refuse_unknown_format(path);
+                Err(OpenErr::Io(io::Error::from_raw_os_error(crate::hts::ENOEXEC)))
+            }
             _ => Ok(AlnIn::Unreadable),
         }
     }

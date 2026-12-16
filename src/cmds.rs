@@ -523,6 +523,8 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
         if r < 0 {
             match r {
                 -2 => eprintln!("samtools index: failed to open \"{f}\""),
+                -7 => eprintln!("samtools index: failed to open \"{f}\": {}", crate::hts::strerror_text(crate::hts::ENOEXEC)),
+                -6 => eprintln!("samtools index: failed to open \"{f}\": {}", crate::hts::strerror_text(crate::hts::EINVAL)),
                 -3 => eprintln!("samtools index: \"{f}\" is in a format that cannot be usefully indexed"),
                 -4 => eprintln!("samtools index: failed to create or write index"),
                 // errno left by hts_open: ENOENT on macOS, 0 on Linux (print_error_errno then adds nothing).
@@ -589,10 +591,29 @@ fn sam_end_offsets(fname: &str) -> std::io::Result<std::collections::HashMap<u64
 }
 
 fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: usize, otf: bool) -> i32 {
-    if is_cram_path(fname) {
+    // stdin ("-") is detected from its first bytes, as hts_open does
+    let mut stdin_cram = None;
+    if fname == "-"
+        && let Ok(mut s) = open_src(fname)
+    {
+        if s.peek(6).map(crate::cram::is_cram).unwrap_or(false) {
+            stdin_cram = Some(s);
+        } else if s.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false) {
+            crate::hts::refuse_unknown_format(fname);
+            return -7;
+        }
+    }
+    if stdin_cram.is_some() || is_cram_path(fname) {
         // sam_index_build3 -> cram_index_build: the .crai is created first, so it is left behind on failure too.
-        let Ok(src) = open_src(fname) else { return -2 };
-        let Ok(mut c) = crate::cram::CramReader::open(src, fname) else { return -2 };
+        let src = match stdin_cram {
+            Some(s) => s,
+            None => match open_src(fname) {
+                Ok(s) => s,
+                Err(_) => return -2,
+            },
+        };
+        // -6: cram_dopen failed, errno EINVAL (htslib#2240's fix; NOTES.md, "Deliberate differences")
+        let Ok(mut c) = crate::cram::CramReader::open(src, fname) else { return -6 };
         if nthreads > 0 {
             c.set_threads(nthreads, crate::cram::qsize_nthreads(nthreads));
         }
@@ -611,6 +632,15 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
         Ok(x) => x,
         Err(_) => return -2,
     };
+    // hts_open refuses an unknown binary format (EFTYPE): -7
+    if fmt == Format::Other
+        && comp == Compression::None
+        && let Ok((_, _, mut src)) = crate::textin::open_detect(fname)
+        && src.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false)
+    {
+        crate::hts::refuse_unknown_format(fname);
+        return -7;
+    }
     // SAM text: indexed as BAM when BGZF-compressed (sam_index; offsets into the compressed text).
     let sam = fmt != Format::Bam && matches!(crate::textin::open_detect(fname), Ok((Kind::Sam, ..)));
     if fmt != Format::Bam && !sam {
@@ -792,6 +822,11 @@ pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
                             eof = c.check_eof();
                         }
                     }
+                } else if kind == Kind::Other && !compressed && src.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false) {
+                    // hts_hopen refuses an unknown binary format (EFTYPE)
+                    crate::hts::refuse_unknown_format(&fname);
+                    opened = false;
+                    err(2, format!("{fname} could not be opened for reading."));
                 } else {
                     note(format!("opened {fname}"));
                     // SAM text and FASTQ/FASTA are sequence data too: a SAM header is read as such, the others give

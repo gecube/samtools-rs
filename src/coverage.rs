@@ -621,8 +621,12 @@ pub fn coverage_main(args: &[Vec<u8>]) -> i32 {
         let (mut rd, mut hdr) = match crate::view::open_bam_or_cram(name, 0, reference.as_deref()) {
             Ok(x) => x,
             Err((0, e)) => {
+                // hts_open_format's line: printed by the open itself when hts_hopen failed (an io::Error's text
+                // otherwise, with Rust's "(os error N)")
+                if e.contains(" (os error ") {
+                    hts_err!("[E::hts_open_format] Failed to open file \"{name}\" : {}", io_errstr(&e));
+                }
                 let e = io_errstr(&e);
-                hts_err!("[E::hts_open_format] Failed to open file \"{name}\" : {e}");
                 err(&format!("Could not open \"{name}\": {e}"));
                 return 1;
             }

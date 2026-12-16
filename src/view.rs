@@ -341,8 +341,15 @@ pub fn open_bam_or_cram_fai(
     }
     let mut src = src;
     let cram = src.peek(6).map(crate::cram::is_cram).unwrap_or(false);
+    if !cram && kind == crate::textin::Kind::Other && !compressed {
+        if src.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false) {
+            return Err((0, crate::hts::refuse_unknown_format(path)));
+        }
+        // text_format: sam_hdr_read fails without reading it as BGZF
+        return Err((1, String::new()));
+    }
     if cram {
-        let mut c = crate::cram::CramReader::open(src, path).map_err(|_| (0, "Exec format error".to_string()))?;
+        let mut c = crate::cram::CramReader::open(src, path).map_err(|e| (0, crate::hts::strerror_text(e)))?;
         if let Some(r) = reference
             && c.set_reference(r).is_err()
         {

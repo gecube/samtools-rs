@@ -69,6 +69,24 @@ bytes the contract compares is ported from the C.
 | `minibwa/format.rs`, `minibwa/cs.rs` | format.c (`mb_fmt_sam_hdr`, `sam_write_rg_line`, `mb_escape`, `mb_fmt_sam`, `write_sam_cigar`); cs.c (`-b cs/ds/MD`) |
 | `minibwa/radix.rs`, `minibwa/util.rs` | ksort.h `KRADIX_SORT_INIT` (not stable: ported as is, since equal keys end in its order); kommon.c tables and `kom_parse_num`, mbpriv.h `mb_log2` and the hashes |
 
+## Deliberate differences from samtools 1.25
+
+Where the port prints what samtools would print with a fix proposed upstream, rather than samtools 1.25's output.
+hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIES.md).
+
+- A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
+  definition or the header container, nothing after the file definition, a major version above 4, a bad container
+  or block CRC, no blocks, an unknown block compression method, a SAM header longer than its block, a container
+  length past the end): cram_dopen fails without setting errno, so samtools 1.25 reports the errno left by whatever
+  ran before: "No such file or directory" on macOS (left by the dynamic loader), nothing on Linux, nothing after an
+  integer option such as `-@` (parse_int_value clears it), "Inappropriate ioctl for device" in coverage, and in
+  `mpileup` "Undefined error: 0" (macOS) or "Success" (Linux). The port prints what the fix proposed in
+  [htslib#2240](https://github.com/samtools/htslib/issues/2240) gives (cram_dopen sets EINVAL): the same lines in
+  the same order, stream and exit status, `[E::hts_hopen] Failed to open file X`, `[E::hts_open_format] Failed to
+  open file "X" : Invalid argument`, then the command's own line ending in ": Invalid argument", on every platform
+  (`CramReader::open`, `hts::log_hopen_failure`). A wrong magic number (a version byte htslib does not take for
+  CRAM, an unknown binary format) stays "Exec format error", as in samtools, which sets that errno itself.
+
 ## Decisions
 - bcftools is the same program: Cargo.toml builds `src/main.rs` twice, as `samtools` and as `bcftools`, and
   `main()` dispatches on the basename of argv[0] (the harness and a shell call it by that name). A library crate with
@@ -414,3 +432,10 @@ bytes the contract compares is ported from the C.
   BWT, the packed SA and the .l2b (the C's sizes, the SA at 5 bytes per value instead of 8 for GRCh38: about 1.2 GB
   under the C there); the k-mer cache does not (32/128/512 MB for `--kcache` 10/11/12); the batches, the read-ahead
   and the SAM chunks scale with `-K` and the read length, and the per-thread scratch with `-t` (a few MB each).
+- hts_hopen's refusals are printed where the input is opened (`view::open_bam_or_cram`, `AlnIn::open_ref`, index,
+  quickcheck): an uncompressed input that is neither a known format nor text (hts_detect_format2's unknown_format,
+  e.g. "CRAM" with a version byte of 0) fails with EFTYPE, "Exec format error" (ENOEXEC: htslib's fallback, as it is
+  built on Linux and macOS); uncompressed text of no known format is text_format, whose header read fails without a
+  BGZF error. `samtools index -` reads a CRAM from stdin as samtools does (the `-.crai` it writes is identical).
+  collate.rs, fastq.rs and markdup.rs still print "No such file or directory" for any open failure, and plcmd.rs
+  prints its own hts_open_format line after the one the open printed (hts-conformance's cramhdr_* cases fail there).

@@ -1846,7 +1846,11 @@ fn run(
         None => ret = ctx.mpileup_reg(&mut inputs, 0, u32::MAX),
     }
     if ret < 0 {
+        // exit(EXIT_FAILURE) without bcf_close: what htslib still held of the output is lost
         eprintln!("[mpileup] failed to read from input file");
+        if let Out::W(w) = ctx.out {
+            w.abandon();
+        }
         return 1;
     }
     if let Out::W(w) = ctx.out {
