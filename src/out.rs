@@ -204,6 +204,13 @@ impl BgzfOut {
         BgzfOut { inner: Inner::Mt(d.clone(), sink, false), stage: Vec::with_capacity(BLOCK), nblocks: 0, sizes: None }
     }
 
+    /// With threads, the blocks that may be in flight at once (4 a thread by default).
+    pub fn set_max_inflight(&mut self, n: usize) {
+        if let Inner::Mt(d, ..) = &self.inner {
+            lock(d).max_inflight = n.max(1);
+        }
+    }
+
     /// Keeps the (uncompressed, compressed) length of every block from now on, for take_sizes.
     pub fn track_sizes(&mut self) {
         match &self.inner {

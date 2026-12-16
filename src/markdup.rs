@@ -1264,7 +1264,7 @@ impl MdOut for AnyOut {
     }
 }
 
-/// One bucket's markdup in sort-markdup's parallel form: its records encoded as written, their index entries
+/// One job's markdup in sort-markdup's parallel form: its records encoded as written, their index entries
 /// (tid, beg, end, mapped, length), and what it adds to the stats.
 pub struct RangeOut {
     pub bam: Vec<u8>,
@@ -1308,9 +1308,15 @@ impl ParMd<'_> {
         self.num_groups + 1
     }
 
-    /// markdup over `recs` (sorted), as the whole stream's run would decide for recs[own]: the reads before own
-    /// (halo) and after it (tail) are run too, but only own reads are written and counted.
-    pub fn run(&self, recs: Vec<Record>, own: std::ops::Range<usize>) -> Result<RangeOut, ()> {
+    /// markdup over `recs` (sorted, each with whether it is the job's own), as the whole stream's run would decide
+    /// for the own reads: the reads before them (halo) and after (tail) are run too, but only own reads are written
+    /// and counted. With `flush`, the output so far is handed to it whenever it passes 1 MiB (stats come at the end).
+    pub fn run(
+        &self,
+        recs: impl Iterator<Item = (Record, bool)>,
+        mut out: RangeOut,
+        mut flush: Option<&mut dyn FnMut(&mut RangeOut) -> Result<(), ()>>,
+    ) -> Result<RangeOut, ()> {
         let p = self.p;
         let mut st = State {
             p,
@@ -1322,7 +1328,8 @@ impl ParMd<'_> {
             warn_bc: 0,
             warn_opt: 0,
         };
-        let mut out = RangeOut { bam: Vec::new(), idx: Vec::new(), stats: Vec::new(), warn_bc: 0, warn_opt: 0 };
+        out.bam.clear();
+        out.idx.clear();
         let mut saved = st.stats.clone();
         let mut in_read = st.kl.pushp();
         let mut prev_tid: i32;
@@ -1344,8 +1351,7 @@ impl ParMd<'_> {
             st.stats[rg].writing += 1;
             Ok(())
         };
-        for (i, rec) in recs.into_iter().enumerate() {
-            let own_read = own.contains(&i);
+        for (rec, own_read) in recs {
             st.kl.nodes[in_read].b = rec;
             let (tid, pos) = (st.kl.nodes[in_read].b.tid, st.kl.nodes[in_read].b.pos);
             prev_coord = pos;
@@ -1420,6 +1426,11 @@ impl ParMd<'_> {
                 }
                 st.kl.shift();
             }
+            if let Some(f) = flush.as_mut()
+                && out.bam.len() >= 1 << 20
+            {
+                f(&mut out)?;
+            }
             in_read = st.kl.pushp();
             st.kl.nodes[in_read].b = Record::default();
             st.kl.nodes[in_read].own = false;
@@ -1447,7 +1458,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
 
 /// samtools markdup with `args` (args[0] is "markdup"), `cl` as its command line (@PG CL, the stats' COMMAND);
 /// `fused` replaces the input file (whose name is then not opened) and makes a BAM output index itself as written.
-pub fn markdup_run<I: MdIn>(args: &[Vec<u8>], cl: Vec<u8>, fused: Option<I>) -> i32 {
+fn md_longs() -> Vec<crate::getopt::LongOpt> {
     let mut longs = global_longs(b'@' as i32, b'O' as i32);
     longs.extend([
         lo("include-fails", No, 1001),
@@ -1465,6 +1476,23 @@ pub fn markdup_run<I: MdIn>(args: &[Vec<u8>], cl: Vec<u8>, fused: Option<I>) -> 
         lo("move-umi-to-tag", No, 1012),
         lo("umi-separator", Required, 1013),
     ]);
+    longs
+}
+
+/// markdup's -@ in `args` (0 when not given or the options do not parse), for sort-markdup.
+pub fn md_threads(args: &[Vec<u8>]) -> usize {
+    let Ok(p) = getopt_long(args, "rsl:StT:O:@:f:d:cm:u", &md_longs()) else { return 0 };
+    let mut t = 0;
+    for (c, a) in p.opts {
+        if c == b'@' as i32 {
+            t = a.and_then(|a| crate::getopt::parse_int(&a)).map(|v| v.max(0) as usize).unwrap_or(0);
+        }
+    }
+    t
+}
+
+pub fn markdup_run<I: MdIn>(args: &[Vec<u8>], cl: Vec<u8>, fused: Option<I>) -> i32 {
+    let longs = md_longs();
     let p = match getopt_long(args, "rsl:StT:O:@:f:d:cm:u", &longs) {
         Ok(p) => p,
         Err(GetoptError::Unknown(..)) | Err(GetoptError::MissingArg) => return usage(),

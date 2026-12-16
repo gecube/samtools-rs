@@ -522,7 +522,15 @@ pub fn sort_run(args: &[Vec<u8>], cl: &[u8], mut fused: Option<Box<dyn RecSink>>
     let n_threads = nthreads.max(1);
     let max_mem = max_mem * n_threads;
 
-    let (mut rd, mut h) = match crate::view::open_bam_or_cram(&fn_in, if n_threads > 1 { n_threads } else { 0 }, reference.as_deref()) {
+    // sort-markdup's input pass also decodes on markdup's threads (idle until the input is read)
+    let rd_threads = if n_threads <= 1 {
+        0
+    } else if order == Order::Coordinate && fused.as_ref().is_some_and(|f| f.partition()) {
+        n_threads + crate::sortmd::EXTRA_INPUT_THREADS.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        n_threads
+    };
+    let (mut rd, mut h) = match crate::view::open_bam_or_cram(&fn_in, rd_threads, reference.as_deref()) {
         Ok(x) => x,
         Err((0, e)) => {
             eprintln!("samtools sort: can't open \"{fn_in}\": {e}");
