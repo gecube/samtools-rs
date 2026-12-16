@@ -558,7 +558,8 @@ fn compress_block3(o: &CompOpts, b: &mut Blk, metrics: Option<&mut Metrics>, mut
                             } {
                                 method &= !(1u32 << k) as i32;
                             }
-                            if (FQZ..=FQZ_D).contains(&(k as i32)) && k as i32 != GZIP_RLE && k as i32 != GZIP_1 && m.sz[k] > best_sz {
+                            // fqzcomp's four variants only (FQZ, FQZ_b-FQZ_d: 7, 13-15), as in htslib's cram_compress_block3; tok3 (8) stays
+                            if (k as i32 == FQZ || (FQZ_B..=FQZ_D).contains(&(k as i32))) && m.sz[k] > best_sz {
                                 method &= !(1u32 << k) as i32;
                             }
                         }
