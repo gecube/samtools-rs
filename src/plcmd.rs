@@ -7,11 +7,11 @@ use crate::bam::{BAM_FDUP, BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FQCFAIL, BAM_FREVE
 use crate::faidx::Reference;
 use crate::getopt::{HasArg::*, getopt_long, lo};
 use crate::index::Index;
-use crate::vcf::baq::{SEQ_NT16_TABLE, sam_cap_mapq, sam_prob_realn};
-use crate::vcf::mpileup::{InFile, ItState, itr_querys};
+use crate::vcf::baq::{Realn, RealnJob, SEQ_NT16_TABLE, realn_finish, realn_prepare, sam_cap_mapq, sam_prob_realn};
+use crate::vcf::mpileup::{BaqBatch, InFile, ItState, itr_querys};
 use crate::vcf::plp::{Feeder, Mplp, Pileup1};
 use crate::view::Rd;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::rc::Rc;
 
@@ -360,7 +360,26 @@ struct Src<'a> {
     refs: RefSlots,
     /// per input: curr_tid, failed_tid
     aux: Vec<(i32, i32)>,
+    /// SAMTOOLS_RS_ACCEL=neon with BAQ and one input: reads are taken ahead and their HMMs computed together
+    ahead: Option<Ahead>,
 }
+
+/// Reads taken ahead of the pileup (one input, BAQ on, SAMTOOLS_RS_ACCEL=neon): mplp_func done on up to AHEAD reads
+/// at once, their BAQ HMMs batched (baq_neon, bit for bit the scalar ones). It runs only where taking a read early
+/// changes nothing else: on the pileup's current reference (cached in slot 0, so mplp_get_ref has no side effect)
+/// and in order. A read that breaks that (another reference, a position going back, a CIGAR operation the overlap
+/// code rejects) goes through mplp_func alone and ends the batch, so every message comes in the order C prints it.
+struct Ahead {
+    batch: BaqBatch,
+    /// filtered reads to hand out, with the reader's return value
+    ready: VecDeque<(i32, Record)>,
+    /// the reader's end or error, returned once after the ready reads
+    end: Option<i32>,
+    /// the last read taken (tid, pos)
+    last: (i32, i64),
+}
+
+const AHEAD: usize = 64;
 
 impl Src<'_> {
     /// mplp_get_ref
@@ -421,8 +440,150 @@ impl Src<'_> {
     }
 }
 
-impl Feeder for Src<'_> {
-    fn read(&mut self, file: usize, b: &mut Record) -> i32 {
+impl Src<'_> {
+    /// mplp_func's read filters before the reference: false to skip the read.
+    fn keep(&self, b: &mut Record) -> bool {
+        let conf = self.conf;
+        if b.tid < 0 || b.flag & BAM_FUNMAP != 0 {
+            return false;
+        }
+        let f = b.flag as i64;
+        if conf.rflag_require != 0 && conf.rflag_require & f == 0 {
+            return false;
+        }
+        if conf.rflag_filter != 0 && conf.rflag_filter & f != 0 {
+            return false;
+        }
+        if let Some(bed) = &conf.bed
+            && conf.all == 0
+            && !bed.overlap(&self.hdr.names[b.tid as usize], b.pos, b.endpos())
+        {
+            return false;
+        }
+        if let Some(rg) = &conf.rghash
+            && let Some(t) = b.aux_find(*b"RG")
+            && b.data[t] == b'Z'
+            && b.aux_z(t).is_some_and(|v| rg.contains(v))
+        {
+            return false;
+        }
+        if conf.flag & MPLP_ILLUMINA13 != 0 {
+            let qo = b.qual_off();
+            for i in 0..b.l_qseq as usize {
+                let q = b.data[qo + i];
+                b.data[qo + i] = if q > 31 { q - 31 } else { 0 };
+            }
+        }
+        true
+    }
+
+    /// mplp_func after BAQ: the mapping-quality cap and the MAPQ and orphan filters; true to skip the read.
+    fn skip_after_baq(&self, b: &mut Record, rf: Option<&[u8]>) -> bool {
+        let conf = self.conf;
+        if let Some(r) = rf
+            && conf.capq_thres > 10
+        {
+            let q = sam_cap_mapq(b, r, r.len() as i64, conf.capq_thres);
+            if q < 0 {
+                return true;
+            } else if b.qual as i32 > q {
+                b.qual = q as u8;
+            }
+        }
+        (b.qual as i32) < conf.min_mq
+            || (conf.flag & MPLP_NO_ORPHAN != 0 && b.flag & BAM_FPAIRED != 0 && b.flag & BAM_FPROPER_PAIR == 0)
+    }
+
+    /// mplp_func on reads taken ahead (see Ahead).
+    fn read_ahead(&mut self, file: usize, b: &mut Record) -> i32 {
+        loop {
+            let a = self.ahead.as_mut().unwrap();
+            if let Some((ret, r)) = a.ready.pop_front() {
+                *b = r;
+                return ret;
+            }
+            if let Some(ret) = a.end.take() {
+                return ret;
+            }
+            let t = self.refs.id[0];
+            let rf = match &self.refs.seq[0] {
+                Some(r) if t >= 0 && t == self.aux[file].0 => r.clone(),
+                _ => {
+                    let ret = self.read_one(file, b);
+                    if ret >= 0 {
+                        self.ahead.as_mut().unwrap().last = (b.tid, b.pos);
+                    }
+                    return ret;
+                }
+            };
+            let bflag = if self.conf.flag & MPLP_REDO_BAQ != 0 { 7 } else { 3 };
+            // (ret, read, its HMM job, the reference of a read mplp_func ran on whole)
+            type Item = (i32, Record, Option<RealnJob>, Option<Option<Rc<Vec<u8>>>>);
+            let mut items: Vec<Item> = Vec::new();
+            while items.len() < AHEAD {
+                let mut r = Record::default();
+                let ret = self.files[file].next(&self.hdr, &mut r);
+                if ret < 0 {
+                    self.ahead.as_mut().unwrap().end = Some(ret);
+                    break;
+                }
+                if !self.keep(&mut r) {
+                    continue;
+                }
+                let a = self.ahead.as_mut().unwrap();
+                let in_step = r.tid == t
+                    && r.tid == a.last.0
+                    && r.pos >= a.last.1
+                    && (0..r.n_cigar as usize).all(|k| r.cigar(k) & 0xf <= 8);
+                a.last = (r.tid, r.pos);
+                if !in_step {
+                    // mplp_func as C runs it on this read, and the batch ends here
+                    let rf = self.get_ref(file, r.tid);
+                    if let Some(x) = &rf
+                        && (x.len() as i64) <= r.pos
+                    {
+                        eprintln!("[mplp_func] Skipping because {} is outside of {} [ref:{}]", r.pos, x.len(), r.tid);
+                        break;
+                    }
+                    if let Some(x) = &rf
+                        && self.conf.flag & MPLP_REALN != 0
+                    {
+                        sam_prob_realn(&mut r, x, x.len() as i64, bflag);
+                    }
+                    items.push((ret, r, None, Some(rf)));
+                    break;
+                }
+                if (rf.len() as i64) <= r.pos {
+                    eprintln!("[mplp_func] Skipping because {} is outside of {} [ref:{}]", r.pos, rf.len(), r.tid);
+                    continue;
+                }
+                let job = match realn_prepare(&mut r, &rf, rf.len() as i64, bflag) {
+                    Realn::Job(j) => Some(j),
+                    Realn::Done(_) => None,
+                };
+                items.push((ret, r, job, None));
+            }
+            let jobs: Vec<&RealnJob> = items.iter().filter_map(|x| x.2.as_ref()).collect();
+            let mut res = if jobs.is_empty() { Vec::new() } else { self.ahead.as_mut().unwrap().batch.run(&jobs) }
+                .into_iter();
+            let mut ready = VecDeque::with_capacity(items.len());
+            for (ret, mut r, job, done) in items {
+                if let Some(j) = &job
+                    && let Some((state, q)) = res.next().unwrap()
+                {
+                    realn_finish(&mut r, j, &state, &q);
+                }
+                let rr = done.unwrap_or_else(|| Some(rf.clone()));
+                if !self.skip_after_baq(&mut r, rr.as_deref().map(|v| &v[..])) {
+                    ready.push_back((ret, r));
+                }
+            }
+            self.ahead.as_mut().unwrap().ready = ready;
+        }
+    }
+
+    /// mplp_func, one read at a time.
+    fn read_one(&mut self, file: usize, b: &mut Record) -> i32 {
         let conf = self.conf;
         let mut has_ref = false;
         let mut last_tid = -1;
@@ -432,35 +593,8 @@ impl Feeder for Src<'_> {
             if ret < 0 {
                 return ret;
             }
-            if b.tid < 0 || b.flag & BAM_FUNMAP != 0 {
+            if !self.keep(b) {
                 continue;
-            }
-            let f = b.flag as i64;
-            if conf.rflag_require != 0 && conf.rflag_require & f == 0 {
-                continue;
-            }
-            if conf.rflag_filter != 0 && conf.rflag_filter & f != 0 {
-                continue;
-            }
-            if let Some(bed) = &conf.bed
-                && conf.all == 0
-                && !bed.overlap(&self.hdr.names[b.tid as usize], b.pos, b.endpos())
-            {
-                continue;
-            }
-            if let Some(rg) = &conf.rghash
-                && let Some(t) = b.aux_find(*b"RG")
-                && b.data[t] == b'Z'
-                && b.aux_z(t).is_some_and(|v| rg.contains(v))
-            {
-                continue;
-            }
-            if conf.flag & MPLP_ILLUMINA13 != 0 {
-                let qo = b.qual_off();
-                for i in 0..b.l_qseq as usize {
-                    let q = b.data[qo + i];
-                    b.data[qo + i] = if q > 31 { q - 31 } else { 0 };
-                }
             }
             if conf.fai.is_some() && b.tid >= 0 {
                 if !has_ref || last_tid != b.tid {
@@ -477,29 +611,23 @@ impl Feeder for Src<'_> {
             } else {
                 has_ref = false;
             }
-            let mut skip = false;
-            if has_ref && let Some(r) = &rf {
-                if conf.flag & MPLP_REALN != 0 {
-                    sam_prob_realn(b, r, r.len() as i64, if conf.flag & MPLP_REDO_BAQ != 0 { 7 } else { 3 });
-                }
-                if conf.capq_thres > 10 {
-                    let q = sam_cap_mapq(b, r, r.len() as i64, conf.capq_thres);
-                    if q < 0 {
-                        skip = true;
-                    } else if b.qual as i32 > q {
-                        b.qual = q as u8;
-                    }
-                }
+            if has_ref
+                && let Some(r) = &rf
+                && conf.flag & MPLP_REALN != 0
+            {
+                sam_prob_realn(b, r, r.len() as i64, if conf.flag & MPLP_REDO_BAQ != 0 { 7 } else { 3 });
             }
-            if (b.qual as i32) < conf.min_mq {
-                skip = true;
-            } else if conf.flag & MPLP_NO_ORPHAN != 0 && b.flag & BAM_FPAIRED != 0 && b.flag & BAM_FPROPER_PAIR == 0 {
-                skip = true;
-            }
+            let skip = self.skip_after_baq(b, if has_ref { rf.as_deref().map(|v| &v[..]) } else { None });
             if !skip {
                 return ret;
             }
         }
+    }
+}
+
+impl Feeder for Src<'_> {
+    fn read(&mut self, file: usize, b: &mut Record) -> i32 {
+        if self.ahead.is_some() { self.read_ahead(file, b) } else { self.read_one(file, b) }
     }
 
     fn construct(&mut self, _file: usize, _b: &Record) -> i64 {
@@ -928,6 +1056,12 @@ fn mpileup(conf: &Conf, files: &[String], idx_files: Option<&[String]>) -> i32 {
         hdr,
         refs: RefSlots { id: [-1; 3], seq: [None, None, None] },
         aux: vec![(0, 0); nfn],
+        ahead: (crate::accel::neon() && nfn == 1 && conf.fai.is_some() && conf.flag & MPLP_REALN != 0).then(|| Ahead {
+            batch: BaqBatch::new(),
+            ready: VecDeque::new(),
+            end: None,
+            last: (-1, -1),
+        }),
     };
     let mut buf: Vec<u8> = Vec::with_capacity(1 << 12);
     let (mut seq, mut qual, mut ins) = (Vec::new(), Vec::new(), Vec::new());

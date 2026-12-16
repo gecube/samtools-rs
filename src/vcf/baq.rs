@@ -152,12 +152,80 @@ pub fn probaln_glocal(
     if l_ref == 0 || lq == 0 {
         return 0;
     }
+    SCRATCH.with(|sc| {
+        let sc = &mut *sc.borrow_mut();
+        let r = glocal(rf, query, iqual, c, out, sc);
+        // a long read's matrices are not kept (C frees them too)
+        if sc.f.len() + sc.b.len() > KEEP_CELLS {
+            *sc = Scratch::default();
+        }
+        r
+    })
+}
+
+/// The most matrix cells kept between calls (32 MB).
+const KEEP_CELLS: usize = 1 << 22;
+
+/// probaln_glocal's matrices, kept between calls: C callocs them per read, and an allocation of that size is a
+/// fresh mapping each time (page faults and madvise, about a sixth of mpileup's time with BAQ). A row's band is
+/// written before it is read; each row is zeroed outside its band before it is computed (and the band's first cell
+/// where C reads it before writing it), so every cell read holds what it holds after calloc.
+#[derive(Default)]
+struct Scratch {
+    qual: Vec<f64>,
+    f: Vec<f64>,
+    b: Vec<f64>,
+    s: Vec<f64>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
+/// `v` with `n` cells, reusing its allocation; the cells hold whatever the last call left (in tests, POISON).
+fn sized(v: &mut Vec<f64>, n: usize) -> &mut [f64] {
+    #[cfg(test)]
+    {
+        v.clear();
+        v.resize(n, POISON.get());
+    }
+    if v.len() < n {
+        v.resize(n, 0.);
+    }
+    &mut v[..n]
+}
+
+#[cfg(test)]
+thread_local! {
+    static POISON: std::cell::Cell<f64> = const { std::cell::Cell::new(0.) };
+}
+
+/// Zeroes a row outside the cells lo..hi (its band).
+#[inline]
+fn clear_outside(row: &mut [f64], lo: usize, hi: usize) {
+    row[..lo].fill(0.);
+    row[hi..].fill(0.);
+}
+
+fn glocal(
+    rf: &[u8],
+    query: &[u8],
+    iqual: &[u8],
+    c: &ProbalnPar,
+    out: Option<(&mut [i32], &mut [u8])>,
+    sc: &mut Scratch,
+) -> i32 {
+    let l_ref = rf.len() as i32;
+    let lq = query.len() as i32;
     let Shape { bw, i_dim, m, s_m, s_i, b_m, b_i, .. } = shape(l_ref, lq, c);
     let t = qual2prob();
-    let qual: Vec<f64> = iqual.iter().map(|&x| t[x as usize] as f64).collect();
-    let mut f = vec![0f64; (lq as usize + 1) * i_dim];
-    let mut s = vec![0f64; lq as usize + 2];
-    // forward
+    sc.qual.clear();
+    sc.qual.extend(iqual.iter().map(|&x| t[x as usize] as f64));
+    let qual = &sc.qual[..];
+    let f = sized(&mut sc.f, (lq as usize + 1) * i_dim);
+    let s = sized(&mut sc.s, lq as usize + 2);
+    // forward (rows 0 and 1 zeroed whole: row 1 leaves its cells' third state unset)
+    f[..2 * i_dim].fill(0.);
     f[set_u(bw, 0, 0)] = 1.;
     s[0] = 1.;
     {
@@ -187,26 +255,33 @@ pub fn probaln_glocal(
         let ee = [qli * EM, 1. - qli, 1., 1.];
         let mm = 1. / s[(i - 1) as usize];
         let xm = [mm * m[0], mm * m[3], mm * m[6], EI * mm * m[1], EI * mm * m[4]];
-        let mut xi = i as usize * i_dim + set_u(bw, i, beg);
-        let mut yi = (i - 1) as usize * i_dim + set_u(bw, i - 1, beg - 1);
-        let mut l_x0 = m[2] * f[xi];
-        let mut l_x2 = m[8] * f[xi + 2];
+        // rows i-1 and i apart, and the band's cells sliced out, so that the loop runs without bounds checks
+        let n = (end - beg + 1) as usize;
+        let (prev, cur) = f.split_at_mut(i as usize * i_dim);
+        let ys = &prev[(i - 1) as usize * i_dim + set_u(bw, i - 1, beg - 1)..][..3 * n + 2];
+        let lo = set_u(bw, i, beg);
+        clear_outside(&mut cur[..i_dim], lo, lo + 3 * n);
+        let xs = &mut cur[lo..][..3 * n];
+        // read before the loop writes them
+        xs[0] = 0.;
+        xs[2] = 0.;
+        let rs = &rf[(beg - 1) as usize..][..n];
+        let mut l_x0 = m[2] * xs[0];
+        let mut l_x2 = m[8] * xs[2];
         let mut sum = 0.;
-        for k in beg..=end {
-            let cd = cond(rf[(k - 1) as usize], qyi);
-            let z0 = xm[0] * f[yi];
-            let z1 = xm[1] * f[yi + 1];
-            let z2 = xm[2] * f[yi + 2];
-            let z3 = xm[3] * f[yi + 3];
-            let z4 = xm[4] * f[yi + 4];
-            f[xi] = ee[cd] * (z0 + z1 + z2);
-            f[xi + 1] = z3 + z4;
-            f[xi + 2] = l_x0 + l_x2;
-            sum += f[xi] + f[xi + 1] + f[xi + 2];
-            l_x0 = m[2] * f[xi];
-            l_x2 = m[8] * f[xi + 2];
-            xi += 3;
-            yi += 3;
+        for ((x, y), &r) in xs.chunks_exact_mut(3).zip(ys.windows(5).step_by(3)).zip(rs) {
+            let cd = cond(r, qyi);
+            let z0 = xm[0] * y[0];
+            let z1 = xm[1] * y[1];
+            let z2 = xm[2] * y[2];
+            let z3 = xm[3] * y[3];
+            let z4 = xm[4] * y[4];
+            x[0] = ee[cd] * (z0 + z1 + z2);
+            x[1] = z3 + z4;
+            x[2] = l_x0 + l_x2;
+            sum += x[0] + x[1] + x[2];
+            l_x0 = m[2] * x[0];
+            l_x2 = m[8] * x[2];
         }
         s[i as usize] = sum;
     }
@@ -247,9 +322,10 @@ pub fn probaln_glocal(
         return pr;
     };
     // backward
-    let mut b = vec![0f64; (lq as usize + 1) * i_dim];
+    let b = sized(&mut sc.b, (lq as usize + 1) * i_dim);
     {
         let row = lq as usize * i_dim;
+        b[row..].fill(0.);
         for k in 1..=l_ref {
             let u = set_u(bw, lq, k);
             if u < 3 || u >= i_dim {
@@ -267,24 +343,48 @@ pub fn probaln_glocal(
         let qli1 = qual[i as usize];
         let qyi1 = query[i as usize];
         let ee = [qli1 * EM, 1. - qli1, 1., 1.];
-        let mut xi = (i as usize * i_dim + set_u(bw, i, end)) as isize;
-        let mut yi = ((i + 1) as usize * i_dim + set_u(bw, i + 1, end)) as isize;
-        let mut xi_5 = b[xi as usize + 5];
+        let x_hi = i as usize * i_dim + set_u(bw, i, end);
+        let y_hi = (i + 1) as usize * i_dim + set_u(bw, i + 1, end);
+        let n_k = (end - beg + 1) as usize;
+        // every index the loop touches, checked once for the row (C's pointer walk, without a check per cell): the
+        // cells x_hi-3j..+2 and y_hi-3j+1 for j < n_k, y_hi+3 when end < l_ref (k >= l_ref reads no reference cell)
+        assert!(
+            n_k >= 1
+                && x_hi >= 3 * (n_k - 1)
+                && y_hi >= 3 * (n_k - 1)
+                && x_hi + 5 < b.len()
+                && y_hi + 1 < b.len()
+                && (end >= l_ref || y_hi + 3 < b.len())
+                && (beg as usize) <= rf.len()
+        );
+        let lo = set_u(bw, i, beg);
+        clear_outside(&mut b[i as usize * i_dim..][..i_dim], lo, lo + 3 * n_k);
+        let mut xi_5 = b[x_hi + 5];
         let n = 1. / s[i as usize];
+        let (mut x, mut yy) = (x_hi, y_hi);
         let mut k = end;
         while k >= beg {
-            let (x, yy) = (xi as usize, yi as usize);
-            let e = if k >= l_ref { 0. } else { ee[cond(rf[k as usize], qyi1)] * b[yy + 3] };
-            let v1 = fmac(e, m[3], e4 * b[yy + 1]);
-            let v0 = fmac(m[2], xi_5, fmac(e, m[0], e1 * b[yy + 1]));
-            let v2 = fmac(e, m[6], m[8] * xi_5) * y;
-            xi_5 = v2;
-            b[x + 1] = n * v1;
-            b[x] = n * v0;
-            b[x + 2] = n * v2;
-            xi -= 3;
-            yi -= 3;
+            // SAFETY: x, yy and k stay within the ranges asserted above.
+            unsafe {
+                let e = if k >= l_ref {
+                    0.
+                } else {
+                    ee[cond(*rf.get_unchecked(k as usize), qyi1)] * *b.get_unchecked(yy + 3)
+                };
+                let b1 = *b.get_unchecked(yy + 1);
+                let v1 = fmac(e, m[3], e4 * b1);
+                let v0 = fmac(m[2], xi_5, fmac(e, m[0], e1 * b1));
+                let v2 = fmac(e, m[6], m[8] * xi_5) * y;
+                xi_5 = v2;
+                *b.get_unchecked_mut(x + 1) = n * v1;
+                *b.get_unchecked_mut(x) = n * v0;
+                *b.get_unchecked_mut(x + 2) = n * v2;
+            }
             k -= 1;
+            if k >= beg {
+                x -= 3;
+                yy -= 3;
+            }
         }
     }
     // MAP
@@ -292,12 +392,13 @@ pub fn probaln_glocal(
         let beg = if i - bw > 1 { i - bw } else { 1 };
         let end = if i + bw < l_ref { i + bw } else { l_ref };
         let mm = 1. / s[i as usize];
-        let fi = i as usize * i_dim;
-        let mut u = set_u(bw, i, beg);
+        let lo = i as usize * i_dim + set_u(bw, i, beg);
+        let n_k = (end - beg + 1) as usize;
+        let (fs, bs) = (&f[lo..][..3 * n_k], &b[lo..][..3 * n_k]);
         let (mut sum, mut max, mut max_k) = (0., 0., -1i32);
-        for k in beg..=end {
-            let z1 = mm * f[fi + u] * b[fi + u];
-            let z2 = mm * f[fi + u + 1] * b[fi + u + 1];
+        for ((fc, bc), k) in fs.chunks_exact(3).zip(bs.chunks_exact(3)).zip(beg..=end) {
+            let z1 = mm * fc[0] * bc[0];
+            let z2 = mm * fc[1] * bc[1];
             let which = z2 > z1;
             let zm = if which { z2 } else { z1 };
             if zm > max {
@@ -305,7 +406,6 @@ pub fn probaln_glocal(
                 max_k = ((k - 1) << 2) | which as i32;
             }
             sum += z1 + z2;
-            u += 3;
         }
         max /= sum;
         state[(i - 1) as usize] = max_k;
@@ -738,4 +838,39 @@ pub fn realn_finish(b: &mut Record, job: &RealnJob, state: &[i32], q: &[u8]) -> 
         b.aux_append(*b"BQ", b'Z', &val);
     }
     0
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    /// The matrices are not zeroed whole between calls: the results must not depend on what they held before.
+    #[test]
+    fn stale_cells_unread() {
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..3000 {
+            let lq = 1 + rnd(160) as usize;
+            let l_ref = (lq as i64 + rnd(60) as i64 - 30).max(1) as usize;
+            let rf: Vec<u8> = (0..l_ref).map(|_| rnd(5) as u8).collect();
+            let query: Vec<u8> = (0..lq).map(|_| rnd(5) as u8).collect();
+            let qual: Vec<u8> = (0..lq).map(|_| rnd(45) as u8).collect();
+            let c = ProbalnPar { d: if rnd(4) == 0 { 1e-7 } else { 0.001 }, e: 0.1, bw: [3, 10, 50][rnd(3) as usize] };
+            let run = |p: f64| {
+                POISON.set(p);
+                let (mut st, mut q) = (vec![0i32; lq], vec![0u8; lq]);
+                let pr = probaln_glocal(&rf, &query, &qual, &c, Some((&mut st, &mut q)));
+                let pr0 = probaln_glocal(&rf, &query, &qual, &c, None);
+                (pr, pr0, st, q)
+            };
+            let want = run(0.);
+            assert!(run(f64::NAN) == want && run(1e300) == want, "l_ref {l_ref} lq {lq} bw {}", c.bw);
+        }
+        POISON.set(0.);
+    }
 }

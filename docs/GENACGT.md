@@ -82,7 +82,7 @@ workflow runs slice 5, mpileup and call, both ways):
 | Value | What |
 |---|---|
 | unset or empty | the plain code |
-| `neon` | BAQ for four reads at once with NEON (Apple silicon), bit for bit the scalar result |
+| `neon` | BAQ for four reads at once with NEON (Apple silicon), bit for bit the scalar result: in bcftools `mpileup` and `mpileup-call` the reads of a column, in samtools `mpileup` with `-f` and one input up to 64 reads taken ahead on the current reference |
 | `gvcf` | in `mpileup-call` with `--gvcf`: a position where every passing base is the reference goes straight into call's gVCF block, without building the record mpileup would write and call would read; taken only where the full path is certain to end in that block |
 | `all` | both |
 

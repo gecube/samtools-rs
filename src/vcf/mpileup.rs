@@ -800,17 +800,17 @@ impl Feeder for Inputs<'_> {
 /// mplp_realn: partial BAQ around indels and soft clips.
 /// The BAQ HMMs of one column's reads computed together (SAMTOOLS_RS_ACCEL=neon): NEON on aarch64.
 #[cfg(target_arch = "aarch64")]
-type BaqBatch = super::baq_neon::Batch;
+pub(crate) type BaqBatch = super::baq_neon::Batch;
 
 #[cfg(not(target_arch = "aarch64"))]
-struct BaqBatch;
+pub(crate) struct BaqBatch;
 
 #[cfg(not(target_arch = "aarch64"))]
 impl BaqBatch {
-    fn new() -> BaqBatch {
+    pub(crate) fn new() -> BaqBatch {
         BaqBatch
     }
-    fn run(&mut self, _jobs: &[&RealnJob]) -> Vec<Option<(Vec<i32>, Vec<u8>)>> {
+    pub(crate) fn run(&mut self, _jobs: &[&RealnJob]) -> Vec<Option<(Vec<i32>, Vec<u8>)>> {
         unreachable!("the NEON kernels are only selected on aarch64")
     }
 }

@@ -26,9 +26,10 @@ floating point is the oracle's bit for bit (C's float/double types, its fused mu
 libm).
 
 `bcftools mpileup-call <mpileup args> -- <call args>` is the port's own: mpileup and call in one process, the output the
-pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`) turns on NEON BAQ and, in `mpileup-call --gvcf`, a fast
-path for reference-only positions; the output is the same either way. On GenACGT's gVCF arguments (a synthetic 30x
-genome, 5 Mb, Apple M4 Pro) that is 1.9 s against bcftools' 5.3 s (2.2 s against 7.8 s CPU).
+pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`) turns on NEON BAQ (bcftools and samtools mpileup)
+and, in `mpileup-call --gvcf`, a fast path for reference-only positions; the output is the same either way. On
+GenACGT's gVCF arguments (a synthetic 30x genome, 5 Mb, Apple M4 Pro) that is 1.9 s against bcftools' 5.3 s (2.2 s
+against 7.8 s CPU).
 
 Releases (macOS on Apple silicon) are on GitHub: `samtools-rs-VERSION-macos-arm64.tar.gz` with its SHA-256, made and
 checked by `.github/workflows/release.yml` (`scripts/package.zsh`). Bundling it with GenACGT: `docs/GENACGT.md`.
