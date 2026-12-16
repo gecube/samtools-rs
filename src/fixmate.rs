@@ -31,7 +31,16 @@ const CIGAR_STR: &[u8] = b"MIDNSHP=XB";
 fn put_cigar(b: &Record, out: &mut Vec<u8>) {
     for i in 0..b.n_cigar as usize {
         let c = b.cigar(i);
-        out.extend_from_slice((c >> 4).to_string().as_bytes());
+        let (mut d, mut k, mut v) = ([0u8; 10], 10, c >> 4);
+        loop {
+            k -= 1;
+            d[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&d[k..]);
         out.push(*CIGAR_STR.get((c & 0xf) as usize).unwrap_or(&b'?'));
     }
 }
@@ -108,14 +117,14 @@ pub fn sync_mq_mc(src: &Record, dest: &mut Record) {
         if let Some(t) = dest.aux_find(*b"MC") {
             dest.aux_del(t);
         }
-        let mut mc = Vec::new();
+        // bam_aux_append(dest, "MC", 'Z', ...), the value written in place.
+        dest.data.extend_from_slice(b"MCZ");
         if src.n_cigar == 0 {
-            mc.push(b'*');
+            dest.data.push(b'*');
         } else {
-            put_cigar(src, &mut mc);
+            put_cigar(src, &mut dest.data);
         }
-        mc.push(0);
-        dest.aux_append(*b"MC", b'Z', &mc);
+        dest.data.push(0);
     }
 }
 
@@ -529,6 +538,8 @@ fn mating_core(
         return 1;
     }
     let mut set: Vec<Record> = Vec::new();
+    // Records of earlier templates, reused so their buffers are not allocated again for every read.
+    let mut spare: Vec<Record> = Vec::new();
     let mut next: Option<Record> = None;
     let mut eof = false;
     let read_fail = || {
@@ -540,11 +551,11 @@ fn mating_core(
         if eof {
             break;
         }
-        set.clear();
+        spare.append(&mut set);
         match next.take() {
             Some(b) => set.push(b),
             None => {
-                let mut b = Record::default();
+                let mut b = spare.pop().unwrap_or_default();
                 match rd.read(&h, &mut b) {
                     Ok(true) => {}
                     Ok(false) => break,
@@ -557,7 +568,7 @@ fn mating_core(
             }
         }
         loop {
-            let mut b = Record::default();
+            let mut b = spare.pop().unwrap_or_default();
             match rd.read(&h, &mut b) {
                 Ok(true) => {}
                 Ok(false) => {

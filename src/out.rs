@@ -3,6 +3,7 @@
 //! several files can share as htslib's files share a thread pool).
 
 use std::fs::File;
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -93,6 +94,8 @@ pub struct Deflater {
     /// Results of Finish.
     done: std::sync::mpsc::Receiver<io::Result<()>>,
     writer: Option<std::thread::JoinHandle<()>>,
+    /// Each sink's compressed block lengths in order, kept for an on-the-fly index (None: not tracked).
+    clens: Vec<Option<VecDeque<u32>>>,
 }
 
 pub type SharedDeflater = Arc<Mutex<Deflater>>;
@@ -156,6 +159,7 @@ impl Deflater {
             back,
             done,
             writer: Some(writer),
+            clens: Vec::new(),
         }))
     }
 
@@ -167,6 +171,7 @@ impl Deflater {
 
     fn add_sink(&mut self, w: Box<dyn Write + Send>) -> usize {
         lock_errs(&self.errs).push(None);
+        self.clens.push(None);
         self.send(WMsg::Add(w));
         self.nsinks += 1;
         self.nsinks - 1
@@ -182,7 +187,12 @@ impl Deflater {
         let Some((sink, mut src, blk, r)) = self.pool.next_result_wait() else { return };
         self.inflight -= 1;
         match r {
-            Ok(n) => self.send(WMsg::Block(sink, blk, n)),
+            Ok(n) => {
+                if let Some(c) = self.clens[sink].as_mut() {
+                    c.push_back(n as u32);
+                }
+                self.send(WMsg::Block(sink, blk, n))
+            }
             Err(e) => {
                 let mut errs = lock_errs(&self.errs);
                 if errs[sink].is_none() {
@@ -257,13 +267,63 @@ enum Inner {
 pub struct BgzfOut {
     inner: Inner,
     stage: Vec<u8>,
+    log: Option<BlockLog>,
+    otf: Option<Box<OtfIndex>>,
+}
+
+/// A BAI built as the BAM is written (htslib's on-the-fly index, bgzf_idx_push): each record's end as an uncompressed
+/// position, made a virtual offset once its block is written, with the offsets a reader of the file would tell (a
+/// record ending its block gets the next block's start), so the index is the one built from the file afterwards.
+struct OtfIndex {
+    path: String,
+    n_ref: usize,
+    idx: Option<crate::index::IdxBuilder>,
+    /// Records given (tid, beg, end, mapped), not yet written into a block.
+    meta: VecDeque<(i32, i64, i64, bool)>,
+    /// Records (and first the header's end, tid i32::MIN) at their end position, waiting for their block.
+    pending: VecDeque<(i32, i64, i64, bool, u64)>,
+    ubase: u64,
+    cpos: u64,
+    last_off: u64,
+    failed: bool,
+}
+
+impl OtfIndex {
+    fn block(&mut self, ulen: u32, clen: u32) {
+        let uend = self.ubase + ulen as u64;
+        while let Some(&(tid, beg, end, mapped, u)) = self.pending.front() {
+            if u > uend {
+                break;
+            }
+            self.pending.pop_front();
+            let off = if u == uend { (self.cpos + clen as u64) << 16 } else { self.cpos << 16 | (u - self.ubase) };
+            if tid == i32::MIN {
+                self.idx = Some(crate::index::IdxBuilder::new(self.n_ref, off));
+            } else if let Some(i) = self.idx.as_mut().filter(|_| !self.failed) {
+                self.failed = i.push(tid, beg, end, off, mapped).is_err();
+            } else {
+                self.failed = true;
+            }
+            self.last_off = off;
+        }
+        self.ubase = uend;
+        self.cpos += clen as u64;
+    }
+}
+
+/// The blocks given and written, for an on-the-fly index: each block's uncompressed length as it is emitted and its
+/// compressed length once it is written, so an uncompressed position becomes a virtual offset.
+struct BlockLog {
+    ulens: VecDeque<u32>,
+    clens: VecDeque<u32>,
+    uemitted: u64,
 }
 
 impl BgzfOut {
     pub fn new(inner: Box<dyn Write + Send>, level: Option<u8>, threads: usize) -> Self {
         if threads == 0 {
             let inner = Inner::St(Some(inner), htslib_level(level) as i32, Vec::new());
-            return BgzfOut { inner, stage: Vec::with_capacity(BLOCK) };
+            return BgzfOut { inner, stage: Vec::with_capacity(BLOCK), log: None, otf: None };
         }
         Self::on(&Deflater::shared(threads, level), inner)
     }
@@ -271,7 +331,7 @@ impl BgzfOut {
     /// A file whose blocks are compressed by `d`'s threads (at its level).
     pub fn on(d: &SharedDeflater, inner: Box<dyn Write + Send>) -> Self {
         let sink = lock(d).add_sink(inner);
-        BgzfOut { inner: Inner::Mt(d.clone(), sink, false), stage: Vec::with_capacity(BLOCK) }
+        BgzfOut { inner: Inner::Mt(d.clone(), sink, false), stage: Vec::with_capacity(BLOCK), log: None, otf: None }
     }
 
     /// The staged data as one block (never larger than BLOCK).
@@ -279,11 +339,18 @@ impl BgzfOut {
         if self.stage.is_empty() {
             return Ok(());
         }
+        if let Some(l) = self.log.as_mut() {
+            l.ulens.push_back(self.stage.len() as u32);
+            l.uemitted += self.stage.len() as u64;
+        }
         match &mut self.inner {
             Inner::St(w, lvl, blk) => {
                 let n = deflate_block(*lvl, &self.stage, blk)?;
                 if let Some(w) = w {
                     w.write_all(&blk[..n])?;
+                }
+                if let Some(l) = self.log.as_mut() {
+                    l.clens.push_back(n as u32);
                 }
                 self.stage.clear();
             }
@@ -324,8 +391,77 @@ impl BgzfOut {
             let n = (4 + u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).min(b.len());
             self.write_unit(&b[..n])?;
             b = &b[n..];
+            if self.otf.is_some() {
+                let u = self.upos();
+                let o = self.otf.as_mut().unwrap();
+                match o.meta.pop_front() {
+                    Some((tid, beg, end, mapped)) => o.pending.push_back((tid, beg, end, mapped, u)),
+                    None => o.failed = true,
+                }
+            }
         }
-        self.write_all(b)
+        self.write_all(b)?;
+        if self.otf.is_some() {
+            self.feed_otf();
+        }
+        Ok(())
+    }
+
+    /// Builds a BAI at `path` as the records are written (see OtfIndex); call before the header is written, give
+    /// each record with `otf_record` before writing it, and end with `finish_index`.
+    pub fn index_on_the_fly(&mut self, path: &str, n_ref: usize) {
+        self.track_blocks();
+        self.otf = Some(Box::new(OtfIndex {
+            path: path.to_string(),
+            n_ref,
+            idx: None,
+            meta: VecDeque::new(),
+            pending: VecDeque::new(),
+            ubase: 0,
+            cpos: 0,
+            last_off: 0,
+            failed: false,
+        }));
+    }
+
+    /// The header is written (and its block ended): the index's first offset.
+    pub fn otf_header_end(&mut self) {
+        let u = self.upos();
+        if let Some(o) = self.otf.as_mut() {
+            o.pending.push_back((i32::MIN, 0, 0, false, u));
+        }
+    }
+
+    #[inline]
+    pub fn otf_on(&self) -> bool {
+        self.otf.is_some()
+    }
+
+    #[inline]
+    pub fn otf_record(&mut self, tid: i32, beg: i64, end: i64, mapped: bool) {
+        if let Some(o) = self.otf.as_mut() {
+            o.meta.push_back((tid, beg, end, mapped));
+        }
+    }
+
+    fn feed_otf(&mut self) {
+        let Some(mut o) = self.otf.take() else { return };
+        self.written_blocks(&mut |u, c| o.block(u, c));
+        self.otf = Some(o);
+    }
+
+    /// finish, then the on-the-fly index saved: Ok(true) when it was built and written, Ok(false) when it could not
+    /// be (a record htslib would not index, or no index asked for), for the caller to build it from the file.
+    pub fn finish_index(mut self) -> io::Result<bool> {
+        self.finish_inner()?;
+        self.feed_otf();
+        let Some(mut o) = self.otf.take() else { return Ok(false) };
+        if o.failed || !o.meta.is_empty() || !o.pending.is_empty() {
+            return Ok(false);
+        }
+        let Some(mut i) = o.idx.take() else { return Ok(false) };
+        i.finish(o.last_off);
+        Ok(std::fs::write(&o.path, i.bai_bytes()).is_ok())
     }
 
     /// bgzf_raw_write: bytes (whole BGZF blocks) written as they are after what is staged; single-threaded only.
@@ -342,7 +478,38 @@ impl BgzfOut {
         self.emit()
     }
 
+    /// Keeps each block's lengths from here on (`written_blocks`), for an on-the-fly index.
+    fn track_blocks(&mut self) {
+        if let Inner::Mt(d, sink, _) = &self.inner {
+            lock(d).clens[*sink] = Some(VecDeque::new());
+        }
+        self.log = Some(BlockLog { ulens: VecDeque::new(), clens: VecDeque::new(), uemitted: 0 });
+    }
+
+    /// The uncompressed position of the next byte written (since `track_blocks`).
+    fn upos(&self) -> u64 {
+        self.log.as_ref().map_or(0, |l| l.uemitted + self.stage.len() as u64)
+    }
+
+    /// Hands each block written since the last call, in order, as (uncompressed, compressed) lengths.
+    fn written_blocks(&mut self, f: &mut dyn FnMut(u32, u32)) {
+        let Some(l) = self.log.as_mut() else { return };
+        if let Inner::Mt(d, sink, _) = &self.inner
+            && let Some(c) = lock(d).clens[*sink].as_mut()
+        {
+            l.clens.extend(c.drain(..));
+        }
+        while !l.clens.is_empty() {
+            let (Some(u), Some(c)) = (l.ulens.pop_front(), l.clens.pop_front()) else { break };
+            f(u, c);
+        }
+    }
+
     pub fn finish(mut self) -> io::Result<()> {
+        self.finish_inner()
+    }
+
+    fn finish_inner(&mut self) -> io::Result<()> {
         self.emit()?;
         match &mut self.inner {
             Inner::St(w, ..) => match w.take() {

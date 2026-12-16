@@ -227,6 +227,138 @@ fn sort_blocks(order: Order, recs: &[Record], from: usize, to: usize, n_threads:
     runs
 }
 
+/// heap_cmp's coordinate key as one number: (tid as u32, (pos + 1) masked, strand) in that order of significance.
+#[inline]
+fn coord_key(b: &Record) -> u128 {
+    ((b.tid as u32 as u128) << 72) | ((((b.pos + 1) as u64 & (u64::MAX >> 1)) as u128) << 8) | (b.flag & BAM_FREVERSE != 0) as u128
+}
+
+/// The order bam_merge_simple writes in-memory runs (coordinate order) in, as merge_sources' heap gives it: the
+/// keys taken once per run (on threads), so the heap compares numbers, not records.
+fn merged_order(mem: &[Record], runs: &[Vec<u32>]) -> Vec<u32> {
+    let keys: Vec<Vec<u128>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = runs.iter().map(|r| sc.spawn(move || r.iter().map(|&i| coord_key(&mem[i as usize])).collect::<Vec<u128>>())).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut pos = vec![0usize; runs.len()];
+    let less = |a: usize, b: usize, pos: &[usize]| (keys[a][pos[a]], a) < (keys[b][pos[b]], b);
+    let sift_down = |heap: &mut Vec<usize>, mut i: usize, pos: &[usize]| {
+        let n = heap.len();
+        loop {
+            let l = 2 * i + 1;
+            if l >= n {
+                break;
+            }
+            let mut m = l;
+            if l + 1 < n && less(heap[l + 1], heap[l], pos) {
+                m = l + 1;
+            }
+            if less(heap[m], heap[i], pos) {
+                heap.swap(m, i);
+                i = m;
+            } else {
+                break;
+            }
+        }
+    };
+    let mut heap: Vec<usize> = (0..runs.len()).filter(|&i| !runs[i].is_empty()).collect();
+    for i in (0..heap.len() / 2).rev() {
+        sift_down(&mut heap, i, &pos);
+    }
+    let mut out = Vec::with_capacity(runs.iter().map(|r| r.len()).sum());
+    while let Some(&top) = heap.first() {
+        out.push(runs[top][pos[top]]);
+        pos[top] += 1;
+        if pos[top] == runs[top].len() {
+            let last = heap.pop().unwrap();
+            if !heap.is_empty() {
+                heap[0] = last;
+            }
+        }
+        if !heap.is_empty() {
+            sift_down(&mut heap, 0, &pos);
+        }
+    }
+    out
+}
+
+/// Writes `mem`'s records in `order` to a BAM sink as `sink.write` one by one would, the records turned into BAM
+/// bytes on `threads` threads a batch at a time (the blocks are cut and compressed from those bytes as before).
+/// `each` runs for every record before its bytes are written (the index checks). A batch with a record write_bam
+/// refuses is written one by one, so the error and its message come where they would.
+fn write_ordered(
+    h: &Header,
+    mem: &[Record],
+    order: &[u32],
+    threads: usize,
+    sink: &mut Sink,
+    has_each: bool,
+    each: &mut dyn FnMut(&Header, &Record) -> Result<(), ()>,
+) -> Result<(), String> {
+    if threads < 2 || !matches!(sink, Sink::Bam(..)) {
+        for &i in order {
+            let b = &mem[i as usize];
+            sink.write(h, b).and_then(|_| each(h, b)).map_err(|_| "write".to_string())?;
+        }
+        return Ok(());
+    }
+    // Parts of PART records, one per thread.
+    const PART: usize = 8192;
+    let mut bufs: Vec<Vec<u8>> = (0..threads).map(|_| Vec::new()).collect();
+    let mut at = 0;
+    while at < order.len() {
+        let cuts: Vec<usize> = (0..=threads).map(|k| (at + k * PART).min(order.len())).collect();
+        let j = cuts[threads];
+        let parts = threads;
+        let ok = std::thread::scope(|sc| {
+            let hs: Vec<_> = bufs[..parts]
+                .iter_mut()
+                .enumerate()
+                .map(|(k, buf)| {
+                    let idx = &order[cuts[k]..cuts[k + 1]];
+                    sc.spawn(move || {
+                        buf.clear();
+                        idx.iter().all(|&i| {
+                            let b = &mem[i as usize];
+                            b.bam_writable() && b.write_bam(buf).is_ok()
+                        })
+                    })
+                })
+                .collect();
+            hs.into_iter().all(|h| h.join().unwrap())
+        });
+        if !ok {
+            for &i in &order[at..j] {
+                let b = &mem[i as usize];
+                sink.write(h, b).and_then(|_| each(h, b)).map_err(|_| "write".to_string())?;
+            }
+        } else {
+            let per_record = has_each || matches!(sink, Sink::Bam(w, _) if w.otf_on());
+            for k in 0..parts {
+                if !per_record {
+                    sink.write_serialized(&bufs[k]).map_err(|_| "write".to_string())?;
+                    continue;
+                }
+                let mut end = 0;
+                for &i in &order[cuts[k]..cuts[k + 1]] {
+                    let b = &mem[i as usize];
+                    sink.note(b);
+                    let buf = &bufs[k];
+                    end += 4 + u32::from_le_bytes([buf[end], buf[end + 1], buf[end + 2], buf[end + 3]]) as usize;
+                    if each(h, b).is_err() {
+                        // As one by one: the record is written, then its check fails.
+                        let _ = sink.write_serialized(&bufs[k][..end]);
+                        return Err("write".to_string());
+                    }
+                }
+                sink.write_serialized(&bufs[k]).map_err(|_| "write".to_string())?;
+            }
+        }
+        at = j;
+    }
+    Ok(())
+}
+
 /// sam_hdr_update_sort + removal of GO/SS (set_sort_order for coordinate and queryname).
 fn set_sort_order(h: &mut Header, order: Order) -> Result<(), ()> {
     let hr = h.hrecs_mut()?;
@@ -261,6 +393,13 @@ enum Sink {
     Sam(crate::out::TextOut),
     /// BGZF-compressed SAM: the header then a flush, each record a unit (sam_write1's bgzf_flush_try).
     SamGz(BgzfOut, Vec<u8>),
+}
+
+#[inline]
+fn self_note(w: &mut BgzfOut, b: &Record) {
+    if w.otf_on() {
+        w.otf_record(b.tid, b.pos, b.endpos(), b.flag & crate::bam::BAM_FUNMAP == 0);
+    }
 }
 
 /// The output format: -O (hts_parse_format), else the output name's extension (sam_open_mode), else BAM.
@@ -310,7 +449,9 @@ impl Sink {
                 let mut b = Vec::new();
                 h.write_bam(&mut b).map_err(|_| ())?;
                 w.write_all(&b).map_err(|_| ())?;
-                w.flush_block().map_err(|_| ())
+                w.flush_block().map_err(|_| ())?;
+                w.otf_header_end();
+                Ok(())
             }
             Sink::Sam(t) => {
                 h.write_sam(&mut t.buf);
@@ -325,10 +466,50 @@ impl Sink {
         }
     }
 
+    /// A record about to be written as bytes (`write_serialized`): the on-the-fly index's entry.
+    #[inline]
+    fn note(&mut self, b: &Record) {
+        if let Sink::Bam(w, _) = self {
+            self_note(w, b);
+        }
+    }
+
+    /// Records already made BAM bytes (BAM sinks only), after what `write` has buffered.
+    fn write_serialized(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        if let Sink::Bam(w, buf) = self {
+            if !buf.is_empty() {
+                let r = w.write_bam_records(buf);
+                buf.clear();
+                r.map_err(|_| ())?;
+            }
+            return w.write_bam_records(bytes).map_err(|_| ());
+        }
+        Err(())
+    }
+
+    /// For --write-index to a BAI of a BAM: the index built as the records are written (before the header).
+    fn index_on_the_fly(&mut self, fn_out: &str, n_ref: usize) {
+        if let Sink::Bam(w, _) = self {
+            crate::alnout::otf_for(w, fn_out, n_ref);
+        }
+    }
+
+    /// close, then the on-the-fly index saved: Ok(true) when it was, Ok(false) when it is still to be built.
+    fn close_index(self) -> Result<bool, ()> {
+        match self {
+            Sink::Bam(mut w, buf) => {
+                w.write_bam_records(&buf).map_err(|_| ())?;
+                w.finish_index().map_err(|_| ())
+            }
+            s => s.close().map(|_| false),
+        }
+    }
+
     #[inline]
     fn write(&mut self, h: &Header, b: &Record) -> Result<(), ()> {
         match self {
             Sink::Bam(w, buf) => {
+                self_note(w, b);
                 b.write_bam(buf)?;
                 if buf.len() >= 1 << 20 {
                     let r = w.write_bam_records(buf);
@@ -590,7 +771,12 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             let mut sink = Sink::Bam(BgzfOut::new(w, Some(1), threads_io), Vec::with_capacity(1 << 20));
             let srcs = tmp.files[consolidate_from..].to_vec();
             let r = sink.header(&h).map_err(|_| "write".to_string()).and_then(|_| {
-                merge_sources(order, &h, &srcs, &chunk, &runs, threads_io, &mut |hh, b| sink.write(hh, b))
+                if srcs.is_empty() && order == Order::Coordinate && n_threads > 1 {
+                    let ord = merged_order(&chunk, &runs);
+                    write_ordered(&h, &chunk, &ord, n_threads, &mut sink, false, &mut |_, _| Ok(()))
+                } else {
+                    merge_sources(order, &h, &srcs, &chunk, &runs, threads_io, &mut |hh, b| sink.write(hh, b))
+                }
             });
             if let Err(e) = r.and_then(|_| sink.close().map_err(|_| "close".to_string())) {
                 eprintln!("samtools sort: failed to write temporary file \"{path}\": {e}");
@@ -632,6 +818,9 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         eprintln!("samtools sort: failed to add PG line to the header");
         return fail(&tmp);
     }
+    if write_index {
+        sink.index_on_the_fly(&fnout, h.names.len());
+    }
     if sink.header(&h).is_err() {
         eprintln!("samtools sort: failed to write header to \"{fnout}\"");
         return fail(&tmp);
@@ -658,16 +847,20 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         None
     };
     let mut check = idx.as_ref().map(|i| crate::alnout::IdxCheck::new(&h, i.1, matches!(sink, Sink::Bam(..))));
+    let has_check = check.is_some();
     let r = if single {
         // write_buffer: a single block in memory.
-        let mut r = Ok(());
-        for &i in runs.first().map(|v| v.as_slice()).unwrap_or(&[]) {
-            if sink.write(&h, &chunk[i as usize]).is_err() || check.as_mut().is_some_and(|c| c.push(&h, &chunk[i as usize]).is_err()) {
-                r = Err("write".to_string());
-                break;
-            }
-        }
-        r
+        let ord = runs.first().map(|v| v.as_slice()).unwrap_or(&[]);
+        write_ordered(&h, &chunk, ord, n_threads, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
+            Some(c) => c.push(hh, b),
+            None => Ok(()),
+        })
+    } else if tmp.files.is_empty() && order == Order::Coordinate && n_threads > 1 {
+        let ord = merged_order(&chunk, &runs);
+        write_ordered(&h, &chunk, &ord, n_threads, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
+            Some(c) => c.push(hh, b),
+            None => Ok(()),
+        })
     } else {
         let srcs = tmp.files.clone();
         merge_sources(order, &h, &srcs, &chunk, &runs, threads_io, &mut |hh, b| {
@@ -684,11 +877,14 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         let _ = sink.close();
         return 1;
     }
-    if sink.close().is_err() {
-        eprintln!("samtools sort: error closing output file \"{fnout}\"");
-        return 1;
-    }
-    if let Some(idx) = &idx
+    let indexed = match sink.close_index() {
+        Ok(i) => i,
+        Err(()) => {
+            eprintln!("samtools sort: error closing output file \"{fnout}\"");
+            return 1;
+        }
+    };
+    if let Some(idx) = idx.as_ref().filter(|_| !indexed)
         // bam_sort_core_ext threads its output only with more than one thread.
         && crate::alnout::save_index("merge: writing index failed", &fnout, idx, if n_threads > 1 { n_threads } else { 0 }).is_err()
     {
@@ -1211,7 +1407,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         }
         // samtools decompresses merge inputs on the calling thread; with -@ the port also reads them
         // with the multithreaded reader (same records, faster).
-        let th = if uncomp { 0 } else { nthreads };
+        let th = nthreads.min(2);
         let hin = if kind == crate::textin::Kind::Sam {
             // SAM is parsed as samtools parses merge inputs: on one thread (sam_set_threads would change how a
             // line that does not parse is lost).

@@ -703,6 +703,17 @@ impl Record {
     }
 
     /// bam_write1 into a byte buffer (a CIGAR over 65535 operations goes to a CG:B,I tag).
+    /// write_bam would succeed (none of its errors applies); checked without a message.
+    pub fn bam_writable(&self) -> bool {
+        let lq = self.l_qname as usize - self.l_extranul as usize;
+        lq <= 255
+            && self.pos <= i32::MAX as i64
+            && self.mpos <= i32::MAX as i64
+            && self.isize >= i32::MIN as i64
+            && self.isize <= i32::MAX as i64
+            && (self.n_cigar <= 0xffff || self.cigar2rlen() < 1 << 28)
+    }
+
     pub fn write_bam(&self, out: &mut Vec<u8>) -> Result<(), ()> {
         let lq = self.l_qname as usize - self.l_extranul as usize;
         if lq > 255 {
@@ -763,6 +774,7 @@ fn aux_type2size(t: u8) -> u32 {
 }
 
 /// htslib/samtools skip_aux: `s` points at the type byte; returns the offset after the value.
+#[inline]
 pub fn skip_aux(d: &[u8], s: usize, end: usize) -> Option<usize> {
     if s >= end {
         return Some(end);

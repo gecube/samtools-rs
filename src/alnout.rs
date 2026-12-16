@@ -68,6 +68,13 @@ pub fn auto_index(fn_out: &str, bgzf: bool, enoent: bool) -> Option<(String, i32
     Some((name, min_shift))
 }
 
+/// The on-the-fly BAI of `w` when `fn_out` names one (see AlnOut::index_on_the_fly).
+pub fn otf_for(w: &mut crate::out::BgzfOut, fn_out: &str, n_ref: usize) {
+    if let Some((name, 0)) = auto_index(fn_out, true, false) {
+        w.index_on_the_fly(&name, n_ref);
+    }
+}
+
 /// sam_idx_save, after the output is closed: the index built from the file as written, which gives the offsets
 /// htslib's on-the-fly index records (the header ends a block; the end is the last block's end). `msg` is the
 /// command's message on failure ("merge: writing index failed" for sort too, "markdup: error, writing index failed").
@@ -226,6 +233,26 @@ impl AlnOut {
         !matches!(self, AlnOut::Sam(_))
     }
 
+    /// For `--write-index` to a BAI of a BAM (`fn_out` as "out.bam##idx##out.bai" or auto_index names it): the index
+    /// built as the records are written (BgzfOut::index_on_the_fly), before the header is written. Others are built
+    /// from the file after it is closed (save_index).
+    pub fn index_on_the_fly(&mut self, fn_out: &str, n_ref: usize) {
+        if let AlnOut::Bam(w, _) = self {
+            otf_for(w, fn_out, n_ref);
+        }
+    }
+
+    /// close, then the on-the-fly index saved: Ok(true) when it was, Ok(false) when it is still to be built.
+    pub fn close_index(self) -> Result<bool, ()> {
+        match self {
+            AlnOut::Bam(mut w, buf) => {
+                w.write_bam_records(&buf).map_err(|_| ())?;
+                w.finish_index().map_err(|_| ())
+            }
+            o => o.close().map(|_| false),
+        }
+    }
+
     pub fn header(&mut self, h: &Header) -> Result<(), ()> {
         match self {
             AlnOut::SamGz(w, _) => {
@@ -238,7 +265,9 @@ impl AlnOut {
                 let mut b = Vec::new();
                 h.write_bam(&mut b).map_err(|_| ())?;
                 w.write_all(&b).map_err(|_| ())?;
-                w.flush_block().map_err(|_| ())
+                w.flush_block().map_err(|_| ())?;
+                w.otf_header_end();
+                Ok(())
             }
             AlnOut::Sam(t) => {
                 h.write_sam(&mut t.buf);
@@ -251,6 +280,9 @@ impl AlnOut {
     pub fn write(&mut self, h: &Header, b: &Record) -> Result<(), ()> {
         match self {
             AlnOut::Bam(w, buf) => {
+                if w.otf_on() {
+                    w.otf_record(b.tid, b.pos, b.endpos(), b.flag & crate::bam::BAM_FUNMAP == 0);
+                }
                 b.write_bam(buf)?;
                 if buf.len() >= 1 << 20 {
                     let r = w.write_bam_records(buf);

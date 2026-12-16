@@ -228,9 +228,12 @@ impl Read for Src {
         let at = self.pos.fetch_add(n as u64, Ordering::Relaxed);
         if let Some(h) = &self.hist {
             let mut h = h.lock().unwrap();
-            for (i, &c) in buf[n.saturating_sub(HIST)..n].iter().enumerate() {
-                h[(at as usize + n.saturating_sub(HIST) + i) % HIST] = c;
-            }
+            // The last HIST bytes read, at their offsets modulo HIST (two copies around the ring's end).
+            let src = &buf[n.saturating_sub(HIST)..n];
+            let start = (at as usize + n.saturating_sub(HIST)) % HIST;
+            let first = src.len().min(HIST - start);
+            h[start..start + first].copy_from_slice(&src[..first]);
+            h[..src.len() - first].copy_from_slice(&src[first..]);
         }
         if n >= 4 {
             self.tail.store(u32::from_le_bytes([buf[n - 4], buf[n - 3], buf[n - 2], buf[n - 1]]), Ordering::Relaxed);

@@ -1387,12 +1387,18 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     param.prefix = tmpprefix;
     param.out_fn = fn_out.clone();
     let mut ret = mark_duplicates(&mut param, &mut rd, &mut out, nthreads);
-    if out.close().is_err() {
-        eprintln!("samtools markdup: error closing output file.\n");
-        ret = 1;
-    }
-    // sam_idx_save at the end of bam_mark_duplicates: the index of the written file.
-    if ret == 0 && param.write_index {
+    let closed = if ret == 0 { out.close_index() } else { out.close().map(|_| false) };
+    let indexed = match closed {
+        Ok(i) => i,
+        Err(()) => {
+            eprintln!("samtools markdup: error closing output file.\n");
+            ret = 1;
+            false
+        }
+    };
+    // sam_idx_save at the end of bam_mark_duplicates: the index of the written file (built as it was written, else
+    // from the file).
+    if ret == 0 && param.write_index && !indexed {
         if let Some(idx) = crate::alnout::auto_index(&fn_out, true, true) {
             if crate::alnout::save_index("markdup: error, writing index failed", &fn_out, &idx, nthreads).is_err() {
                 return 1;
@@ -1562,6 +1568,9 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, _threads
     }
     if !param.no_pg && h.add_pg_line(Some(&param.arg_list)).is_err() {
         eprintln!("samtools markdup: warning, unable to add @PG line to header.\n");
+    }
+    if param.write_index {
+        out.index_on_the_fly(&param.out_fn, h.names.len());
     }
     if out.header(&h).is_err() {
         eprintln!("samtools markdup: error writing header.\n");
