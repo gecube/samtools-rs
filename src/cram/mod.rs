@@ -201,6 +201,9 @@ pub struct CramReader {
     unsorted: bool,
     index: Option<index::Crai>,
     mt: Option<Box<Mt>>,
+    /// Only the records' reference ids and flags are read (read_tid_flag): the decoding threads check that each
+    /// record converts but do not convert them.
+    count_only: bool,
 }
 
 /// Peeks at a stream: is it CRAM (hts_detect_format's "CRAM" magic with a version byte)?
@@ -281,6 +284,7 @@ impl CramReader {
             unsorted: false,
             index: None,
             mt: None,
+            count_only: false,
         })
     }
 
@@ -720,8 +724,9 @@ impl CramReader {
                 break;
             }
             let comp = c.comp.clone().unwrap();
-            let bams = if m.bulk { m.free.pop().unwrap_or_default() } else { Packed::default() };
-            m.pool.dispatch(Job { env, comp, ref_seq_start: c.c.ref_seq_start, s: sl, rf, range_refid, bams, bulk: m.bulk });
+            let bulk = m.bulk && !self.count_only;
+            let bams = if bulk { m.free.pop().unwrap_or_default() } else { Packed::default() };
+            m.pool.dispatch(Job { env, comp, ref_seq_start: c.c.ref_seq_start, s: sl, rf, range_refid, bams, bulk });
             m.inflight.push_back(c);
             // Read on while the results queue holds no more than qsize.
             if m.pool.n_output() > m.qsize {
@@ -794,6 +799,41 @@ impl CramReader {
             }
             s.curr_rec += 1;
             return Ok(Some(s.curr_rec - 1));
+        }
+    }
+
+    /// Reads records for their reference id and flag only (set before the first read).
+    pub fn set_count_only(&mut self) {
+        self.count_only = true;
+    }
+
+    /// sam_read1 on a CRAM for a caller that only looks at the record's tid and flag (slow_idxstats): the record goes
+    /// through cram_to_bam's and bam_set1's checks, with their messages, but is not built. Ok(Some((tid, flag))) a
+    /// record, Ok(None) EOF, Err as read().
+    pub fn read_tid_flag(&mut self, tmp: &mut Record) -> Result<Option<(i32, u16)>, ReadErr> {
+        match self.get_seq() {
+            Ok(Some(i)) => {
+                let s = self.slice.as_ref().unwrap();
+                let cr = &s.crecs[i];
+                let r = (cr.ref_id, cr.flags as u16);
+                match &self.mt {
+                    // Checked on the decoding thread (check_bam), so it cannot fail here.
+                    Some(_) => Ok(Some(r)),
+                    None => {
+                        if s.check_one(i, self.required_fields, &self.prefix, &self.rg_names, tmp).is_err() {
+                            return if self.eof != 0 { Ok(None) } else { Err(ReadErr::Invalid) };
+                        }
+                        Ok(Some(r))
+                    }
+                }
+            }
+            Ok(None) | Err(()) => {
+                if self.eof != 0 {
+                    Ok(None)
+                } else {
+                    Err(ReadErr::Invalid)
+                }
+            }
         }
     }
 

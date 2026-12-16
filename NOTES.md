@@ -147,6 +147,17 @@ bytes the contract compares is ported from the C.
   the C places them); generated read names are `<file basename>:<record number>`; the RG tag is appended last.
 - Commands set required fields as samtools does (view -c, flagstat, idxstats, index), so they decode only the data
   series (and blocks) they need and do not load a reference for them.
+- idxstats on a CRAM is samtools' slow_idxstats (the C never uses the .crai: every record is read, with required
+  fields RNAME|FLAG, so BF, RI and what shares blocks with them, and RL, which brings in cram_decode_seq for mapped
+  reads; `hts_set_threads` with -@). The port reads each record's tid and flag from the decoded slice
+  (`read_tid_flag`) rather than building a BAM record. cram_to_bam's and bam_set1's checks still run on every record
+  (on the decoding threads as `check_bam` with -@); with no name, bases or qualities required only the read group's
+  index can fail them. With neither SEQ nor QUAL required the records' bases and qualities are decoded into one
+  scratch area, since nothing reads them back; the writes are bounded by each read's length as before. The slice
+  decoder also pushes its records instead of zeroing an array of them first, reads one-byte ITF8 values inline, and
+  builds the rANS order-1 tables straight into their rows. On 10M reads with qualities of real size (83 bytes a read,
+  CRAM 2.1-3.1 and the 3.1 archive profile) CPU fell from 0.53-0.62 s to 0.29-0.34 s (samtools: 0.49-0.54) without
+  threads, and from 0.61-0.98 s to 0.32-0.54 s (samtools: 0.62-0.88) at `-@ 8`.
 - A CRAM's references: -T/--reference/`reference=` (its .fai, built when missing as htslib does), then by @SQ M5 in
   REF_CACHE and the REF_PATH directories, then the @SQ UR file. Unlike htslib, REF_PATH URLs are skipped (never
   any network access) and REF_CACHE is never written. Whole sequences are loaded (htslib's shared-ref mode) and

@@ -407,24 +407,35 @@ fn slow_idxstats(rd: &mut Rd, h: &Header) -> Option<Vec<u8>> {
     let mut counts = vec![[0u64; 2]; n + 1];
     let mut last_tid: i32 = -2;
     let mut b = Record::default();
+    if let Rd::Cram(c) = rd {
+        c.set_count_only();
+    }
     loop {
-        match rd.read(h, &mut b) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(_) => return None,
-        }
-        if b.tid >= n as i32 || b.tid < -1 {
+        // A CRAM record is only checked, not built: the counts need its tid and flag.
+        let (tid, flag) = match rd {
+            Rd::Cram(c) => match c.read_tid_flag(&mut b) {
+                Ok(Some(r)) => r,
+                Ok(None) => break,
+                Err(_) => return None,
+            },
+            _ => match rd.read(h, &mut b) {
+                Ok(true) => (b.tid, b.flag),
+                Ok(false) => break,
+                Err(_) => return None,
+            },
+        };
+        if tid >= n as i32 || tid < -1 {
             return None;
         }
-        let ci = (b.tid + 1) as usize;
-        if b.tid != last_tid {
+        let ci = (tid + 1) as usize;
+        if tid != last_tid {
             if last_tid >= -1 && counts[ci][0] + counts[ci][1] != 0 {
                 eprintln!("samtools idxstats: file is not position sorted");
                 return None;
             }
-            last_tid = b.tid;
+            last_tid = tid;
         }
-        counts[ci][(b.flag & BAM_FUNMAP != 0) as usize] += 1;
+        counts[ci][(flag & BAM_FUNMAP != 0) as usize] += 1;
     }
     let mut o = Vec::new();
     for i in 0..n {

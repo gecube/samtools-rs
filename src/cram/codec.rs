@@ -459,6 +459,14 @@ impl Codec {
                 let b = &mut bs.b[i];
                 let end = (b.uncomp_size.max(0) as usize).min(b.data.len());
                 let mut p = b.idx;
+                // A one-byte ITF8 (most values), as itf8_get reads it.
+                if *ty != Ty::Long
+                    && p < end
+                    && b.data[p] < 0x80
+                {
+                    b.idx = p + 1;
+                    return Ok(b.data[p] as i32);
+                }
                 let v = if *ty == Ty::Long { ltf8_get(&b.data[..end], &mut p).map(|v| v as i32) } else { itf8_get(&b.data[..end], &mut p) };
                 b.idx = p;
                 v.ok_or(())

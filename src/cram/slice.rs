@@ -885,7 +885,12 @@ impl Slice {
         dependent_data_series(ctx.required_fields, ch, self)?;
         let ds = self.data_series;
         // cram_decode_estimate_sizes: room for the qualities (and bases) of the slice up front.
+        // Without SEQ and QUAL in the required fields no record's bases or qualities are read back (cram_to_bam gives
+        // l_seq 0), so all records decode theirs into one scratch area at the start of the buffers instead of each
+        // having its own. Only their lengths matter there: the writes are bounded the same way.
+        let scratch = ctx.required_fields & (SAM_SEQ | SAM_QUAL) == 0;
         if ds & CRAM_RL != 0
+            && !scratch
             && let Some(Codec::External { id, .. }) = ch.codecs[DS_QS].as_ref()
             && let Some(bi) = self.blocks.by_id(*id)
         {
@@ -900,7 +905,8 @@ impl Slice {
         }
         self.blocks.b[0].bit = 7;
         let nrec = self.hdr.num_records.max(0) as usize;
-        self.crecs = vec![CRec::default(); nrec];
+        // Filled in record order (pushed: a zeroed array of them costs as much as the decoding here).
+        self.crecs = Vec::with_capacity(nrec);
         let ref_id = self.hdr.ref_seq_id;
         let embed_ref = self.hdr.ref_base_id >= 0;
         let rf = ctx.required_fields;
@@ -1158,11 +1164,20 @@ impl Slice {
             self.decode_aux(ch, &mut cr, &mut has_md, &mut has_nm)?;
 
             if ds & CRAM_RL != 0 {
-                cr.seq = self.seqs.len() as u32;
                 let fill = if self.refv.is_none() { b'=' } else { 0 };
-                self.seqs.resize(self.seqs.len() + cr.len as usize, fill);
-                cr.qual = self.quals.len() as u32;
-                self.quals.resize(self.quals.len() + cr.len as usize, 0);
+                if scratch {
+                    cr.seq = 0;
+                    cr.qual = 0;
+                    if self.seqs.len() < cr.len as usize {
+                        self.seqs.resize(cr.len as usize, fill);
+                        self.quals.resize(cr.len as usize, 0);
+                    }
+                } else {
+                    cr.seq = self.seqs.len() as u32;
+                    self.seqs.resize(self.seqs.len() + cr.len as usize, fill);
+                    cr.qual = self.quals.len() as u32;
+                    self.quals.resize(self.quals.len() + cr.len as usize, 0);
+                }
             }
             if bf & BAM_FUNMAP as i32 == 0 {
                 if ds & CRAM_AP != 0 && cr.apos <= 0 {
@@ -1204,7 +1219,7 @@ impl Slice {
                 let o = cr.qual as usize;
                 self.quals[o..o + cr.len.max(0) as usize].reverse();
             }
-            self.crecs[rec] = cr;
+            self.crecs.push(cr);
         }
         self.xref(rf)?;
         // The blocks are no longer needed.
@@ -2125,15 +2140,25 @@ impl Slice {
     /// so that a slice fails as a whole, as in htslib.
     pub fn check_bam(&self, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], tmp: &mut Record) -> Result<(), ()> {
         let mut bad = false;
-        let mut nbuf = [0u8; 254 + 64];
         for i in 0..self.crecs.len() {
-            bad |= if self.crecs[i].has_cg != 0 {
-                self.to_bam(i, rf, prefix, rg_names, tmp).is_err()
-            } else {
-                self.bam_prep(i, rf, prefix, rg_names, &mut nbuf).is_err()
-            };
+            bad |= self.check_one(i, rf, prefix, rg_names, tmp).is_err();
         }
         if bad { Err(()) } else { Ok(()) }
+    }
+
+    /// Whether one record converts (cram_to_bam's outcome, its failure printed), without building it unless its CG
+    /// tag has to be moved into the CIGAR.
+    pub fn check_one(&self, rec: usize, rf: u32, prefix: &[u8], rg_names: &[Vec<u8>], tmp: &mut Record) -> Result<(), ()> {
+        let cr = &self.crecs[rec];
+        if cr.has_cg != 0 {
+            self.to_bam(rec, rf, prefix, rg_names, tmp)
+        } else if rf & (SAM_QNAME | SAM_SEQ | SAM_QUAL) == 0 {
+            // bam_prep with the name "?" and no bases: only the read group's index can be wrong.
+            if cr.rg < -1 || cr.rg >= rg_names.len() as i32 { Err(()) } else { Ok(()) }
+        } else {
+            let mut nbuf = [0u8; 254 + 64];
+            self.bam_prep(rec, rf, prefix, rg_names, &mut nbuf).map(|_| ())
+        }
     }
 
     /// cram_to_bam (with bam_set1): the record's data appended to `out`, its core fields returned, and whether its

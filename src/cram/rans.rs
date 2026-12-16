@@ -619,7 +619,6 @@ fn nx16_o1(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
     let mut rows = [0u32; 256];
     let mut sfb = vec![0u8; tot];
     let mut fb = vec![0u32; 256];
-    let mut slots = vec![Slot::default(); tot];
     for i in 0..256 {
         if f0[i] == 0 {
             continue;
@@ -631,18 +630,26 @@ fn nx16_o1(inp: &[u8], out_sz: usize, n: usize) -> Option<Vec<u8>> {
             continue;
         }
         normalise_shift(&mut f, t, tot as u32);
-        build_slots(&f, shift, &mut slots)?;
+        // build_slots straight into the row: each symbol's run of slots, and its freq<<16 | start.
         let row = sfb.len() / tot;
         rows[i] = row as u32;
-        sfb.extend(slots.iter().map(|sl| sl.sym));
-        let mut x = 0u32;
+        let sbase = sfb.len();
+        sfb.resize(sbase + tot, 0);
         let base = fb.len();
         fb.resize(base + 256, 0);
+        let mut x = 0u32;
         for (j, &fj) in f.iter().enumerate() {
             if fj != 0 {
+                if fj > tot as u32 - x {
+                    return None;
+                }
+                sfb[sbase + x as usize..sbase + (x + fj) as usize].fill(j as u8);
                 fb[base + j] = (fj << 16) | x;
                 x += fj;
             }
+        }
+        if x != tot as u32 {
+            return None;
         }
     }
     cp = match tab_end {
