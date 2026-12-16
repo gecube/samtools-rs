@@ -5,7 +5,7 @@
 
 use crate::bam::{BAM_FDUP, BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FQCFAIL, BAM_FREVERSE, BAM_FSECONDARY, BAM_FUNMAP, Header, Record};
 use crate::faidx::Reference;
-use crate::getopt::{GetoptError, HasArg::*, getopt_long, lo};
+use crate::getopt::{HasArg::*, getopt_long, lo};
 use crate::index::Index;
 use crate::vcf::baq::{SEQ_NT16_TABLE, sam_cap_mapq, sam_prob_realn};
 use crate::vcf::mpileup::{InFile, ItState, itr_querys};
@@ -1303,15 +1303,10 @@ pub fn mpileup_main(args: &[Vec<u8>]) -> i32 {
     };
     let parsed = match getopt_long(args, "Af:r:l:q:Q:RC:Bd:b:o:EG:6OsxXaM", &longs) {
         Ok(p) => p,
-        Err(GetoptError::Unknown(c, s)) => {
-            if c != 0 {
-                eprintln!("samtools: invalid option -- {}", c as u8 as char);
-            } else {
-                eprintln!("samtools: unrecognized option `{s}'");
-            }
+        Err(e) => {
+            crate::getopt::report_libc(args, &longs, &e);
             return usage(&conf);
         }
-        Err(GetoptError::MissingArg) => return usage(&conf),
     };
     let mut file_list: Option<String> = None;
     let mut use_orphan = false;

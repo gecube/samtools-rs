@@ -114,6 +114,46 @@ pub fn getopt_long(args: &[Vec<u8>], short: &str, longs: &[LongOpt]) -> Result<P
     Ok(Parsed { opts, operands })
 }
 
+/// Prints the diagnostic the C library's getopt_long writes for `e` when samtools leaves opterr set.
+/// macOS (BSD libc) names the program ("samtools") and quotes as `x'; glibc names argv[0] of the
+/// subcommand (`args[0]`, e.g. "mpileup") and quotes as 'x'.
+pub fn report_libc(args: &[Vec<u8>], longs: &[LongOpt], e: &GetoptError) {
+    let bsd = cfg!(target_os = "macos");
+    let prog = if bsd { "samtools".to_string() } else { String::from_utf8_lossy(args.first().map_or(&b""[..], |a| a)).into_owned() };
+    match e {
+        GetoptError::Unknown(c, _) if *c != 0 => {
+            let c = *c as u8 as char;
+            if bsd { eprintln!("{prog}: invalid option -- {c}") } else { eprintln!("{prog}: invalid option -- '{c}'") }
+        }
+        GetoptError::Unknown(_, text) => {
+            if bsd {
+                let name = text.split('=').next().unwrap_or(text);
+                eprintln!("{prog}: unrecognized option `{name}'");
+            } else {
+                eprintln!("{prog}: unrecognized option '{text}'");
+            }
+        }
+        GetoptError::MissingArg => {
+            // The option missing its argument is the last word.
+            let last = args.last().cloned().unwrap_or_default();
+            if let Some(name) = last.strip_prefix(b"--") {
+                let typed = String::from_utf8_lossy(name).into_owned();
+                if bsd {
+                    eprintln!("{prog}: option `--{typed}' requires an argument");
+                } else {
+                    let full = longs.iter().find(|l| l.name.as_bytes() == name)
+                        .or_else(|| longs.iter().find(|l| l.name.as_bytes().starts_with(name)))
+                        .map_or(typed, |l| l.name.to_string());
+                    eprintln!("{prog}: option '--{full}' requires an argument");
+                }
+            } else {
+                let c = last.last().copied().unwrap_or(b'?') as char;
+                if bsd { eprintln!("{prog}: option requires an argument -- {c}") } else { eprintln!("{prog}: option requires an argument -- '{c}'") }
+            }
+        }
+    }
+}
+
 /// strtol(s, &end, base) on bytes: returns (value, bytes consumed). Saturates like strtol.
 pub fn strtol(s: &[u8], base: u32) -> (i64, usize) {
     let mut i = 0;
