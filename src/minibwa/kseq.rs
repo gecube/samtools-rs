@@ -58,12 +58,58 @@ impl Drop for GzFile {
 pub const SEP_SPACE: i32 = 0;
 pub const SEP_LINE: i32 = 2;
 
+/// Where a KStream's buffer fills come from: gzread here, or the same gzread calls made ahead by a thread
+/// (GzFile::spawn_reader).
+enum Src {
+    Gz(GzFile),
+    Chan(ChanSrc),
+}
+
 pub struct KStream {
     begin: usize,
     end: usize,
     is_eof: bool,
     buf: Vec<u8>,
-    f: GzFile,
+    f: Src,
+}
+
+/// The fills a reader thread made: chunks of whole fills of `unit` bytes, the last chunk ending with the one fill
+/// that came short (the end of the stream, or a gzread error, after which the C reads no more).
+struct ChanSrc {
+    rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    cur: Vec<u8>,
+    pos: usize,
+    last: bool,
+}
+
+impl GzFile {
+    /// A thread that makes the gzread calls a KStream of `unit` bytes would make, in the same sizes and order (so
+    /// zlib returns the same bytes, an error at the same place included), and hands the fills over in chunks.
+    fn spawn_reader(mut self, unit: usize) -> ChanSrc {
+        const CHUNK_FILLS: usize = 64;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(8);
+        std::thread::spawn(move || {
+            loop {
+                let mut chunk = vec![0u8; unit * CHUNK_FILLS];
+                let mut len = 0;
+                let mut last = false;
+                while len < chunk.len() {
+                    let n = self.read(&mut chunk[len..len + unit]);
+                    let n = if n < 0 { 0 } else { n as usize };
+                    len += n;
+                    if n < unit {
+                        last = true;
+                        break;
+                    }
+                }
+                chunk.truncate(len);
+                if tx.send((chunk, last)).is_err() || last {
+                    break;
+                }
+            }
+        });
+        ChanSrc { rx, cur: Vec::new(), pos: 0, last: false }
+    }
 }
 
 #[inline]
@@ -73,12 +119,35 @@ fn c_isspace(c: u8) -> bool {
 
 impl KStream {
     pub fn new(f: GzFile, bufsize: usize) -> Self {
-        KStream { begin: 0, end: 0, is_eof: false, buf: vec![0; bufsize], f }
+        KStream { begin: 0, end: 0, is_eof: false, buf: vec![0; bufsize], f: Src::Gz(f) }
+    }
+
+    /// The same stream with its gzread calls made ahead by a thread of its own.
+    pub fn new_threaded(f: GzFile, bufsize: usize) -> Self {
+        KStream { begin: 0, end: 0, is_eof: false, buf: vec![0; bufsize], f: Src::Chan(f.spawn_reader(bufsize)) }
     }
 
     fn fill(&mut self) {
         self.begin = 0;
-        let n = self.f.read(&mut self.buf);
+        let n = match &mut self.f {
+            Src::Gz(f) => f.read(&mut self.buf),
+            Src::Chan(c) => {
+                if c.pos == c.cur.len() && !c.last {
+                    match c.rx.recv() {
+                        Ok((v, last)) => {
+                            c.cur = v;
+                            c.pos = 0;
+                            c.last = last;
+                        }
+                        Err(_) => c.last = true,
+                    }
+                }
+                let n = (c.cur.len() - c.pos).min(self.buf.len());
+                self.buf[..n].copy_from_slice(&c.cur[c.pos..c.pos + n]);
+                c.pos += n;
+                n as i32
+            }
+        };
         // gzread returns -1 on a corrupt stream; the C goes on with a negative end (undefined); here: the end.
         let n = if n < 0 { 0 } else { n as usize };
         self.end = n;
@@ -176,6 +245,10 @@ impl KSeq {
         KSeq { name: Vec::new(), comment: Vec::new(), seq: Vec::new(), qual: Vec::new(), last_char: 0, f: KStream::new(f, 16384) }
     }
 
+    fn new_threaded(f: GzFile) -> Self {
+        KSeq { name: Vec::new(), comment: Vec::new(), seq: Vec::new(), qual: Vec::new(), last_char: 0, f: KStream::new_threaded(f, 16384) }
+    }
+
     /// kseq_read: >=0 the sequence length, -1 EOF, -2 truncated or mismatched quality.
     pub fn read(&mut self) -> i64 {
         let ks = &mut self.f;
@@ -246,23 +319,105 @@ pub struct BSeq {
     pub comment: Option<Vec<u8>>,
 }
 
+/// One kseq_read as bseq.c uses it: its return value and, for a record, what kseq2bseq makes of it (its warning
+/// is printed when the record is taken, where the C calls kseq2bseq).
+struct Rec {
+    ret: i64,
+    seq_len: usize,
+    bseq: Option<BSeq>,
+    empty_name: bool,
+}
+
+/// The records of a file: kseq_read in turn here, or read ahead by a parsing thread (fed by a gzread thread).
+enum RecSrc {
+    Direct(Box<KSeq>),
+    Chan { rx: std::sync::mpsc::Receiver<Vec<Rec>>, cur: std::vec::IntoIter<Rec>, done: bool },
+}
+
 pub struct BSeqFile {
-    pub ks: KSeq,
+    src: RecSrc,
+    with_qual: bool,
+    with_comment: bool,
     carry: Option<BSeq>,
 }
 
 const CHECK_PAIR_THRES: usize = 1000000;
 
-pub fn bseq_open(path: &[u8]) -> Option<BSeqFile> {
-    let mut f = GzFile::open(path)?;
-    f.set_buffer(1 << 17);
-    Some(BSeqFile { ks: KSeq::new(f), carry: None })
+/// kseq_read and the kseq2bseq of its record (before the warning).
+fn read_rec(ks: &mut KSeq, with_qual: bool, with_comment: bool) -> Rec {
+    let ret = ks.read();
+    if ret < 0 {
+        return Rec { ret, seq_len: 0, bseq: None, empty_name: false };
+    }
+    Rec { ret, seq_len: ks.seq.len(), bseq: Some(kseq2bseq_quiet(ks, with_qual, with_comment)), empty_name: ks.name.is_empty() }
 }
 
-fn kseq2bseq(ks: &KSeq, with_qual: bool, with_comment: bool) -> BSeq {
-    if ks.name.is_empty() {
+/// bseq_open; threaded: the file is decompressed by one thread and parsed by another, ahead of the batches (the
+/// reads, their order and every warning are the same).
+pub fn bseq_open(path: &[u8], with_qual: bool, with_comment: bool, threaded: bool) -> Option<BSeqFile> {
+    let mut f = GzFile::open(path)?;
+    f.set_buffer(1 << 17);
+    let src = if threaded {
+        const RECS: usize = 4096;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Rec>>(4);
+        let mut ks = KSeq::new_threaded(f);
+        std::thread::spawn(move || {
+            loop {
+                let mut v = Vec::with_capacity(RECS);
+                let mut end = false;
+                while v.len() < RECS {
+                    let r = read_rec(&mut ks, with_qual, with_comment);
+                    // after a -1 every kseq_read returns -1: the consumer goes on with that
+                    end = r.ret == -1;
+                    v.push(r);
+                    if end {
+                        break;
+                    }
+                }
+                if tx.send(v).is_err() || end {
+                    break;
+                }
+            }
+        });
+        RecSrc::Chan { rx, cur: Vec::new().into_iter(), done: false }
+    } else {
+        RecSrc::Direct(Box::new(KSeq::new(f)))
+    };
+    Some(BSeqFile { src, with_qual, with_comment, carry: None })
+}
+
+impl BSeqFile {
+    fn next(&mut self) -> Rec {
+        match &mut self.src {
+            RecSrc::Direct(ks) => read_rec(ks, self.with_qual, self.with_comment),
+            RecSrc::Chan { rx, cur, done } => loop {
+                if let Some(r) = cur.next() {
+                    return r;
+                }
+                if *done {
+                    return Rec { ret: -1, seq_len: 0, bseq: None, empty_name: false };
+                }
+                match rx.recv() {
+                    Ok(v) => {
+                        *done = v.last().is_some_and(|r| r.ret == -1);
+                        *cur = v.into_iter();
+                    }
+                    Err(_) => *done = true,
+                }
+            },
+        }
+    }
+}
+
+/// kseq2bseq's warning, where the C calls it.
+fn take(r: Rec) -> BSeq {
+    if r.empty_name {
         eprintln!("[WARNING]\x1b[1;31m empty sequence name in the input.\x1b[0m");
     }
+    r.bseq.unwrap()
+}
+
+fn kseq2bseq_quiet(ks: &KSeq, with_qual: bool, with_comment: bool) -> BSeq {
     let mut seq = ks.seq.clone();
     for c in seq.iter_mut() {
         if *c == b'u' || *c == b'U' {
@@ -293,8 +448,6 @@ pub fn qname_same(a: &[u8], b: &[u8]) -> bool {
 pub fn bseq_read(
     fp: &mut BSeqFile,
     chunk_size: i64,
-    with_qual: bool,
-    with_comment: bool,
     frag_mode: bool,
     min_cnt: usize,
     mut max_chunk_size: i64,
@@ -313,19 +466,20 @@ pub fn bseq_read(
     }
     let mut ret;
     loop {
-        ret = fp.ks.read();
+        let r = fp.next();
+        ret = r.ret;
         if ret < 0 {
             break;
         }
-        if fp.ks.seq.len() > i32::MAX as usize {
+        if r.seq_len > i32::MAX as usize {
             crate::util::die_abort();
         }
         if !allocated {
             a.reserve(256);
             allocated = true;
         }
-        a.push(kseq2bseq(&fp.ks, with_qual, with_comment));
-        size += fp.ks.seq.len() as i64;
+        size += r.seq_len as i64;
+        a.push(take(r));
         let to_stop = if chunk_size <= 0 || max_chunk_size <= 0 {
             true
         } else if size >= max_chunk_size {
@@ -336,11 +490,12 @@ pub fn bseq_read(
         if to_stop {
             if frag_mode && a[a.len() - 1].seq.len() < CHECK_PAIR_THRES {
                 loop {
-                    ret = fp.ks.read();
+                    let r = fp.next();
+                    ret = r.ret;
                     if ret < 0 {
                         break;
                     }
-                    let s = kseq2bseq(&fp.ks, with_qual, with_comment);
+                    let s = take(r);
                     if qname_same(&s.name, &a[a.len() - 1].name) {
                         a.push(s);
                     } else {
@@ -366,7 +521,7 @@ pub fn bseq_read(
 }
 
 /// mb_bseq_read_frag: one read from each file per fragment, until the batch reaches chunk_size bases.
-pub fn bseq_read_frag(fps: &mut [BSeqFile], chunk_size: i64, with_qual: bool, with_comment: bool) -> Option<Vec<BSeq>> {
+pub fn bseq_read_frag(fps: &mut [BSeqFile], chunk_size: i64) -> Option<Vec<BSeq>> {
     let mut size: i64 = 0;
     let mut a: Vec<BSeq> = Vec::new();
     let mut allocated = false;
@@ -375,10 +530,13 @@ pub fn bseq_read_frag(fps: &mut [BSeqFile], chunk_size: i64, with_qual: bool, wi
     }
     loop {
         let mut n_read = 0;
+        let mut recs: Vec<Rec> = Vec::with_capacity(fps.len());
         for f in fps.iter_mut() {
-            if f.ks.read() >= 0 {
+            let r = f.next();
+            if r.ret >= 0 {
                 n_read += 1;
             }
+            recs.push(r);
         }
         if n_read < fps.len() {
             if n_read > 0 {
@@ -392,8 +550,8 @@ pub fn bseq_read_frag(fps: &mut [BSeqFile], chunk_size: i64, with_qual: bool, wi
             a.reserve(256);
             allocated = true;
         }
-        for f in fps.iter() {
-            let s = kseq2bseq(&f.ks, with_qual, with_comment);
+        for r in recs {
+            let s = take(r);
             size += s.seq.len() as i64;
             a.push(s);
         }

@@ -260,13 +260,11 @@ fn write_step(opt: &Opt, idx: &Idx, s: &Step, rg_id: &[u8], out: &mut Vec<u8>, w
 /// worker_pipeline step 0: a batch, with fragments and sub-batches as the C sets them.
 fn read_step(opt: &Opt, fps: &mut [BSeqFile]) -> Option<Step> {
     const MIN_READ_CNT: usize = 40000;
-    let with_qual = opt.flag & F_PAF == 0;
-    let with_comment = opt.flag & F_COPY_COMMENT != 0;
     let frag_mode = fps.len() > 1 || opt.flag & F_PE != 0;
     let mut seqs = if fps.len() > 1 {
-        bseq_read_frag(fps, opt.mb_size, with_qual, with_comment)?
+        bseq_read_frag(fps, opt.mb_size)?
     } else {
-        bseq_read(&mut fps[0], opt.mb_size, with_qual, with_comment, frag_mode, MIN_READ_CNT, opt.max_mb_size)?
+        bseq_read(&mut fps[0], opt.mb_size, frag_mode, MIN_READ_CNT, opt.max_mb_size)?
     };
     let n_seq = seqs.len();
     let mut s = Step { seqs: Vec::new(), seg_off: Vec::new(), seg_cnt: Vec::new(), sb_off: Vec::new(), sb_cnt: Vec::new(), n_pe: 0, pes: [PeStat { failed: true, ..Default::default() }; 4], hits: Vec::new() };
@@ -337,8 +335,11 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
     };
     let _ = out.write_all(hdr);
     let mut fps: Vec<BSeqFile> = Vec::new();
+    let nt = opt.n_thread.max(1) as usize;
+    let (with_qual, with_comment) = (opt.flag & F_PAF == 0, opt.flag & F_COPY_COMMENT != 0);
     for f in files {
-        match bseq_open(f) {
+        // with -t 2 or more each file is decompressed and parsed by threads of its own, ahead of the batches
+        match bseq_open(f, with_qual, with_comment, nt > 1) {
             Some(x) => fps.push(x),
             None => {
                 let e = std::io::Error::last_os_error();
@@ -348,7 +349,6 @@ fn map_file(opt: &Opt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<
             }
         }
     }
-    let nt = opt.n_thread.max(1) as usize;
     let mut bufs: Vec<WorkBuf> = (0..nt).map(|_| WorkBuf::default()).collect();
     let write = |s: Step, buf: &mut Vec<u8>, out: &mut dyn Write| {
         buf.clear();
