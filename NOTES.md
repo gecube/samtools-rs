@@ -108,6 +108,20 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
 - The header is parsed into a port of htslib's hrecs only where samtools does (@PG, sort order, merge, cat,
   `library`, region names); output text is then rebuilt from it, so line moves (@HD first), stub @SQ lines and
   @PG chaining match.
+- Header text errors print as header.c does, under its function names: `sam_hrecs_error` ("WHAT at line N: \"...\""):
+  the line number counts lines from the start of the text (1 for "Header line too short"); the quote starts where
+  the failing parse started (the line for "does not start with '@'" and "two character key", the byte after the
+  two-letter type for "Missing tab" and "Malformed key:value pair") and is cut at 320 bytes (MAX_ERROR_QUOTE), then at
+  the first newline, then at a NUL ("%.*s"); bytes are printed as they are, unprintable ones included. Missing tab and
+  malformed pairs are followed by `warn_if_known_stderr` over the rest of the text. `sam_hrecs_update_hashes` names
+  the @SQ (no SN:, bad or two different LN:, duplicate SN) and warns about duplicate @RG IDs, an SN: that is an earlier
+  AN:, and @PG lines with two IDs; `sam_hrecs_add_ref_altnames` about an AN: of another @SQ; `sam_hdr_link_pg` about
+  PP links to a missing @PG or to the same line; `sam_hdr_sanitise` gives the BAM line number and warns about NULs
+  and a missing final newline; `bam_hdr_read` reports a truncated or invalid binary header. A SAM file's header is
+  parsed a line at a time (sam_hdr_build_from_sam_file: a NUL ends that line only; @CO needs no tab after it).
+  samtools reheader and cat -h read their header file with sam_open (format detection; CRAM, BGZF SAM; other text
+  is a read failure) and tell an open failure ("fail to read") from a header read failure ("failed to read");
+  reheader names argv[1] in the latter, the first option when there is one, as samtools does.
 - `%g` goes through the platform `snprintf`: macOS libc keeps a trailing zero after a round-half-even tie
   (`5.31240e+06`), and the oracle runs on it. On Linux this matches glibc-built samtools instead.
 - `=~` in `-e` uses the platform's POSIX `regcomp`/`regexec` (REG_EXTENDED | REG_NOSUB) via FFI, as htslib does:

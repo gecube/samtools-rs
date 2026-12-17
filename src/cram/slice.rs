@@ -944,13 +944,12 @@ impl Slice {
             }
         }
         if rf & SAM_SEQ != 0 && self.refv.is_none() && self.hdr.ref_seq_id >= 0 && !ch.no_ref {
-            let name = ctx.refs.name(ref_id).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| "unknown".into());
-            hts_err!(
-                "[E::cram_decode_slice] Unable to fetch reference {}:{}-{}",
-                name,
-                self.hdr.ref_seq_start,
-                self.hdr.ref_seq_start + self.hdr.ref_seq_span - 1
+            let mut m = b"Unable to fetch reference ".to_vec();
+            m.extend_from_slice(ctx.refs.name(ref_id).unwrap_or(b"unknown"));
+            m.extend_from_slice(
+                format!(":{}-{}", self.hdr.ref_seq_start, self.hdr.ref_seq_start + self.hdr.ref_seq_span - 1).as_bytes(),
             );
+            crate::hrecs::log_error_bytes("cram_decode_slice", &m);
             return Err(());
         }
         if ctx.major != 1 && rf & SAM_SEQ != 0 && self.hdr.ref_seq_id >= 0 && !ctx.ignore_md5 && self.hdr.md5 != [0u8; 16] {

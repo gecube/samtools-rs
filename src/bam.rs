@@ -44,11 +44,25 @@ pub enum HdrErr {
     Invalid,
 }
 
+/// bam_hdr_read's reads after the magic: a short one is "Truncated BAM header", a failed one "Error reading BGZF
+/// stream".
 fn read_exact_or(r: &mut Bgzf, buf: &mut [u8]) -> Result<(), HdrErr> {
     match r.read_full(buf) {
         Ok(n) if n == buf.len() => Ok(()),
-        _ => Err(HdrErr::Invalid),
+        Ok(_) => {
+            hts_err!("[E::bam_hdr_read] Truncated BAM header");
+            Err(HdrErr::Invalid)
+        }
+        Err(_) => {
+            hts_err!("[E::bam_hdr_read] Error reading BGZF stream");
+            Err(HdrErr::Invalid)
+        }
     }
+}
+
+fn invalid_binary_header() -> Result<Header, HdrErr> {
+    hts_err!("[E::bam_hdr_read] Invalid BAM binary header");
+    Err(HdrErr::Invalid)
 }
 
 impl Header {
@@ -92,7 +106,7 @@ impl Header {
         read_exact_or(r, &mut b4)?;
         let n_targets = i32::from_le_bytes(b4);
         if n_targets < 0 {
-            return Err(HdrErr::Invalid);
+            return invalid_binary_header();
         }
         let mut names = Vec::with_capacity((n_targets as usize).min(1 << 20));
         let mut lens = Vec::with_capacity((n_targets as usize).min(1 << 20));
@@ -100,7 +114,7 @@ impl Header {
             read_exact_or(r, &mut b4)?;
             let name_len = i32::from_le_bytes(b4);
             if name_len <= 0 {
-                return Err(HdrErr::Invalid);
+                return invalid_binary_header();
             }
             let mut name = Vec::new();
             let mut left = name_len as usize;
@@ -119,33 +133,44 @@ impl Header {
             lens.push(u32::from_le_bytes(b4));
         }
         let mut h = Header { text, names, lens, hrecs: None };
-        if !h.sanitise() {
+        if !h.sanitise(warn) {
             return Err(HdrErr::Invalid);
         }
         Ok(h)
     }
 
-    /// sam_hdr_sanitise: rejects "\n[^@]", adds a missing trailing newline.
-    fn sanitise(&mut self) -> bool {
+    /// sam_hdr_sanitise: rejects "\n[^@]" (with its line number), warns about NUL bytes before the end and a missing
+    /// trailing newline, which it adds.
+    fn sanitise(&mut self, warn: bool) -> bool {
         let l_text = self.text.len();
         if l_text == 0 {
             return true;
         }
         let mut last = b'\n';
+        let mut lnum = 0u32;
         let mut i = 0;
         while i < l_text {
             let c = self.text[i];
             if c == 0 {
                 break;
             }
-            if last == b'\n' && c != b'@' {
-                hts_err!("[E::sam_hdr_sanitise] Malformed SAM header");
-                return false;
+            if last == b'\n' {
+                lnum += 1;
+                if c != b'@' {
+                    hts_err!("[E::sam_hdr_sanitise] Malformed SAM header at line {lnum}");
+                    return false;
+                }
             }
             last = c;
             i += 1;
         }
+        if warn && self.text[i..].iter().any(|&c| c != 0) {
+            crate::hts::hts_log_warning("sam_hdr_sanitise", "Unexpected NUL character in header. Possibly truncated");
+        }
         if last != b'\n' {
+            if warn {
+                crate::hts::hts_log_warning("sam_hdr_sanitise", "Missing trailing newline on SAM header. Possibly truncated");
+            }
             if i < l_text {
                 self.text[i] = b'\n';
             } else {

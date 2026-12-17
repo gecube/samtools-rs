@@ -21,25 +21,37 @@ fn bgzf_blocks(data: &[u8]) -> Vec<u8> {
     w.into_inner()
 }
 
-/// sam_hdr_read on a path: BAM header (sanitised) or SAM text header lines.
-pub fn read_header_file(path: &str) -> Result<Header, ()> {
-    match detect_path(path) {
-        Ok((Format::Bam, _)) => {
-            let src = open_src(path).map_err(|_| ())?;
-            Header::read(&mut Bgzf::new(src, 0)).map_err(|_| ())
+/// Why read_header_file failed: sam_open (with the errno it leaves) or sam_hdr_read.
+pub enum HdrFileErr {
+    Open(i32),
+    Read,
+}
+
+/// sam_open + sam_hdr_read on a path: the format as hts_open detects it (BAM, CRAM, plain or BGZF SAM; an empty
+/// file is an empty header; other text is not read).
+pub fn read_header_file(path: &str) -> Result<Header, HdrFileErr> {
+    use crate::textin::Kind;
+    let (kind, compressed, mut src) = match crate::textin::open_detect(path) {
+        Ok(x) => x,
+        Err(e) => {
+            let errno = e.raw_os_error().unwrap_or(crate::hts::EINVAL);
+            hts_err!("[E::hts_open_format] Failed to open file \"{path}\" : {}", crate::hts::strerror_text(errno));
+            return Err(HdrFileErr::Open(errno));
         }
-        Ok((Format::Cram, _)) => {
-            let src = open_src(path).map_err(|_| ())?;
-            crate::cram::CramReader::open(src, path).map(|c| c.header()).map_err(|_| ())
+    };
+    match kind {
+        Kind::Bam => Header::read(&mut Bgzf::new(src, 0)).map_err(|_| HdrFileErr::Read),
+        Kind::Cram => crate::cram::CramReader::open(src, path).map(|c| c.header()).map_err(HdrFileErr::Open),
+        Kind::Sam => crate::samin::SamIn::with_threads(src, compressed, 0)
+            .map_err(|_| HdrFileErr::Read)?
+            .read_header()
+            .map_err(|_| HdrFileErr::Read),
+        Kind::Empty => Ok(Header::empty()),
+        Kind::Other if !compressed && src.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false) => {
+            crate::hts::refuse_unknown_format(path);
+            Err(HdrFileErr::Open(crate::hts::ENOEXEC))
         }
-        Ok(_) => {
-            let data = std::fs::read(path).map_err(|_| ())?;
-            if data.first().is_some_and(|&c| c == 0x1f) {
-                return Err(());
-            }
-            sam_text_header(&data)
-        }
-        Err(_) => Err(()),
+        _ => Err(HdrFileErr::Read),
     }
 }
 
@@ -58,70 +70,44 @@ pub fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
         }
         lines.push(line);
     }
-    let mut parsed = Vec::new();
-    let loud = crate::hts::log_enabled(1);
+    let (mut first, mut last) = (None, None);
     for (lno, mut line) in lines.into_iter().enumerate() {
+        let lno = lno + 1;
         if line.first() != Some(&b'@') {
             break;
         }
         if line.len() < 3 || !line[1].is_ascii_alphabetic() || !line[2].is_ascii_alphabetic() {
-            // sam_hrecs_error: the line quoted up to MAX_ERROR_QUOTE (320) bytes.
-            if loud {
-                let q = &line[..line.len().min(320)];
-                hts_err!(
-                    "[E::sam_hrecs_error] Header line does not have a two character key at line {}: \"{}\"",
-                    lno + 1,
-                    String::from_utf8_lossy(q)
-                );
-            }
-            return Err(());
+            return crate::hrecs::hrecs_error("Header line does not have a two character key", &line, lno).map(|_| Header::empty());
         }
         if line.len() == 3 && &line[..3] == b"@CO" {
             line.push(b'\t');
         }
-        let valid = line.len() >= 4
-            && line[3] == b'\t'
-            && matches!(&line[1..3], b"HD" | b"SQ" | b"RG" | b"PG" | b"CO");
+        // valid_sam_header_type: a tab after the type, except for @CO.
+        let valid = &line[1..3] == b"CO"
+            || (line.len() >= 4 && line[3] == b'\t' && matches!(&line[1..3], b"HD" | b"SQ" | b"RG" | b"PG"));
         if !valid {
-            if loud {
-                hts_err!("[E::sam_hdr_build_from_sam_file] Invalid header line: must start with @HD/@SQ/@RG/@PG/@CO");
-                warn_if_known_stderr(&line);
-            }
+            crate::hrecs::log_error_bytes(
+                "sam_hdr_build_from_sam_file",
+                b"Invalid header line: must start with @HD/@SQ/@RG/@PG/@CO",
+            );
+            crate::hrecs::warn_if_known_stderr(&line);
             return Err(());
         }
-        parsed.push(line.clone());
+        // Each line is parsed on its own (a NUL ends its parse, the next line still starts on the next
+        // newline), the hashes are updated once all are in.
+        let (hl, _) = hr.parse_single_line(&line, lno)?;
+        hr.note_parsed(hl, &mut first, &mut last);
         text.extend_from_slice(&line);
         text.push(b'\n');
     }
-    // Parsing the lines one at a time and then updating the hashes is what parse_lines does with
-    // the whole text, so reuse it.
-    if !text.is_empty() {
-        hr.parse_lines(&text)?;
-    }
+    hr.update_hashes_span(first, last)?;
     let mut h = Header::empty();
     h.text = text;
     h.hrecs = Some(hr);
     let hr = h.hrecs.as_mut().unwrap();
     hr.refs_changed = if hr.nref() > 0 { 0 } else { -1 };
     h.rebuild_target_arrays();
-    let _ = parsed;
     Ok(h)
-}
-
-/// htslib's warn_if_known_stderr: an aligner's progress messages captured as the header.
-fn warn_if_known_stderr(line: &[u8]) {
-    let has = |n: &[u8]| line.windows(n.len()).any(|w| w == n);
-    let (tool, hint) = if has(b"M::bwa_idx_load_from_disk") {
-        ("bwa", "Use `bwa mem -o file.sam ...` or `bwa sampe -f file.sam ...` instead of `bwa ... > file.sam`")
-    } else if has(b"M::mem_pestat") {
-        ("bwa", "Use `bwa mem -o file.sam ...` instead of `bwa mem ... > file.sam`")
-    } else if has(b"loaded/built the index") {
-        ("minimap2", "Use `minimap2 -o file.sam ...` instead of `minimap2 ... > file.sam`")
-    } else {
-        return;
-    };
-    crate::hts::hts_log_warning("known_stderr", &format!("SAM file corrupted by embedded {tool} error/log message"));
-    crate::hts::hts_log_warning("known_stderr", hint);
 }
 
 /// The format of a cat input; "-" (stdin) is detected from its first bytes, read into the source kept in `stdin`
@@ -176,7 +162,11 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
             1 => no_pg = true,
             c if c == b'h' as i32 => match read_header_file(&s) {
                 Ok(h) => hfile = Some(h),
-                Err(_) => {
+                Err(HdrFileErr::Open(_)) => {
+                    eprintln!("[main_cat] ERROR: fail to read the header from '{s}'.");
+                    return 1;
+                }
+                Err(HdrFileErr::Read) => {
                     eprintln!("[main_cat] ERROR: failed to read the header from '{s}'.");
                     return 1;
                 }
@@ -379,8 +369,13 @@ pub fn reheader_main(args: &[Vec<u8>]) -> i32 {
     let inpath = String::from_utf8_lossy(&p.operands[1]).into_owned();
     let mut h = match read_header_file(&hpath) {
         Ok(h) => h,
-        Err(_) => {
-            eprintln!("[main_reheader] failed to read the header for '{hpath}'.");
+        Err(HdrFileErr::Open(errno)) => {
+            eprintln!("samtools reheader: fail to read the header from '{hpath}': {}", crate::hts::strerror_text(errno));
+            return 1;
+        }
+        Err(HdrFileErr::Read) => {
+            // bam_reheader.c names argv[1] here, which is the first option when there is one.
+            eprintln!("[main_reheader] failed to read the header for '{}'.", String::from_utf8_lossy(&args[1]));
             return 1;
         }
     };

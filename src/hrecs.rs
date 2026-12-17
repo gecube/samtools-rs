@@ -54,9 +54,81 @@ pub struct Hrecs {
 
 pub type HResult<T> = Result<T, ()>;
 
-fn herr(msg: &str) -> HResult<()> {
-    hts_err!("[E::sam_hrecs] {msg}");
+/// hts_log_error from `func`: the message's bytes as they are (printf's "%s" stops at a NUL).
+pub fn log_error_bytes(func: &str, msg: &[u8]) {
+    log_bytes(1, b'E', func, msg);
+}
+
+/// hts_log at `severity` (1 error, 3 warning) with raw message bytes (a name from the data printed as it is).
+pub fn log_bytes(severity: i32, c: u8, func: &str, msg: &[u8]) {
+    if !crate::hts::log_enabled(severity) {
+        return;
+    }
+    let mut out = Vec::with_capacity(msg.len() + func.len() + 8);
+    out.push(b'[');
+    out.push(c);
+    out.extend_from_slice(b"::");
+    out.extend_from_slice(func.as_bytes());
+    out.extend_from_slice(b"] ");
+    out.extend_from_slice(msg);
+    out.push(b'\n');
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(&out);
+}
+
+fn herr(func: &str, msg: &[u8]) -> HResult<()> {
+    log_error_bytes(func, msg);
     Err(())
+}
+
+/// Up to a NUL, as "%s" prints a C string.
+fn cstr(s: &[u8]) -> &[u8] {
+    s.iter().position(|&c| c == 0).map_or(s, |p| &s[..p])
+}
+
+/// htslib's MAX_ERROR_QUOTE.
+const MAX_ERROR_QUOTE: usize = 320;
+
+/// sam_hrecs_error: "MSG at line LNO: \"...\"", quoting `line` (the rest of the buffer from where the failing
+/// parse started) up to MAX_ERROR_QUOTE bytes and the first newline; "%.*s" also stops at a NUL.
+pub fn hrecs_error(msg: &str, line: &[u8], lno: usize) -> HResult<()> {
+    let q = &line[..line.len().min(MAX_ERROR_QUOTE)];
+    let q = q.iter().position(|&c| c == b'\n').map_or(q, |p| &q[..p]);
+    let mut m = format!("{msg} at line {lno}: \"").into_bytes();
+    m.extend_from_slice(cstr(q));
+    m.push(b'"');
+    herr("sam_hrecs_error", &m)
+}
+
+/// htslib's warn_if_known_stderr: an aligner's progress messages captured as the header.
+pub fn warn_if_known_stderr(line: &[u8]) {
+    let has = |n: &[u8]| line.windows(n.len()).any(|w| w == n);
+    let (tool, hint) = if has(b"M::bwa_idx_load_from_disk") {
+        ("bwa", "Use `bwa mem -o file.sam ...` or `bwa sampe -f file.sam ...` instead of `bwa ... > file.sam`")
+    } else if has(b"M::mem_pestat") {
+        ("bwa", "Use `bwa mem -o file.sam ...` instead of `bwa mem ... > file.sam`")
+    } else if has(b"loaded/built the index") {
+        ("minimap2", "Use `minimap2 -o file.sam ...` instead of `minimap2 ... > file.sam`")
+    } else {
+        return;
+    };
+    crate::hts::hts_log_warning("known_stderr", &format!("SAM file corrupted by embedded {tool} error/log message"));
+    crate::hts::hts_log_warning("known_stderr", hint);
+}
+
+fn uh_warn(msg: &[u8]) {
+    log_bytes(3, b'W', "sam_hrecs_update_hashes", msg);
+}
+
+fn uh_err(msg: &[u8]) -> HResult<()> {
+    herr("sam_hrecs_update_hashes", msg)
+}
+
+fn quoted(pre: &str, name: &[u8], post: &str) -> Vec<u8> {
+    let mut m = pre.as_bytes().to_vec();
+    m.extend_from_slice(cstr(name));
+    m.extend_from_slice(post.as_bytes());
+    m
 }
 
 fn strtoll10(s: &[u8]) -> i64 {
@@ -145,14 +217,15 @@ impl Hrecs {
         self.lines.len() - 1
     }
 
-    /// sam_hrecs_parse_single_line on `hdr` (which may hold more lines); returns (line, length).
-    fn parse_single_line(&mut self, hdr: &[u8]) -> HResult<(usize, usize)> {
+    /// sam_hrecs_parse_single_line on `hdr` (which may hold more lines), line number `lno` for errors;
+    /// returns (line, length).
+    pub fn parse_single_line(&mut self, hdr: &[u8], lno: usize) -> HResult<(usize, usize)> {
         let at = |i: usize| -> u8 { *hdr.get(i).unwrap_or(&0) };
         if at(0) != b'@' {
-            herr("Header line does not start with '@'")?;
+            hrecs_error("Header line does not start with '@'", hdr, lno)?;
         }
         if !at(1).is_ascii_alphabetic() || !at(2).is_ascii_alphabetic() {
-            herr("Header line does not have a two character key")?;
+            hrecs_error("Header line does not have a two character key", hdr, lno)?;
         }
         let ty: Ty = [at(1), at(2)];
         if hdr.len() < 3 || at(3) == b'\n' {
@@ -163,7 +236,9 @@ impl Hrecs {
         let line_len;
         if &ty == b"CO" {
             if rest.is_empty() || rest[0] != b'\t' {
-                herr("Missing tab")?;
+                let r = hrecs_error("Missing tab", rest, lno);
+                warn_if_known_stderr(rest);
+                r?;
             }
             let mut j = 1;
             while j < rest.len() && rest[j] != 0 && rest[j] != b'\n' {
@@ -176,7 +251,9 @@ impl Hrecs {
             let mut i = 0;
             loop {
                 if i == len || rest[i] != b'\t' {
-                    herr("Missing tab")?;
+                    let r = hrecs_error("Missing tab", rest, lno);
+                    warn_if_known_stderr(rest);
+                    r?;
                 }
                 i += 1;
                 let mut j = i;
@@ -184,7 +261,9 @@ impl Hrecs {
                     j += 1;
                 }
                 if j - i < 3 || rest[i + 2] != b':' {
-                    herr("Malformed key:value pair")?;
+                    let r = hrecs_error("Malformed key:value pair", rest, lno);
+                    warn_if_known_stderr(rest);
+                    r?;
                 }
                 tags.push(rest[i..j].to_vec());
                 i = j;
@@ -207,21 +286,33 @@ impl Hrecs {
             if len == 0 || hdr[0] == 0 {
                 return Ok(());
             }
-            herr("Header line too short")?;
+            hrecs_error("Header line too short", hdr, 1)?;
         }
         let mut first: Option<usize> = None;
         let mut last: Option<usize> = None;
         let mut i = 0;
+        let mut lno = 1;
         while i < len - 3 && hdr[i] != 0 {
-            let (h, l) = self.parse_single_line(&hdr[i..])?;
+            let (h, l) = self.parse_single_line(&hdr[i..], lno)?;
+            lno += 1;
             i += l + 1;
-            if &self.lines[h].ty != b"HD" {
-                if first.is_none() {
-                    first = Some(h);
-                }
-                last = Some(h);
-            }
+            self.note_parsed(h, &mut first, &mut last);
         }
+        self.update_hashes_span(first, last)
+    }
+
+    /// Keeps the first / last parsed line other than @HD for update_hashes_span.
+    pub fn note_parsed(&self, h: usize, first: &mut Option<usize>, last: &mut Option<usize>) {
+        if &self.lines[h].ty != b"HD" {
+            if first.is_none() {
+                *first = Some(h);
+            }
+            *last = Some(h);
+        }
+    }
+
+    /// The hash updates that follow parsing: from `first` to `last` along the global list.
+    pub fn update_hashes_span(&mut self, first: Option<usize>, last: Option<usize>) -> HResult<()> {
         if let (Some(f), Some(l)) = (first, last) {
             let mut h = self.lines[f].gprev;
             loop {
@@ -246,7 +337,10 @@ impl Hrecs {
             if tok.is_empty() {
                 continue;
             }
-            self.ref_hash.entry(tok.to_vec()).or_insert(nref);
+            let r = *self.ref_hash.entry(tok.to_vec()).or_insert(nref);
+            if r != nref {
+                log_bytes(3, b'W', "sam_hrecs_add_ref_altnames", &quoted("Duplicate entry AN:\"", tok, "\" in sam header"));
+            }
         }
     }
 
@@ -270,12 +364,16 @@ impl Hrecs {
                     alt = Some(t[3..].to_vec());
                 }
             }
-            let Some(name) = name else { return herr("Header includes @SQ line with no SN: tag") };
+            let Some(name) = name else { return uh_err(b"Header includes @SQ line with no SN: tag") };
             if len <= 0 {
-                return herr("Header includes @SQ line with invalid or no LN: tag");
+                return uh_err(&quoted("Header includes @SQ line \"", &name, "\" with invalid or no LN: tag"));
             }
             if inv_ln {
-                return herr("Header includes @SQ line with multiple LN: tag with different values.");
+                return uh_err(&quoted(
+                    "Header includes @SQ line \"",
+                    &name,
+                    "\" with multiple LN: tag with different values.",
+                ));
             }
             let mut nref = self.refs.len();
             if let Some(&k) = self.ref_hash.get(&name) {
@@ -311,8 +409,9 @@ impl Hrecs {
                     return Ok(());
                 }
                 if self.refs[nref].name == name {
-                    return herr("Duplicate entry in sam header");
+                    return uh_err(&quoted("Duplicate entry \"", &name, "\" in sam header"));
                 }
+                uh_warn(&quoted("Ref name SN:\"", &name, "\" is a duplicate of an existing AN key"));
                 nref = self.refs.len();
             }
             if nref == self.refs.len() {
@@ -328,11 +427,13 @@ impl Hrecs {
             }
         }
         if &ty == b"RG" {
-            let Some(ti) = self.find_key(h, b"ID") else { return herr("Header includes @RG line with no ID: tag") };
+            let Some(ti) = self.find_key(h, b"ID") else { return uh_err(b"Header includes @RG line with no ID: tag") };
             let id = self.lines[h].tags[ti][3..].to_vec();
             if let Some(&k) = self.rg_hash.get(&id) {
                 if self.rgs[k].ty == h {
                     self.rgs[k].name = id;
+                } else {
+                    uh_warn(&quoted("Duplicate entry \"", &id, "\" in sam header"));
                 }
                 return Ok(());
             }
@@ -346,8 +447,13 @@ impl Hrecs {
             let tags = self.lines[h].tags.clone();
             for t in &tags {
                 if t.starts_with(b"ID") {
-                    if name.is_none() {
-                        name = Some(t[3..].to_vec());
+                    match &name {
+                        None => name = Some(t[3..].to_vec()),
+                        Some(n) => uh_warn(&quoted(
+                            "PG line with multiple ID tags. The first encountered was preferred - ID:",
+                            n,
+                            "",
+                        )),
                     }
                 } else if t.starts_with(b"PP") {
                     match self.pg_hash.get(&t[3..]) {
@@ -432,7 +538,10 @@ impl Hrecs {
     pub fn refs_from_targets(&mut self, names: &[Vec<u8>], lens: &[u32]) -> HResult<()> {
         for (n, &l) in names.iter().zip(lens) {
             if self.ref_hash.contains_key(n) {
-                return herr("Duplicate entry in target list");
+                return herr(
+                    "sam_hrecs_refs_from_targets_array",
+                    &quoted("Duplicate entry \"", n, "\" in target list"),
+                );
             }
             self.refs.push(RefE { name: n.clone(), len: l as i64, ty: None });
             self.ref_hash.insert(n.clone(), self.refs.len() - 1);
@@ -448,7 +557,8 @@ impl Hrecs {
                 let len = self.refs[tid].len.to_string().into_bytes();
                 self.vadd(*b"SQ", &[], &[(b"SN", &name), (b"LN", &len)])?;
                 if self.refs[tid].ty.is_none() {
-                    return herr("Reference stub could not be filled");
+                    let m = quoted(&format!("Reference stub with tid={tid}, name=\""), &name, &format!("\", len={} could not be filled", self.refs[tid].len));
+                    return herr("add_stub_ref_sq_lines", &m);
                 }
             }
         }
@@ -617,8 +727,16 @@ impl Hrecs {
             let ty = self.pgs[i].ty;
             let Some(ti) = self.find_key(ty, b"PP") else { continue };
             let pp = self.lines[ty].tags[ti][3..].to_vec();
-            let Some(&pp_idx) = self.pg_hash.get(&pp) else { continue };
+            let name = self.pgs[i].name.clone().unwrap_or_default();
+            let Some(&pp_idx) = self.pg_hash.get(&pp) else {
+                let mut m = quoted("PG line with ID:", &name, " has a PP link to missing program '");
+                m.extend_from_slice(cstr(&pp));
+                m.push(b'\'');
+                log_bytes(3, b'W', "sam_hdr_link_pg", &m);
+                continue;
+            };
             if pp_idx == i {
+                log_bytes(3, b'W', "sam_hdr_link_pg", &quoted("PG line with ID:", &name, " has a PP link to itself"));
                 continue;
             }
             self.pgs[i].prev_id = pp_idx as i32;

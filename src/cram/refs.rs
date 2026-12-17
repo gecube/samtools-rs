@@ -163,12 +163,18 @@ impl Inner {
         }
         let u = id as usize;
         if matches!(self.slots[u], Slot::Unknown) {
-            let name = String::from_utf8_lossy(&names[u]).into_owned();
+            let name = names[u].clone();
+            let w = |pre: &str, post: &str| {
+                let mut m = pre.as_bytes().to_vec();
+                m.extend_from_slice(&name);
+                m.extend_from_slice(post.as_bytes());
+                crate::hrecs::log_bytes(3, b'W', "cram_get_ref", &m);
+            };
             if self.ref_fn.is_some() {
-                hts_warn!("[W::cram_get_ref] Reference file given, but ref '{name}' not present");
+                w("Reference file given, but ref '", "' not present");
             }
             if self.populate(names, u).is_err() {
-                hts_warn!("[W::cram_get_ref] Failed to populate reference \"{name}\"");
+                w("Failed to populate reference \"", "\"");
                 hts_warn!("[W::cram_get_ref] See https://www.htslib.org/doc/reference_seqs.html for further suggestions");
                 return None;
             }
