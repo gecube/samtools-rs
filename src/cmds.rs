@@ -695,12 +695,13 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
     let mut b = Record::default();
     loop {
         // A failure here leaves errno at ENOENT (from hts_open, macOS) unless threads ran (-5: samtools index adds it).
+        // SAM text is read as without threads (samin::SamIn::with_threads), so its read errors are those of -@ 0.
         let fail = if nthreads > 0 { -1 } else { -5 };
         match rd.read(&h, &mut b) {
             Ok(true) => {}
             Ok(false) => break,
             Err(crate::bam::ReadErr::Range) => return -8,
-            Err(_) => return fail,
+            Err(_) => return if sam { -5 } else { fail },
         }
         last_tell = tell(&mut rd);
         let off = if last_tell & 0xffff == 0 { ends.get(&(last_tell >> 16)).copied().unwrap_or(last_tell) } else { last_tell };

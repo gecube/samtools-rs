@@ -201,30 +201,6 @@ impl Lines {
         Ok(Some(self.buf[self.off]))
     }
 
-    /// Raw bytes (buffered ones first) until `buf` is full or the data ends.
-    pub fn read_full(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut n = 0;
-        while n < buf.len() {
-            if self.off < self.len {
-                let k = (self.len - self.off).min(buf.len() - n);
-                buf[n..n + k].copy_from_slice(&self.buf[self.off..self.off + k]);
-                self.off += k;
-                n += k;
-                continue;
-            }
-            if self.eof {
-                break;
-            }
-            match self.r.read(&mut buf[n..]) {
-                Ok(0) => self.eof = true,
-                Ok(k) => n += k,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(n)
-    }
-
     /// hts_getline: Ok(true) with a line, Ok(false) at EOF, Err on a read/decompression error.
     pub fn getline(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
         line.clear();

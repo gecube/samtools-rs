@@ -1008,16 +1008,13 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
     }
     if !valid {
         // print_error_errno with the errno samtools has here: ENOENT, left by htslib on the main thread before the
-        // first record; 0 (no reason given) when a multithreaded SAM reader read the records; ERANGE for CRAM
+        // first record (for SAM with -@ too: the port reads SAM text as without threads, NOTES.md); ERANGE for CRAM
         // (CHECK_RANGE in cram_set_voption refuses one of the options bam2fq sets on the input), unless the
         // "Failed to read bam record" before it flushed a stdout that cannot be synced: print_error's hts_flush of
         // samtools' stdout (opened unless -0, -1 and -2 are all given) ends in hflush's fdatasync (fsync on macOS),
         // whose failure on a pipe (and /dev/null on Linux) is ignored but leaves its errno, EINVAL.
         // A record whose tid or mtid is out of range fails sam_read1_bam with ERANGE, which is still errno here.
-        let sam_mt = matches!(rd, AlnIn::Sam(s) if s.is_mt());
-        if sam_mt {
-            eprintln!("samtools bam2fq: Error writing to FASTx files.");
-        } else if matches!(read_err, Some(crate::bam::ReadErr::Range)) {
+        if matches!(read_err, Some(crate::bam::ReadErr::Range)) {
             crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", 34);
         } else if matches!(rd, AlnIn::Cram(_)) {
             let mut errno = 34; // ERANGE

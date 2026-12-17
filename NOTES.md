@@ -86,6 +86,23 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   open file "X" : Invalid argument`, then the command's own line ending in ": Invalid argument", on every platform
   (`CramReader::open`, `hts::log_hopen_failure`). A wrong magic number (a version byte htslib does not take for
   CRAM, an unknown binary format) stays "Exec format error", as in samtools, which sets that errno itself.
+- SAM text (plain, gzip or BGZF) read with `-@`/`--threads`, by any command: the port reads it as samtools 1.25 reads
+  it without threads, the same on every run and at any `-@` (`samin::SamIn::with_threads`). htslib 1.25's
+  multithreaded SAM reader (sam_set_threads: sam_dispatcher_read cuts the text into 240000-byte chunks at line ends,
+  sam_parse_worker parses each chunk whole) handles a line that does not parse badly: the whole chunk that holds it is
+  lost, so the records before that line in the chunk are never returned (149123 of 150001 on a 9 MB file whose line
+  150003 is empty); there is no `[W::sam_read1_sam] Parse error at line N`; "error reading file" ends in
+  ": Input/output error" or not with the thread that met the error first
+  ([htslib#2241](https://github.com/samtools/htslib/issues/2241)); and closing the input then fails (view's
+  "error closing ...: -5", exit 1 either way). The port returns every record before the bad line, prints the warning
+  with its line number and the command's "error reading file" line as without threads, closes cleanly, and exits as
+  samtools does without threads; fastq's "Error writing to FASTx files." carries ENOENT as without threads. On valid
+  input the threaded reader differs from the serial one in one place, which the port does not follow either: when
+  the text ends exactly where a full chunk read ends (the record text 240000 bytes, say) and the last line has no
+  newline, it keeps that line for the next chunk, meets the end of the file and drops it, with exit 0. BGZF SAM is
+  still decompressed on the `-@` threads, a damaged block reported as htslib's single-threaded reader reports it
+  (a BGZF SAM cut inside a block gives bgzf_read_block's lines, as without threads). hts-conformance runs the
+  oracle without its thread options for the cases it marks "expect serial SAM" (KNOWN_DISCREPANCIES.md row 27).
 
 ## Deliberate differences from minibwa r429
 
@@ -176,12 +193,13 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   "[E::bcf_sr_destroy1] Error on closing". With `-@` (`--threads` for bcftools view and index) htslib's reader thread
   meets the cut silently and the read fails with error 4: only bgzf_read's line. samtools merge reads its inputs on
   the calling thread: the port still decodes BAM inputs on `-@` threads but reports the cut as without them, and
-  parses SAM inputs on one thread. How far the C got before the cut with threads depends on timing (fastq -@'s
-  "processed N reads", BCF and SAM with threads), so that is not compared. bcftools' synced reader (view, query,
+  parses SAM inputs on one thread. BGZF SAM is read as without threads everywhere (Deliberate differences). How far
+  the C got before the cut with threads depends on timing (fastq -@'s "processed N reads", BCF with threads), so
+  that is not compared. bcftools' synced reader (view, query,
   filter, call) hands records on a position at a time, once the next position's first record is read; a read or
   parse error drops what it holds. filter's error() leaves the output as htslib had flushed it (Writer::abandon).
-  fastq's "Error writing to FASTx files." gives errno ENOENT, as htslib leaves it on macOS (none after SAM read with
-  `-@`). cat reads stdin (`-`).
+  fastq's "Error writing to FASTx files." gives errno ENOENT, as htslib leaves it on macOS (SAM with `-@` too: the
+  port reads it as without threads). cat reads stdin (`-`).
 - `-@ N` switches noodles-bgzf to its multithreaded reader, compresses the BGZF blocks written on N threads, and, for
   SAM output, formats in batches on N threads with htslib's batch rule: identical output, and on a corrupt record the
   same truncation as samtools (the whole batch holding it is dropped, unlike without `-@`).
@@ -340,11 +358,10 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   reader (samin::SamIn) for all, detected from the content as hts_open does (textin::open_detect). Its htslib details:
   the header is read by peeking at the next line's first byte (sam_hdr_build_from_sam_file), so the first record is
   read normally, except in a file without a header, where it is parsed without the "Parse error at line" warning;
-  BGZF SAM is read through hts::Bgzf (getline, peek, tell, seek), plain and gzip through textin::Lines. Any `-@` on a
-  SAM input switches to htslib's multithreaded SAM reading: text cut into 240000-byte chunks at line ends
-  (sam_dispatcher_read), a chunk that does not parse lost whole with no warning, and view's input close then fails
-  ("error closing ...: -5"). htslib's index of BGZF SAM with `-@` has random offsets (the threaded reader runs ahead of
-  bgzf_tell); the port's is the single-threaded one.
+  BGZF SAM is read through hts::Bgzf (getline, peek, tell, seek), plain and gzip through textin::Lines. `-@` on a
+  SAM input only decompresses BGZF on threads: the text is parsed line by line as without threads, not by htslib's
+  multithreaded SAM reader (Deliberate differences from samtools 1.25). htslib's index of BGZF SAM with `-@` has
+  random offsets (the threaded reader runs ahead of bgzf_tell); the port's is the single-threaded one.
 - sort writes SAM (`-O sam`, `-o x.sam`) and BGZF SAM (`-O sam.gz`, `-o x.sam.gz`): the header and a flush, then each
   record a unit (sam_write1's bgzf_flush_try); other `-O` formats htslib knows exit 1 "not supported", unknown ones
   give the usage. It prints `[bam_sort_core] merging from N files and M in-memory blocks...` when the output is
