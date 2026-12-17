@@ -851,8 +851,9 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                     }
                     Ok(false) => break,
                     Err(e) => {
-                        // print_error_errno: sam_read1_bam's ERANGE for a tid/mtid past the targets.
-                        let why = if matches!(e, ReadErr::Range) { ": Result too large" } else { "" };
+                        // print_error_errno: sam_read1_bam's ERANGE for a tid/mtid past the targets, in the platform's
+                        // words ("Result too large" on macOS, "Numerical result out of range" with glibc).
+                        let why = if matches!(e, ReadErr::Range) { format!(": {}", crate::hts::strerror_text(34)) } else { String::new() };
                         eprintln!("samtools view: error reading file \"{fn_in}\"{why}");
                         ret = 1;
                         break;
