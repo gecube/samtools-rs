@@ -1,7 +1,7 @@
 # The gecube/hts-conformance commit this port last passed in full, and what ran.
-commit 006a3f9e4061955d6a33303ce14a8d2062ff3462
+commit e27b7760f78c776dbe49e6ad110c748d3010ec71
 date 2026-12-17
 platform macOS 27.0.1 arm64 (local, Mac16,7); oracle samtools/htslib 1.25 + libdeflate 1.27
-result slices 1-8: 158,015 / 158,030 comparisons locally, the 1M-read BAMs included; the 15 others are known (spec/known.tsv); slices 1, 2 and 6 again with SAMTOOLS_RS_ACCEL=bgzf: 87,030 / 87,030; port at f63e828 (the same code as this commit's parent); on a corpus built from scratch by 6e38a71's gen.sh, the 78 new cases 5,627 / 5,627 (port and the oracle against itself); then cramout_embed2_missing_ctg_threads at -@ 1 and the threaded cut cases without stderr: 71 / 71 for both
+result slices 1, 6 and 7, the ones e27b776 and the CRAM and minibwa usage changes touch: 46,816 / 46,816, 9,944 / 9,944 and 78 / 78 locally; cargo test passes; port at bc45ecb (the same code as this commit's parent). Slices 1-8 in full last ran at 006a3f9 (port f63e828): 158,015 / 158,030, the 15 others known (spec/known.tsv)
 ci https://github.com/gecube/samtools-rs/actions/runs/49717647806 (port at 40348f4; slices 1-7, every input, the 1M-read BAMs included, in four macOS and two Linux shards): macOS 136,537 / 136,552 with 15 known, Linux 136,525 / 136,552 with 27 known
 release v0.1.5: https://github.com/gecube/samtools-rs/actions/runs/50000076860 (macOS arm64, every slice with the 1M-read BAMs: 151,744 / 151,759 with 15 known; then slice 5 with SAMTOOLS_RS_ACCEL=all: 1,639 / 1,639)
