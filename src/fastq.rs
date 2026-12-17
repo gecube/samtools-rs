@@ -912,13 +912,15 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
     let mut best = [-1i32; 3];
     let (mut n_reads, mut n_single) = (0i64, 0i64);
     let mut valid = false;
+    let mut read_err = None;
     let mut clipbuf = Vec::new();
     'main: loop {
         let res = rd.read(h, &mut b[n]);
         let at_eof = match res {
             Ok(true) => false,
             Ok(false) => true,
-            Err(_) => {
+            Err(e) => {
+                read_err = Some(e);
                 eprintln!("samtools bam2fq: Failed to read bam record");
                 break 'main;
             }
@@ -1011,9 +1013,12 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
         // "Failed to read bam record" before it flushed a stdout that cannot be synced: print_error's hts_flush of
         // samtools' stdout (opened unless -0, -1 and -2 are all given) ends in hflush's fdatasync (fsync on macOS),
         // whose failure on a pipe (and /dev/null on Linux) is ignored but leaves its errno, EINVAL.
+        // A record whose tid or mtid is out of range fails sam_read1_bam with ERANGE, which is still errno here.
         let sam_mt = matches!(rd, AlnIn::Sam(s) if s.is_mt());
         if sam_mt {
             eprintln!("samtools bam2fq: Error writing to FASTx files.");
+        } else if matches!(read_err, Some(crate::bam::ReadErr::Range)) {
+            crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", 34);
         } else if matches!(rd, AlnIn::Cram(_)) {
             let mut errno = 34; // ERANGE
             if o.fnr.iter().any(|f| f.is_none())

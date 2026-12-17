@@ -373,14 +373,36 @@ fn write_each<'a, G: Fn(usize) -> &'a Record + Sync>(
 }
 
 /// sam_hdr_update_sort + removal of GO/SS (set_sort_order for coordinate and queryname).
+/// A header text that does not parse fails sam_hdr_update_line's sam_hdr_fill_hrecs, then sam_hdr_add_line's
+/// (which parses and reports again), and set_sort_order prints which fields it could not set.
 fn set_sort_order(h: &mut Header, order: Order) -> Result<(), ()> {
-    let hr = h.hrecs_mut()?;
     let (so, ss): (&[u8], Option<&[u8]>) = match order {
         Order::Coordinate => (b"coordinate", None),
         Order::QueryName { natural } => {
             (b"queryname", Some(if natural { &b"queryname:natural"[..] } else { &b"queryname:lexicographical"[..] }))
         }
     };
+    let r = set_sort_fields(h, so, ss);
+    if r.is_err() {
+        let so = String::from_utf8_lossy(so);
+        match ss {
+            None => eprintln!("samtools sort: failed to change sort order header to 'SO:{so}'\n"),
+            Some(ss) => eprintln!(
+                "samtools sort: failed to change sort order header to 'SO:{so} SS:{}'\n",
+                String::from_utf8_lossy(ss)
+            ),
+        }
+    }
+    r
+}
+
+/// sam_hdr_update_sort, then the removal of GO (and SS when not set).
+fn set_sort_fields(h: &mut Header, so: &[u8], ss: Option<&[u8]>) -> Result<(), ()> {
+    if h.fill_hrecs().is_err() {
+        let _ = h.fill_hrecs();
+        return Err(());
+    }
+    let hr = h.hrecs_mut()?;
     let mut kv: Vec<(&[u8], &[u8])> = vec![(b"SO", so)];
     if let Some(ss) = ss {
         kv.push((b"SS", ss));
@@ -811,7 +833,6 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     }
     let runs = if !chunk.is_empty() { sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref) } else { Vec::new() };
     if set_sort_order(&mut h, order).is_err() {
-        eprintln!("samtools sort: failed to change sort order header");
         return fail(&tmp);
     }
     let lvl = oo.level(if level >= 0 { Some(level.min(9) as u8) } else { None });
