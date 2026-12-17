@@ -1,7 +1,7 @@
 # The gecube/hts-conformance commit this port last passed in full, and what ran.
-commit 1ddd2c3b1c4dd54269f9dc7e22c6c709c618db64
-date 2026-12-16
+commit 00adbc1a4d65aaa50801a5fe58d8980d356408cd
+date 2026-12-17
 platform macOS 27.0.1 arm64 (local, Mac16,7); oracle samtools/htslib 1.25 + libdeflate 1.27
-result slices 1 and 6: 41,584 / 41,584 and 9,051 / 9,051 comparisons locally on macOS, the 29 cramhdr cases (754 runs; spec/known.tsv: expect htslib#2240) included; port at 0c3d565 (cram-header-errors on 6ae5a71); the cramhdr cases also 754 / 754 on Linux (OrbStack arm64); other slices not rerun (unchanged code), CI below
+result slices 1 and 6: 41,724 / 41,724 and 9,555 / 9,555 comparisons locally on macOS, the new hdrtext (504 runs) and tidrange (140) cases included; byte-flip fuzz of header text 0 differences (CRAM 1,200, SAM 143, BAM 143, CRAM text 284); port at 7f1deee (cram-header-text on cab66ce); other slices not rerun, CI below
 ci https://github.com/gecube/samtools-rs/actions/runs/49717647806 (port at 40348f4; slices 1-7, every input, the 1M-read BAMs included, in four macOS and two Linux shards): macOS 136,537 / 136,552 with 15 known, Linux 136,525 / 136,552 with 27 known
 release v0.1.4: https://github.com/gecube/samtools-rs/actions/runs/49820783676 (macOS arm64, every slice with the 1M-read BAMs: 149,765 / 149,780 with 15 known; then slice 5 with SAMTOOLS_RS_ACCEL=all: 1,639 / 1,639)
