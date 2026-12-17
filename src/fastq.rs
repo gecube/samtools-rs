@@ -1032,8 +1032,6 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
     valid
 }
 
-/// removesoftclips: drop soft-clipped bases (and their qualities) and the S operations, merging neighbouring
-/// operations of one kind; with a buffer, the original CIGAR, bases and qualities go to a tag (s0 by default).
 unsafe extern "C" {
     #[cfg(not(target_os = "macos"))]
     fn fdatasync(fd: i32) -> i32;
@@ -1051,6 +1049,8 @@ fn sync_stdout() -> Result<(), i32> {
     if r < 0 { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)) } else { Ok(()) }
 }
 
+/// removesoftclips: drop soft-clipped bases (and their qualities) and the S operations, merging neighbouring
+/// operations of one kind; with a buffer, the original CIGAR, bases and qualities go to a tag (s0 by default).
 pub fn remove_soft_clips(b: &mut Record, clipbuf: Option<&mut Vec<u8>>, tag: Option<[u8; 2]>) -> Result<(), ()> {
     let nc = b.n_cigar as usize;
     if nc == 0 {
