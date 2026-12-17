@@ -156,6 +156,18 @@ medians of 5; wall / CPU / peak memory:
 | `map -t 8 -Y -K 50m -R`, same | 10.8 s / 80.8 s / 906 MB | 5.6 s / 35.1 s / 956 MB |
 | `map -t 1 -Y -K 50m -R`, same | 86.6 s / 80.8 s / 570 MB | 28.6 s / 27.8 s / 613 MB |
 
+That genome is small. On GRCh38 the gain is much smaller: measured by GenACGT's maintainer on an M1 Pro with 16 GB
+(macOS 27.3), the real GRCh38 index, 1.5 million real pairs, GenACGT's `map -t 8 -Y -K 50m`, 2 runs each:
+
+| | wall | CPU | peak memory |
+|---|---|---|---|
+| minibwa r429 | 37.5-39.4 s | 285 s | 7.7 GB |
+| samtools-rs 0.1.5, default | 33.5 s | 254 s | 6.6 GB |
+| samtools-rs 0.1.5, `--mem=0` to `--mem=3`, `--profile=auto` | 33.7-34.5 s | 254-257 s | 6.4-6.6 GB |
+
+The SAM was the C's every time. The memory saved is the packed suffix array (below). Why the speedups give so much
+less on a human genome is not known yet: it has not been measured where the time goes on an index of that size.
+
 ### Memory and speed settings
 
 None of these changes the SAM: every level, profile and value gives r429's output byte for byte (checked on the
@@ -174,8 +186,9 @@ synthetic sets and hts-conformance slice 7). They trade memory for wall time.
 (1M pairs: NOTES.md. At `-t 1` only `--kcache` matters; the 34 s of `--mem=3` there is the shared machine.)
 
 Each setting has its own option, which overrides `--mem` (and `--mem` overrides `--profile`). Spell them out in full:
-they are the port's own, and minibwa's abbreviations of its own long options keep their meaning. One at a time around
-the default, 5M pairs, 3 runs each (load 31 to 42, so differences under about 5% are noise):
+they are the port's own, and minibwa's abbreviations of its own long options keep their meaning. None of them is in
+`minibwa map`'s usage text, which stays the C's. One at a time around the default, 5M pairs, 3 runs each (load 31 to
+42, so differences under about 5% are noise):
 
 | option | values (default) | memory | what it buys | `-t 8` | `-t 12` |
 |---|---|---|---|---|---|
@@ -200,11 +213,14 @@ src/minibwa/opt.rs (`PROFILES`), a starting point from the measurements above, t
 On a real genome the index dominates: the BWT and the .l2b are the C's sizes, and the sampled suffix array is kept
 in 5 bytes per value for GRCh38 instead of the C's 8 (about 1.2 GB less), so even the default maps below the C's
 memory there. The k-mer cache does not grow with the genome; the batches (`-K`), the read-ahead and the SAM chunks
-grow with `-K` and read length, the per-thread scratch with `-t` (a few MB per thread).
+grow with `-K` and read length, the per-thread scratch with `-t` (a few MB per thread). Measured on GRCh38 (above),
+the levels and profiles moved the time by under 3% and the memory by 0.2 GB: the numbers in this section are from the
+150 Mb genome and do not carry over.
 
-`scripts/minibwa-tune.zsh` runs a grid of these on your own index and reads with GenACGT's arguments, checks that
-every run's SAM (minus @PG) hashes the same as the first, and prints wall, CPU and peak memory per setting, with
-suggested `PROFILES` lines (the fastest setting per `-t`, and the leanest within 5% of it):
+`scripts/minibwa-tune.zsh` (in the source at each release's tag, not in the release archive) runs a grid of these on
+your own index and reads with GenACGT's arguments, checks that every run's SAM (minus @PG) hashes the same as the
+first, and prints wall, CPU and peak memory per setting, with suggested `PROFILES` lines (the fastest setting per
+`-t`, and the leanest within 5% of it):
 
 ```
 scripts/minibwa-tune.zsh -b bin/minibwa -x GRCh38.fa -1 R1.fq.gz -2 R2.fq.gz -t "8 12" -n 3 \

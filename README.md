@@ -43,9 +43,12 @@ depends on timing; NOTES.md). On a 10M-read CRAM 3.1 (Apple M4 Pro, medians of 3
 0.82 s against samtools' 1.03, `view -u -@ 1` 4.42 s against 4.96, `view -u` without `-@` 5.48 s against 4.87, and
 GenACGT's `collate -@ 8 | fastq` 58 s against 69 (NOTES.md has the table).
 
-`minibwa map` gives the C's SAM byte for byte at well under half its CPU time and about half its wall time at `-t 8`
-and 12 (five million pairs on a 150 Mb genome), with `--mem`/`--profile` settings that trade memory for speed, down to
-less memory than the C (NOTES.md and docs/GENACGT.md have the numbers). `minibwa index` builds the C's index with libsais (ported) by
+`minibwa map` gives the C's SAM byte for byte. How much faster it is depends on the genome. On GRCh38 (1.5 million
+real pairs with GenACGT's arguments at `-t 8`, an M1 Pro with 16 GB) it takes about 11% less CPU time and 11-15% less
+wall time than r429, and 1.1 GB less memory (6.6 GB against 7.7 GB). On a 150 Mb synthetic genome it takes under half
+the C's CPU time and about half its wall time at `-t 8` and 12, but a genome that small does not stand for a human
+one. Its `--mem`/`--profile` settings trade memory for speed on the small genome; on GRCh38 they changed almost
+nothing. NOTES.md and docs/GENACGT.md have the numbers. `minibwa index` builds the C's index with libsais (ported) by
 default, and with `-l` by a low-memory builder of its own (the C's is GPL'd), faster than the C's `-l`.
 
 CRAM output (`view -O cram`/`-C`/a `.cram` name, `import -O cram`, `--write-index` with a .crai) is samtools' byte for
