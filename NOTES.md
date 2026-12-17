@@ -136,6 +136,11 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   (`<-T prefix>.%04d.bam`, created exclusively, `-%03d` on a clash, consolidated past 32/64 files) and the last
   chunk stays in memory for the final heap merge. The radix key, `ks_mergesort`, `strnum_cmp` and the heap's
   (key, source) tie-break are ported, so the order is samtools' even where `strnum_cmp` ties.
+  `-t TAG` is `bam1_cmp_by_tag` (records without the tag first, `normalize_type`, integers against floats as
+  floats, then `bam1_cmp_core` by position or with -n/-N by name) and `SS:unsorted:TAG:...`, cut at a NUL as
+  snprintf leaves it for a one-letter tag. Not ported: `-M`/`-I` (minimiser order) and `--template-coordinate`
+  (each says "not supported by this port", unless `-t` overrides the order as it does in samtools), and
+  `--input-fmt-option` other than `reference=`; `-K`, `-w`, `-R`, `-H` are checked and have no effect without `-M`.
 - merge's random ID suffixes use a port of POSIX `srand48`/`lrand48` seeded like samtools (`-s`, else the time).
 - cat and reheader copy BGZF blocks raw like samtools; the new header and the rest of the current block are
   recompressed.

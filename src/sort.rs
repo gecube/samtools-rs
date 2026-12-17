@@ -16,6 +16,9 @@ use crate::view::{Rd, sam_read1};
 enum Order {
     Coordinate,
     QueryName { natural: bool },
+    /// -t TAG (TagCoordinate, or TagQueryName with `name` = Some(natural)): g_sort_tag, as bam_sort_core_ext keeps
+    /// the first two bytes of the argument (the second only when the first is not NUL).
+    Tag { tag: [u8; 2], name: Option<bool> },
 }
 
 /// strnum_cmp
@@ -99,9 +102,91 @@ fn name_cmp(a: &Record, b: &Record, natural: bool) -> i32 {
     flag_key(a.flag) - flag_key(b.flag)
 }
 
+/// bam1_cmp_core: by name (TagQueryName, `name` = Some(natural)) or by (tid as unsigned, pos + 1, strand).
+fn core_cmp(name: Option<bool>, a: &Record, b: &Record) -> i32 {
+    match name {
+        Some(natural) => name_cmp(a, b, natural),
+        None => {
+            let key = |r: &Record| (r.tid as i64 as u64, (r.pos + 1) as u64, r.flag & BAM_FREVERSE != 0);
+            match key(a).cmp(&key(b)) {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            }
+        }
+    }
+}
+
+/// normalize_type
+fn normalize_type(t: u8) -> u8 {
+    match t {
+        b'c' | b'C' | b's' | b'S' | b'i' | b'I' => b'c',
+        b'f' | b'd' => b'f',
+        b'H' | b'Z' => b'H',
+        t => t,
+    }
+}
+
+/// bam_aux2f: a float tag's value, an integer tag's as a double, 0 for other types.
+fn aux2f(d: &[u8], s: usize) -> f64 {
+    match d[s] {
+        b'd' => f64::from_le_bytes(d[s + 1..s + 9].try_into().unwrap()),
+        b'f' => f32::from_le_bytes(d[s + 1..s + 5].try_into().unwrap()) as f64,
+        _ => crate::bam::aux2i(d, s) as f64,
+    }
+}
+
+/// bam1_cmp_by_tag: `ta`/`tb` are the tag's type byte offsets (bam_aux_get), None when the record has no such tag.
+/// Records without the tag come first; then by type letter when the types cannot be compared, else by value; then
+/// bam1_cmp_core.
+fn tag_cmp(name: Option<bool>, a: &Record, ta: Option<usize>, b: &Record, tb: Option<usize>) -> i32 {
+    let (sa, sb) = match (ta, tb) {
+        (None, Some(_)) => return -1,
+        (Some(_), None) => return 1,
+        (None, None) => return core_cmp(name, a, b),
+        (Some(x), Some(y)) => (x, y),
+    };
+    let (at, bt) = (normalize_type(a.data[sa]), normalize_type(b.data[sb]));
+    // An integer against a float compares as floats (bam_aux2f reads the integer).
+    let ty = match (at, bt) {
+        _ if at == bt => at,
+        (b'c', b'f') | (b'f', b'c') => b'f',
+        _ => return if at < bt { -1 } else { 1 },
+    };
+    match ty {
+        b'c' => {
+            let (va, vb) = (crate::bam::aux2i(&a.data, sa), crate::bam::aux2i(&b.data, sb));
+            if va != vb {
+                return if va < vb { -1 } else { 1 };
+            }
+        }
+        b'f' => {
+            let (va, vb) = (aux2f(&a.data, sa), aux2f(&b.data, sb));
+            if va != vb {
+                return if va < vb { -1 } else { 1 };
+            }
+        }
+        b'A' => {
+            let (va, vb) = (a.data[sa + 1], b.data[sb + 1]);
+            if va != vb {
+                return if va < vb { -1 } else { 1 };
+            }
+        }
+        b'H' => {
+            let t = strnum_cmp(a.aux_z(sa).unwrap_or(&[]), b.aux_z(sb).unwrap_or(&[]), false);
+            if t != 0 {
+                return t;
+            }
+        }
+        _ => {}
+    }
+    core_cmp(name, a, b)
+}
+
 /// heap_lt's key comparison (before the file/record index tie-break).
 fn heap_cmp(order: Order, a: &Record, b: &Record) -> Ordering {
     match order {
+        Order::Tag { tag, name } => tag_cmp(name, a, a.aux_find(tag), b, b.aux_find(tag)).cmp(&0),
         Order::Coordinate => {
             let ka = (a.tid as u32, (a.pos + 1) as u64 & (u64::MAX >> 1), (a.flag & BAM_FREVERSE != 0) as u8);
             let kb = (b.tid as u32, (b.pos + 1) as u64 & (u64::MAX >> 1), (b.flag & BAM_FREVERSE != 0) as u8);
@@ -197,6 +282,18 @@ fn sort_block(order: Order, recs: &[Record], idx: &mut [u32], nref: u32) {
         }
         Order::QueryName { natural } => {
             ks_mergesort(idx, &|x: &u32, y: &u32| name_cmp(&recs[*x as usize], &recs[*y as usize], natural) < 0);
+        }
+        Order::Tag { tag, name } => {
+            // bam_sort_core_ext keeps each record's bam_aux_get result: taken once here.
+            let mut v: Vec<(u32, u32)> =
+                idx.iter().map(|&i| (i, recs[i as usize].aux_find(tag).map_or(u32::MAX, |s| s as u32))).collect();
+            let off = |s: u32| if s == u32::MAX { None } else { Some(s as usize) };
+            ks_mergesort(&mut v, &|x: &(u32, u32), y: &(u32, u32)| {
+                tag_cmp(name, &recs[x.0 as usize], off(x.1), &recs[y.0 as usize], off(y.1)) < 0
+            });
+            for (d, s) in idx.iter_mut().zip(v) {
+                *d = s.0;
+            }
         }
     }
 }
@@ -376,12 +473,23 @@ fn write_each<'a, G: Fn(usize) -> &'a Record + Sync>(
 /// A header text that does not parse fails sam_hdr_update_line's sam_hdr_fill_hrecs, then sam_hdr_add_line's
 /// (which parses and reports again), and set_sort_order prints which fields it could not set.
 fn set_sort_order(h: &mut Header, order: Order) -> Result<(), ()> {
-    let (so, ss): (&[u8], Option<&[u8]>) = match order {
+    let qn = |natural: bool| if natural { &b"queryname:natural"[..] } else { &b"queryname:lexicographical"[..] };
+    let (so, ss): (&[u8], Option<Vec<u8>>) = match order {
         Order::Coordinate => (b"coordinate", None),
-        Order::QueryName { natural } => {
-            (b"queryname", Some(if natural { &b"queryname:natural"[..] } else { &b"queryname:lexicographical"[..] }))
+        Order::QueryName { natural } => (b"queryname", Some(qn(natural).to_vec())),
+        Order::Tag { tag, name } => {
+            // snprintf "unsorted:%c%c:%s": a NUL tag byte ends the string there.
+            let mut s = b"unsorted:".to_vec();
+            s.extend_from_slice(&tag);
+            s.push(b':');
+            s.extend_from_slice(name.map_or(&b"coordinate"[..], qn));
+            if let Some(p) = s.iter().position(|&c| c == 0) {
+                s.truncate(p);
+            }
+            (b"unsorted", Some(s))
         }
     };
+    let ss = ss.as_deref();
     let r = set_sort_fields(h, so, ss);
     if r.is_err() {
         let so = String::from_utf8_lossy(so);
@@ -586,6 +694,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         lo("template-coordinate", No, 2),
         lo("output-fmt", Required, b'O' as i32),
         lo("input-fmt", Required, 1000),
+        lo("input-fmt-option", Required, 1005),
         lo("reference", Required, 1001),
         lo("write-index", No, 1002),
         lo("verbosity", Required, 1003),
@@ -611,6 +720,12 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let mut tmp_prefix: Option<String> = None;
     let mut reference: Option<String> = None;
     let mut out_fmt = OutFmt::Auto;
+    // sam_order as the options leave it: -M, -I and --template-coordinate (which this port does not sort by) set
+    // `other` to the option's name, -n/-N clear it; -t then turns QueryName into TagQueryName, the rest into
+    // TagCoordinate.
+    let mut other: Option<&str> = None;
+    let mut sort_tag: Option<[u8; 2]> = None;
+    let mut minimiser_ref = false;
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         match c {
@@ -618,8 +733,37 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             c if c == b'N' as i32 => {
                 natural = false;
                 order = Order::QueryName { natural };
+                other = None;
             }
-            c if c == b'n' as i32 => order = Order::QueryName { natural },
+            c if c == b'n' as i32 => {
+                order = Order::QueryName { natural };
+                other = None;
+            }
+            c if c == b't' as i32 => {
+                let t0 = a.first().copied().unwrap_or(0);
+                sort_tag = Some([t0, if t0 != 0 { a.get(1).copied().unwrap_or(0) } else { 0 }]);
+            }
+            2 => {
+                order = Order::Coordinate;
+                other = Some("--template-coordinate");
+            }
+            c if c == b'M' as i32 => {
+                order = Order::Coordinate;
+                other = Some("-M");
+            }
+            c if c == b'I' as i32 => {
+                order = Order::Coordinate;
+                other = Some("-M");
+                minimiser_ref = true;
+            }
+            c if c == b'R' as i32 || c == b'H' as i32 => {}
+            c if c == b'K' as i32 || c == b'w' as i32 => {
+                if parse_int(&a).filter(|v| i32::try_from(*v).is_ok()).is_none() {
+                    eprintln!("{}", if c == b'K' as i32 { "Invalid kmer" } else { "Invalid window" });
+                    usage();
+                    return 1;
+                }
+            }
             c if c == b'm' as i32 => {
                 let (v, n) = strtol(&a, 0);
                 let mut m = v as usize;
@@ -675,6 +819,26 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 };
             }
             1001 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
+            // --input-fmt is declared with '-' in SAM_OPT_GLOBAL_OPTIONS: getopt_long returns '?' for it.
+            1000 => {
+                usage();
+                return 1;
+            }
+            1005 if crate::alnout::OutOpts::default().output_fmt_option(&a).is_err() => {
+                // hts_opt_add's checks ("Unknown option", a bad value) are those of the output options.
+                usage();
+                return 1;
+            }
+            1005 => match a.strip_prefix(b"reference=") {
+                Some(r) => reference = Some(String::from_utf8_lossy(r).into_owned()),
+                None => {
+                    eprintln!(
+                        "samtools sort: input format option \"{}\" not supported by this port",
+                        String::from_utf8_lossy(&a)
+                    );
+                    return 1;
+                }
+            },
             1002 => write_index = true,
             1003 => {
                 if !crate::hts::parse_verbosity(&a) {
@@ -694,8 +858,17 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             }
         }
     }
+    if minimiser_ref {
+        // build_minhash_index runs before anything else is checked.
+        eprintln!("samtools sort: option -I not supported by this port");
+        return 1;
+    }
     if let Order::QueryName { .. } = order {
         order = Order::QueryName { natural };
+    }
+    if let Some(tag) = sort_tag {
+        order = Order::Tag { tag, name: if let Order::QueryName { .. } = order { Some(natural) } else { None } };
+        other = None;
     }
     if p.operands.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         return crate::usage::print(&crate::usage::sort(), true, 0);
@@ -713,7 +886,11 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         write_index = false;
     }
     if max_mem < (1 << 20) {
-        eprintln!("[bam_sort] -m setting {max_mem} is less than the minimum required 1M");
+        complain_about_memory_setting(max_mem);
+        return 1;
+    }
+    if let Some(o) = other {
+        eprintln!("samtools sort: option {o} not supported by this port");
         return 1;
     }
     let fn_in = p.operands.first().map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_else(|| "-".into());
@@ -936,6 +1113,29 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     // The records are no longer needed; skip freeing them one by one.
     std::mem::forget(chunk);
     0
+}
+
+/// complain_about_memory_setting
+fn complain_about_memory_setting(mut max_mem: usize) {
+    let mut suffix = "";
+    const NINE_K: usize = 9 << 10;
+    if max_mem > NINE_K {
+        max_mem >>= 10;
+        suffix = "K";
+    }
+    if max_mem > NINE_K {
+        max_mem >>= 10;
+        suffix = "M";
+    }
+    eprint!(
+        "[bam_sort] -m setting ({max_mem}{suffix} bytes) is less than the minimum required (1M).\n\n\
+Trying to run with -m too small can lead to the creation of a very large number\n\
+of temporary files.  This may make sort fail due to it exceeding limits on the\n\
+number of files it can have open at the same time.\n\n\
+Please check your -m parameter.  It should be an integer followed by one of the\n\
+letters K (for kilobytes), M (megabytes) or G (gigabytes).  You should ensure it\n\
+is at least the minimum above, and much higher if you are sorting a large file.\n"
+    );
 }
 
 const MAX_TMP_FILES: usize = 64;
