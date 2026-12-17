@@ -122,6 +122,10 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   samtools reheader and cat -h read their header file with sam_open (format detection; CRAM, BGZF SAM; other text
   is a read failure) and tell an open failure ("fail to read") from a header read failure ("failed to read");
   reheader names argv[1] in the latter, the first option when there is one, as samtools does.
+- A BAM record whose tid or mtid is past the header's targets or below -1 fails as sam_read1_bam fails it
+  (`ReadErr::Range`, errno ERANGE): view adds ": Result too large" to its "error reading file" line, index to its
+  "failed to create index" line (with or without -@); flagstat, idxstats, collate, fixmate, markdup, sort and
+  bcftools mpileup print their own read-failure line without errno, as samtools does; quickcheck reads no records.
 - `%g` goes through the platform `snprintf`: macOS libc keeps a trailing zero after a round-half-even tie
   (`5.31240e+06`), and the oracle runs on it. On Linux this matches glibc-built samtools instead.
 - `=~` in `-e` uses the platform's POSIX `regcomp`/`regexec` (REG_EXTENDED | REG_NOSUB) via FFI, as htslib does:

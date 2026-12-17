@@ -358,6 +358,8 @@ pub enum ReadErr {
     Invalid,
     /// BGZF/IO error while reading (htslib also returns -2/-4 here).
     Io,
+    /// sam_read1_bam: tid or mtid past the header's targets or below -1 (-3, errno ERANGE).
+    Range,
 }
 
 #[inline]

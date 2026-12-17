@@ -368,7 +368,7 @@ pub fn open_bam_or_cram_fai(
 pub fn sam_read1(r: &mut Bgzf, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
     let ok = b.read(r)?;
     if ok && (b.tid >= h.n_targets() || b.tid < -1 || b.mtid >= h.n_targets() || b.mtid < -1) {
-        return Err(ReadErr::Invalid);
+        return Err(ReadErr::Range);
     }
     Ok(ok)
 }
@@ -850,8 +850,10 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                         }
                     }
                     Ok(false) => break,
-                    Err(_) => {
-                        eprintln!("samtools view: error reading file \"{fn_in}\"");
+                    Err(e) => {
+                        // print_error_errno: sam_read1_bam's ERANGE for a tid/mtid past the targets.
+                        let why = if matches!(e, ReadErr::Range) { ": Result too large" } else { "" };
+                        eprintln!("samtools view: error reading file \"{fn_in}\"{why}");
                         ret = 1;
                         break;
                     }

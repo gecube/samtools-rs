@@ -528,6 +528,7 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
                 -3 => eprintln!("samtools index: \"{f}\" is in a format that cannot be usefully indexed"),
                 -4 => eprintln!("samtools index: failed to create or write index"),
                 // errno left by hts_open: ENOENT on macOS, 0 on Linux (print_error_errno then adds nothing).
+                -8 => eprintln!("samtools index: failed to create index for \"{f}\": {}", crate::hts::strerror_text(34)),
                 -5 if cfg!(target_os = "macos") => eprintln!("samtools index: failed to create index for \"{f}\": No such file or directory"),
                 _ => eprintln!("samtools index: failed to create index for \"{f}\""),
             }
@@ -698,6 +699,7 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
         match rd.read(&h, &mut b) {
             Ok(true) => {}
             Ok(false) => break,
+            Err(crate::bam::ReadErr::Range) => return -8,
             Err(_) => return fail,
         }
         last_tell = tell(&mut rd);
