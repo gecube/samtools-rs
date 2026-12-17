@@ -87,6 +87,20 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   (`CramReader::open`, `hts::log_hopen_failure`). A wrong magic number (a version byte htslib does not take for
   CRAM, an unknown binary format) stays "Exec format error", as in samtools, which sets that errno itself.
 
+## Deliberate differences from minibwa r429
+
+Where the port's minibwa prints what r429 does not, on purpose. hts-conformance holds the port to r429's output with
+these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIES.md row 25).
+
+- `minibwa map`'s usage (without operands on stderr, exit 1; `--help` on stdout, exit 0) is r429's byte for byte,
+  then a section of its own after r429's last line (`--help`), so that the port's speed and memory options can be
+  found: `--mem`, `--profile`, `--kcache`, `--read-ahead`, `--fmt-chunk`, `--inflight` and `--out-buf`, one line
+  each, with what it changes and the value in effect (the defaults are `--mem=2`'s; options given before `--help`
+  show, as r429's own do), and that the SAM is the same at every setting (`mapmain.rs` `usage_map`, see Decisions,
+  minibwa, memory settings). `minibwa` alone, `minibwa --help` and `map -h` (not an option of r429's map) are r429's.
+  hts-conformance appends the same lines to the oracle's usage (`expect_mb_map_usage`); a change to them is a change
+  there too.
+
 ## Decisions
 - bcftools is the same program: Cargo.toml builds `src/main.rs` twice, as `samtools` and as `bcftools`, and
   `main()` dispatches on the basename of argv[0] (the harness and a shell call it by that name). A library crate with
@@ -380,7 +394,7 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   allocator is used: in a `sample` profile of `map -t 8` on a 200 Mb genome, malloc and free took about 1% of the
   samples, too little to pay for a new crate (mimalloc).
 - Memory settings (opt.rs `MemOpt`; port-only `map` options, matched only when spelled out so that the C's
-  abbreviations such as `--k` for `--kalloc` keep their meaning, and left out of the C's usage text): `--kcache`
+  abbreviations such as `--k` for `--kalloc` keep their meaning, and listed after the C's usage text): `--kcache`
   (k-mer interval cache length, 0 to 12; 4^k intervals of 32 bytes: 10 is r429's 32 MB, 11 apple-speed's 128 MB, 12
   512 MB; independent of the genome's size), `--inflight` (batches in memory, 1 to 3; the C has 3 from `-t 3` on),
   `--fmt-chunk` (fragments per SAM chunk formatted on the mapping threads and streamed to the writer, which puts

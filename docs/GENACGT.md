@@ -172,6 +172,9 @@ less on a human genome is not known yet: it has not been measured where the time
 
 None of these changes the SAM: every level, profile and value gives r429's output byte for byte (checked on the
 synthetic sets and hts-conformance slice 7). They trade memory for wall time.
+The options are `--mem=0..3`, `--profile=small|medium|large|max|auto`, and `--kcache`, `--read-ahead`,
+`--fmt-chunk`, `--inflight` and `--out-buf` (`minibwa map --help` lists them, last); `scripts/minibwa-tune.zsh`
+(below) measures them on your own index and reads.
 
 `--mem=0..3` sets everything at once (default 2):
 
@@ -186,8 +189,8 @@ synthetic sets and hts-conformance slice 7). They trade memory for wall time.
 (1M pairs: NOTES.md. At `-t 1` only `--kcache` matters; the 34 s of `--mem=3` there is the shared machine.)
 
 Each setting has its own option, which overrides `--mem` (and `--mem` overrides `--profile`). Spell them out in full:
-they are the port's own, and minibwa's abbreviations of its own long options keep their meaning. None of them is in
-`minibwa map`'s usage text, which stays the C's. One at a time around the default, 5M pairs, 3 runs each (load 31 to
+they are the port's own, and minibwa's abbreviations of its own long options keep their meaning. `minibwa map --help`
+lists them after r429's own lines, with their defaults. One at a time around the default, 5M pairs, 3 runs each (load 31 to
 42, so differences under about 5% are noise):
 
 | option | values (default) | memory | what it buys | `-t 8` | `-t 12` |

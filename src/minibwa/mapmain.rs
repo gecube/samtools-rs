@@ -625,13 +625,61 @@ fn long_options() -> Vec<LongOpt> {
     v.iter().map(|&(name, has_arg, val)| LongOpt { name, has_arg, val }).collect()
 }
 
-fn fmt_g(x: f32) -> String {
-    // %g of the C's defaults (0.5, 0.8): no exponent, trailing zeros dropped
-    let s = format!("{}", x as f64);
-    s
+/// printf's %g: 6 significant digits, trailing zeros dropped (the C passes floats promoted to double, so 0.8f prints
+/// as 0.8, not 0.800000011920929).
+fn fmt_g(x: f64) -> String {
+    if x == 0.0 || !x.is_finite() {
+        return format!("{x}");
+    }
+    let e: i32 = format!("{x:.5e}").split('e').nth(1).unwrap().parse().unwrap(); // the exponent after rounding
+    let trim = |t: String| if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t };
+    if (-4..6).contains(&e) {
+        trim(format!("{:.*}", (5 - e) as usize, x))
+    } else {
+        let m = format!("{x:.5e}");
+        let (mant, _) = m.split_once('e').unwrap();
+        format!("{}e{}{:02}", trim(mant.to_string()), if e < 0 { '-' } else { '+' }, e.abs())
+    }
 }
 
-fn usage_map(to_stdout: bool, o: &Opt) -> i32 {
+/// A byte count for the usage text: in MiB or KiB when it is a whole number of them (the options themselves take
+/// minibwa's decimal k/m/g).
+fn fmt_bytes(n: usize) -> String {
+    if n > 0 && n.is_multiple_of(1 << 20) {
+        format!("{}MiB", n >> 20)
+    } else if n > 0 && n.is_multiple_of(1 << 10) {
+        format!("{}KiB", n >> 10)
+    } else {
+        n.to_string()
+    }
+}
+
+/// The memory settings in effect: a knob over --mem over --profile over the default level.
+fn mem_settings(level: Option<i32>, profile: Option<usize>, knobs: &MemKnobs) -> MemOpt {
+    let mut m = match (level, profile) {
+        (Some(l), _) => MemOpt::level(l),
+        (None, Some(p)) => PROFILES[p].3,
+        (None, None) => MemOpt::level(MEM_DEFAULT),
+    };
+    m.kcache = knobs.kcache.unwrap_or(m.kcache);
+    m.inflight = knobs.inflight.unwrap_or(m.inflight);
+    m.fmt_chunk = knobs.fmt_chunk.unwrap_or(m.fmt_chunk);
+    m.read_ahead = knobs.read_ahead.unwrap_or(m.read_ahead);
+    m.out_buf = knobs.out_buf.unwrap_or(m.out_buf);
+    m
+}
+
+/// The memory options given on the command line, each overriding --mem and --profile.
+#[derive(Default)]
+struct MemKnobs {
+    kcache: Option<u32>,
+    inflight: Option<usize>,
+    fmt_chunk: Option<usize>,
+    read_ahead: Option<usize>,
+    out_buf: Option<usize>,
+}
+
+fn usage_map(to_stdout: bool, o: &Opt, level: Option<i32>, profile: Option<usize>, m: &MemOpt) -> i32 {
     let mut s = String::new();
     s += "Usage: minibwa map [options] <in.idx> <in.fastq>\n";
     s += "Options:\n";
@@ -650,7 +698,7 @@ fn usage_map(to_stdout: bool, o: &Opt) -> i32 {
     s += &format!("    -w NUM           bandwidth [{}]\n", o.bw);
     s += &format!("    -W NUM           long bandwidth (for long reads or the adaptive mode) [{}]\n", o.bw_long);
     s += &format!("    -m INT           min chaining score [{}]\n", o.min_chain_score);
-    s += &format!("    -p FLOAT         min secondary-to-primary score ratio [{}]\n", fmt_g(o.pri_ratio));
+    s += &format!("    -p FLOAT         min secondary-to-primary score ratio [{}]\n", fmt_g(o.pri_ratio as f64));
     s += &format!("    -N INT           retain at most INT secondary alignments [{}]\n", o.best_n);
     s += "    --chain-only     perform chaining only without base alignment; force -fP\n";
     s += "    -x STR           preset (sr, lr or adap for mixed short/long reads) [adap]\n";
@@ -669,8 +717,8 @@ fn usage_map(to_stdout: bool, o: &Opt) -> i32 {
     s += "    -o FILE          output file name [stdout]\n";
     s += "    -u               don't output unmapped reads\n";
     s += "    --outn=NUM       output up to {NUM,-N} secondary alignments [0]\n";
-    s += &format!("    --outs=FLOAT     output a secondary hit if score at least FLOAT*bestScore [{}]\n", fmt_g(o.out_s));
-    s += &format!("    --xa=NUM         if <=NUM hits with score >{}% of the best hit, output them to XA [{}]\n", fmt_g((o.out_s as f64 * 100.0) as f32), o.xa_max);
+    s += &format!("    --outs=FLOAT     output a secondary hit if score at least FLOAT*bestScore [{}]\n", fmt_g(o.out_s as f64));
+    s += &format!("    --xa=NUM         if <=NUM hits with score >{}% of the best hit, output them to XA [{}]\n", fmt_g(o.out_s as f64 * 100.0), o.xa_max);
     s += "    -y               copy FASTA/Q comments to output\n";
     s += "    -Y               use soft clipping for supplementary alignments\n";
     s += "    -H STR           if STR starts with @, insert to header; or insert lines in file STR []\n";
@@ -679,6 +727,16 @@ fn usage_map(to_stdout: bool, o: &Opt) -> i32 {
     s += "    --mmap[=lite]    load the index via memory mapped files (slower mapping) []\n";
     s += "    --version        print version number\n";
     s += "    --help           print this help message\n";
+    // not in minibwa r429: the port's own settings (opt.rs MemOpt), each in one line (NOTES.md, deliberate differences)
+    s += "  Speed and memory (this port only; the SAM is the same at every setting):\n";
+    s += &format!("    --mem=INT        set all below, 0 (least memory) to 3; overrides --profile [{}]\n", level.unwrap_or(MEM_DEFAULT));
+    s += &format!("    --profile=STR    settings for a class of Mac: small, medium, large, max or auto [{}]\n", profile.map_or("", |p| PROFILES[p].0));
+    s += &format!("    --kcache=INT     cache the SA intervals of INT-mers (4^INT*32 bytes), 0 to 12 [{}]\n", m.kcache);
+    s += &format!("    --read-ahead=NUM bytes per read file decompressed ahead on threads; 0: as r429 [{}]\n", fmt_bytes(m.read_ahead));
+    s += &format!("    --fmt-chunk=INT  fragments per SAM chunk formatted while mapping; 0: as r429 [{}]\n", m.fmt_chunk);
+    s += &format!("    --inflight=INT   batches in memory at once, 1 to 3 [{}]\n", m.inflight);
+    s += &format!("    --out-buf=NUM    bytes of SAM gathered before each write [{}]\n", fmt_bytes(m.out_buf));
+    s += "    (spelled out in full; each of the last five overrides --mem and --profile)\n";
     if to_stdout {
         print!("{s}");
         0
@@ -767,7 +825,7 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
     let mut rg_line: Option<Vec<u8>> = None;
     let mut hdr_ins: Vec<u8> = Vec::new();
     let (mut mem_level, mut profile): (Option<i32>, Option<usize>) = (None, None);
-    let (mut k_kcache, mut k_inflight, mut k_fmt, mut k_ahead, mut k_outbuf) = (None, None, None, None, None);
+    let mut knobs = MemKnobs::default();
     loop {
         let c = ketopt(&mut o, &mut argv, true, OPT_STR, &lo);
         if c < 0 {
@@ -842,13 +900,13 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
                         Some(k) => profile = Some(k),
                         None => return bad("--profile takes auto, small, medium, large or max"),
                     },
-                    703 if (0..=12).contains(&n) => k_kcache = Some(n as u32),
+                    703 if (0..=12).contains(&n) => knobs.kcache = Some(n as u32),
                     703 => return bad("--kcache takes 0 (no cache) to 12"),
-                    704 if (1..=3).contains(&n) => k_inflight = Some(n as usize),
+                    704 if (1..=3).contains(&n) => knobs.inflight = Some(n as usize),
                     704 => return bad("--inflight takes 1 to 3"),
-                    705 if n >= 0 => k_fmt = Some(n as usize),
-                    706 if n >= 0 => k_ahead = Some(n as usize),
-                    707 if n > 0 => k_outbuf = Some(n as usize),
+                    705 if n >= 0 => knobs.fmt_chunk = Some(n as usize),
+                    706 if n >= 0 => knobs.read_ahead = Some(n as usize),
+                    707 if n > 0 => knobs.out_buf = Some(n as usize),
                     _ => return bad("bad value for a memory setting"),
                 }
             }
@@ -895,7 +953,7 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
                 println!("{}", crate::version());
                 std::process::exit(0);
             }
-            (902, _) => return usage_map(true, &mo),
+            (902, _) => return usage_map(true, &mo, mem_level, profile, &mem_settings(mem_level, profile, &knobs)),
             _ => {}
         }
     }
@@ -903,24 +961,14 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
         mo.flag |= F_NO_PAIRING | F_PAF;
     }
     if argv.len() - o.ind < 2 {
-        return usage_map(false, &mo);
+        return usage_map(false, &mo, mem_level, profile, &mem_settings(mem_level, profile, &knobs));
     }
-    // a knob over --mem over --profile over the default level
-    let mut mem = match (mem_level, profile) {
-        (Some(l), _) => MemOpt::level(l),
-        (None, Some(p)) => PROFILES[p].3,
-        (None, None) => MemOpt::level(MEM_DEFAULT),
-    };
+    let mem = mem_settings(mem_level, profile, &knobs);
     if crate::VERBOSE >= 4 {
         if let Some(p) = profile {
             eprintln!("[M::main_map] profile {}", PROFILES[p].0);
         }
     }
-    mem.kcache = k_kcache.unwrap_or(mem.kcache);
-    mem.inflight = k_inflight.unwrap_or(mem.inflight);
-    mem.fmt_chunk = k_fmt.unwrap_or(mem.fmt_chunk);
-    mem.read_ahead = k_ahead.unwrap_or(mem.read_ahead);
-    mem.out_buf = k_outbuf.unwrap_or(mem.out_buf);
     let idx = match idx_load(&argv[o.ind], mem.kcache) {
         Some(x) => x,
         None => {
@@ -942,4 +990,33 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
     let files: Vec<Vec<u8>> = argv[o.ind + 1..].to_vec();
     map_file(&mo, &mem, &idx, &files, &hdr, fn_out.as_deref(), &rg_id);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt_g_is_printf_g() {
+        assert_eq!(fmt_g(0.8f32 as f64), "0.8");
+        assert_eq!(fmt_g(0.5f32 as f64), "0.5");
+        assert_eq!(fmt_g(0.8f32 as f64 * 100.0), "80");
+        assert_eq!(fmt_g(0.0), "0");
+        assert_eq!(fmt_g(1e-5), "1e-05");
+        assert_eq!(fmt_g(123456789.0), "1.23457e+08");
+        assert_eq!(fmt_g(999999.5), "1e+06");
+        assert_eq!(fmt_g(0.0001234), "0.0001234");
+    }
+
+    #[test]
+    fn mem_settings_precedence() {
+        let k = MemKnobs { kcache: Some(9), ..Default::default() };
+        let m = mem_settings(Some(0), Some(PROFILES.len() - 1), &k);
+        assert_eq!(m, MemOpt { kcache: 9, ..MemOpt::level(0) });
+        assert_eq!(mem_settings(None, Some(0), &MemKnobs::default()), PROFILES[0].3);
+        assert_eq!(mem_settings(None, None, &MemKnobs::default()), MemOpt::level(MEM_DEFAULT));
+        assert_eq!(fmt_bytes(8 << 20), "8MiB");
+        assert_eq!(fmt_bytes(0), "0");
+        assert_eq!(fmt_bytes(1000), "1000");
+    }
 }
