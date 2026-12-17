@@ -320,10 +320,17 @@ impl Block {
                 }
                 let mut out = vec![0u8; us];
                 let mut d = libdeflater::Decompressor::new();
+                // zlib_mem_inflate (the libdeflate build): libdeflate_gzip_decompress's result code in the message;
+                // a stream that inflates to another size than the block says fails in cram_uncompress_block, silently.
                 match d.gzip_decompress(&self.data, &mut out) {
                     Ok(n) if n == us => out,
-                    _ => {
-                        hts_err!("[E::zlib_mem_inflate] Inflate operation failed");
+                    Ok(_) => return Err(()),
+                    Err(e) => {
+                        let code = match e {
+                            libdeflater::DecompressionError::BadData => 1,
+                            libdeflater::DecompressionError::InsufficientSpace => 3,
+                        };
+                        hts_err!("[E::zlib_mem_inflate] Inflate operation failed: {code}");
                         return Err(());
                     }
                 }
