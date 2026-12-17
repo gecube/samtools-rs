@@ -281,6 +281,28 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   10M-read CRAM decode at 1.33 GB/s against 0.81 with the scalar code.
 - Single-thread work besides: the name tokeniser no longer allocates per name, MD5 has its 64 steps written out,
   `cram_to_bam` writes in place.
+- CRAM 3.0's rANS 4x8 (rANS_static.c) is decoded with the C's layout and steps: per context a byte per slot and a
+  (start, freq) per symbol (the port had a 6-byte slot per entry, 24 KB a context against 4 KB, behind a
+  map-then-Vec lookup and a byte loop for the renormalisation), the tables kept per thread with the rows the last
+  block wrote cleared, the renormalisation at most two bytes per state, unchecked while 8 input bytes remain, as
+  RansDecRenorm2/RansDecRenormSafe, and the C's quirks kept (the 4095-total fill goes to the unmapped context's
+  row, the first step reads start and frequency from row 0, the order-0 tail is each state's next symbol with no
+  step). The decoder's searches for a stop byte, a NUL or an N in the reference go through libc's memchr
+  (`cram::find_byte`), as htslib's do; an iterator's `position` went byte by byte.
+  `view -u -T ref.fa x.cram chr2 | flagstat -` on the 10M-read corpus as CRAM 3.1 and 3.0 (chr2: 2.65M reads; Apple
+  M-series, shared machine at load 16-20, C, the port before and after interleaved, medians of 5; pipe wall s / view
+  CPU s / view peak RSS MB). The time is view's: flagstat runs on another core (on a 6M-read uncompressed BAM from a
+  pipe 0.46 s CPU against 0.35, its reads and copies through noodles' reader). Before, a 3.0 CRAM's view spent half
+  as much again as the C in the rANS 4x8 order-1 decoder (1487 samples against 1024).
+
+  | input | samtools 1.25 | port before | port |
+  |---|---|---|---|
+  | 3.1, no -@ | 1.75 / 1.58 / 33 | 1.75 / 1.58 / 66 | 1.70 / 1.47 / 67 |
+  | 3.1, -@ 4 | 0.43 / 1.75 / 182 | 0.38 / 1.80 / 167 | 0.35 / 1.69 / 171 |
+  | 3.0, no -@ | 1.72 / 1.65 / 25 | 2.04 / 1.87 / 67 | 1.82 / 1.64 / 66 |
+  | 3.0, -@ 4 | 0.48 / 1.96 / 177 | 0.45 / 2.09 / 154 | 0.39 / 1.85 / 163 |
+
+  The RSS left over without -@ is the whole chr2 (40 MB) the port loads where htslib loads each slice's span.
 - CRAM 1.x and 4.0 and LZMA blocks are refused (the oracle is built without lzma too).
 - Speed on a 10M-read CRAM 3.1 (155 MB, 151 bp pairs, 50 Mb chr1; Apple M4 Pro, macOS, the C and the port run
   alternately, medians of 3; wall s / CPU s / peak RSS MB):

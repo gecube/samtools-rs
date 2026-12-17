@@ -1429,7 +1429,7 @@ impl Slice {
                             let rk = ref_pos - ref_start + 1;
                             if decode_md || decode_nm {
                                 let rs = refv.as_ref().unwrap().slice(rk, frag);
-                                if rs.contains(&b'N') {
+                                if super::find_byte(rs, b'N').is_some() {
                                     for i in 0..frag {
                                         if rv(rk + i) == b'N' {
                                             add_md_char!(b'N');
@@ -1772,7 +1772,7 @@ impl Slice {
                             let j = ref_pos - ref_start + 1;
                             if decode_md || decode_nm {
                                 let rs = refv.as_ref().unwrap().slice(j, remainder);
-                                match rs.iter().position(|&c| c == b'N') {
+                                match super::find_byte(rs, b'N') {
                                     None => md_dist += remainder as i32,
                                     Some(npos) => {
                                         md_dist += npos as i32;
@@ -2179,7 +2179,7 @@ impl Slice {
         {
             let d = &mut out[base..];
             // strncpy: a NUL inside the name pads the rest with NULs (they are zero already)
-            let z = name.iter().position(|&c| c == 0).unwrap_or(l_qname);
+            let z = super::find_byte(name, 0).unwrap_or(l_qname);
             d[..z].copy_from_slice(&name[..z]);
             let mut o = l_qname + nuls;
             for &c in cig {

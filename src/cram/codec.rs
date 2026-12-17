@@ -689,7 +689,7 @@ impl Codec {
                 // The name tokeniser's decoder ends names with NUL whatever stop byte was asked for.
                 let stop = if b.orig_method == TOK3 { 0 } else { *stop };
                 let st = b.idx;
-                let e = b.data[st..us].iter().position(|&c| c == stop).map_or(us, |k| st + k);
+                let e = super::find_byte(&b.data[st..us], stop).map_or(us, |k| st + k);
                 out.extend_from_slice(&b.data[st..e]);
                 b.idx = e + 1;
                 Ok((e - st) as i32)

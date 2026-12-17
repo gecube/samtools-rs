@@ -141,7 +141,7 @@ fn decode_name(ctx: &mut Ctx, out: &mut Vec<u8>, name_len: usize, cur: &mut [Tok
             return Err(());
         }
         let pn = ctx.lc[pnum].name;
-        let plen = out[pn..].iter().position(|&c| c == 0).unwrap_or(out.len() - pn);
+        let plen = super::find_byte(&out[pn..], 0).unwrap_or(out.len() - pn);
         if plen + 1 >= name_len {
             return Err(());
         }

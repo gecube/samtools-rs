@@ -40,6 +40,22 @@ use crate::tpool::Pool;
 use io::{Block, COMPRESSION_HEADER, Container, Input, ReadCont, read_container};
 use slice::{CompHdr, ContInfo, Ctx, Packed, Slice};
 
+unsafe extern "C" {
+    fn memchr(s: *const std::ffi::c_void, c: std::ffi::c_int, n: usize) -> *mut std::ffi::c_void;
+}
+
+/// The first `c` in `s`, through the C library's memchr as htslib finds it (the decoder's searches for a stop byte,
+/// a NUL or an N in the reference; an iterator's `position` went byte by byte and showed in profiles).
+#[inline]
+pub fn find_byte(s: &[u8], c: u8) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    // SAFETY: memchr reads at most s.len() bytes of s.
+    let p = unsafe { memchr(s.as_ptr().cast(), c as std::ffi::c_int, s.len()) };
+    if p.is_null() { None } else { Some(p as usize - s.as_ptr() as usize) }
+}
+
 pub use slice::{ALL_FIELDS, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_QUAL, SAM_RNAME, SAM_RNEXT, SAM_SEQ};
 
 /// cram_range: refid -2 none, -1 unmapped.

@@ -142,14 +142,6 @@ fn read_tab_4x8(b: &[u8], end: usize, mut cp: usize, slots: &mut [Slot], o1: boo
     Some(cp)
 }
 
-#[inline]
-fn renorm8(x: &mut u32, b: &[u8], p: &mut usize) {
-    while *x < RANS_BYTE_L && *p < b.len() {
-        *x = (*x << 8) | b[*p] as u32;
-        *p += 1;
-    }
-}
-
 /// rans_uncompress (rANS_static.c): the 9-byte header (order, compressed and uncompressed sizes) and the order-0
 /// or order-1 4-way interleaved byte-renormalised decoder.
 pub fn rans4x8_decode(inp: &[u8]) -> Option<Vec<u8>> {
@@ -163,8 +155,6 @@ pub fn rans4x8_decode(inp: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let end = inp.len();
-    let mut out = vec![0u8; out_sz];
-    let mask = TOTFREQ - 1;
     if order == 0 {
         if inp.len() < 26 {
             return None;
@@ -182,24 +172,104 @@ pub fn rans4x8_decode(inp: &[u8]) -> Option<Vec<u8>> {
                 return None;
             }
         }
-        for (i, o) in out.iter_mut().enumerate() {
-            let z = i & 3;
-            let m = r[z] & mask;
-            let s = slots[m as usize];
-            *o = s.sym;
-            r[z] = s.freq as u32 * (r[z] >> TF_SHIFT) + m - s.start as u32;
-            renorm8(&mut r[z], inp, &mut cp);
+        // rans_uncompress_O0's loop: four steps, then the four renormalisations (two bytes at most each, unchecked
+        // while 8 bytes remain); the last out_sz % 4 bytes are each state's next symbol, with no step after it.
+        let mask = TOTFREQ - 1;
+        let mut out = vec![0u8; out_sz];
+        let fast_end = end - 8;
+        let mut quads = out.chunks_exact_mut(4);
+        for q in &mut quads {
+            for z in 0..4 {
+                let m = r[z] & mask;
+                let s = slots[m as usize];
+                q[z] = s.sym;
+                r[z] = (s.freq as u32).wrapping_mul(r[z] >> TF_SHIFT).wrapping_add(m).wrapping_sub(s.start as u32);
+            }
+            if cp < fast_end {
+                for z in &mut r {
+                    renorm8_fast(z, inp, &mut cp);
+                }
+            } else {
+                for z in &mut r {
+                    renorm8_safe(z, inp, &mut cp);
+                }
+            }
+        }
+        for (z, o) in quads.into_remainder().iter_mut().enumerate() {
+            *o = slots[(r[z] & mask) as usize].sym;
         }
         return Some(out);
     }
     if order != 1 || inp.len() < 27 {
         return None;
     }
-    // Order 1: a table per context. Contexts are numbered in their order of appearance (the C's map[]); a symbol
-    // with no table of its own falls back to the first one.
+    O1_4X8.with(|t| o1_4x8(inp, out_sz, &mut t.borrow_mut()))
+}
+
+/// rans_uncompress_O1's tables, laid out as the C's: per context row, a symbol per slot (D[].R) and each symbol's
+/// start and frequency (syms[][], start | freq << 16). Rows are numbered in their order of appearance (map[]).
+/// The C callocs them per call; here they are kept per thread and the rows the last call wrote are cleared.
+struct O1x8 {
+    r: Box<[[u8; 4096]; 256]>,
+    s: Box<[[u32; 256]; 256]>,
+    dirty_r: [bool; 256],
+    dirty_s: [bool; 256],
+}
+
+thread_local! {
+    static O1_4X8: std::cell::RefCell<O1x8> = std::cell::RefCell::new(O1x8 {
+        r: vec![[0u8; 4096]; 256].into_boxed_slice().try_into().unwrap(),
+        s: vec![[0u32; 256]; 256].into_boxed_slice().try_into().unwrap(),
+        dirty_r: [false; 256],
+        dirty_s: [false; 256],
+    });
+}
+
+/// RansDecRenorm: at most two bytes, for when they are known to be there.
+#[inline(always)]
+fn renorm8_fast(x: &mut u32, b: &[u8], p: &mut usize) {
+    if *x < RANS_BYTE_L {
+        *x = (*x << 8) | b[*p] as u32;
+        *p += 1;
+        if *x < RANS_BYTE_L {
+            *x = (*x << 8) | b[*p] as u32;
+            *p += 1;
+        }
+    }
+}
+
+/// RansDecRenormSafe: at most two bytes, none past the end.
+#[inline(always)]
+fn renorm8_safe(x: &mut u32, b: &[u8], p: &mut usize) {
+    if *x >= RANS_BYTE_L || *p >= b.len() {
+        return;
+    }
+    *x = (*x << 8) | b[*p] as u32;
+    *p += 1;
+    if *x < RANS_BYTE_L && *p < b.len() {
+        *x = (*x << 8) | b[*p] as u32;
+        *p += 1;
+    }
+}
+
+/// rans_uncompress_O1 (rANS_static.c) after its order check, step for step: the tables of each context in a row of
+/// their own (a context without a table, or a slot past a 4095 total, reads the zeroed row, symbol 0 with start
+/// and frequency 0), the 4095-total fill written to the row of the unmapped context number, as the C does, the
+/// first step's start and frequency read from row 0 and the remainder from the last state's context.
+fn o1_4x8(inp: &[u8], out_sz: usize, t: &mut O1x8) -> Option<Vec<u8>> {
+    for i in 0..256 {
+        if t.dirty_r[i] {
+            t.r[i].fill(0);
+            t.dirty_r[i] = false;
+        }
+        if t.dirty_s[i] {
+            t.s[i].fill(0);
+            t.dirty_s[i] = false;
+        }
+    }
+    let end = inp.len();
     let mut map = [-1i16; 256];
     let mut nmap = 0i16;
-    let mut tabs: Vec<Vec<Slot>> = Vec::new();
     let mut rle_i = 0u32;
     let mut cp = 9usize;
     let mut i = inp[cp] as u32;
@@ -210,66 +280,62 @@ pub fn rans4x8_decode(inp: &[u8]) -> Option<Vec<u8>> {
             nmap += 1;
         }
         let mi = map[i as usize] as usize;
-        // map[j] for each symbol j is also assigned in table order by the C; mirror it.
-        let mut slots = vec![Slot::default(); TOTFREQ as usize];
-        {
-            let mut rle_j = 0u32;
-            let mut x: u32 = 0;
-            let mut j = inp[cp] as u32;
-            cp += 1;
-            loop {
-                if map[j as usize] == -1 {
-                    map[j as usize] = nmap;
-                    nmap += 1;
-                }
-                if cp + 16 > end {
-                    return None;
-                }
-                let mut f = inp[cp] as u32;
-                cp += 1;
-                if f >= 128 {
-                    f = ((f & 127) << 8) | inp[cp] as u32;
-                    cp += 1;
-                }
-                if f == 0 {
-                    f = TOTFREQ;
-                }
-                if x + f > TOTFREQ {
-                    return None;
-                }
-                for y in 0..f {
-                    slots[(x + y) as usize] = Slot { sym: j as u8, freq: f as u16, start: x as u16 };
-                }
-                x += f;
-                if rle_j == 0 && j + 1 == inp[cp] as u32 {
-                    j = inp[cp] as u32;
-                    rle_j = inp[cp + 1] as u32;
-                    cp += 2;
-                } else if rle_j > 0 {
-                    rle_j -= 1;
-                    j += 1;
-                    if j > 255 {
-                        return None;
-                    }
-                } else {
-                    j = inp[cp] as u32;
-                    cp += 1;
-                }
-                if j == 0 {
-                    break;
-                }
+        let mut rle_j = 0u32;
+        let mut x: u32 = 0;
+        let mut j = inp[cp] as u32;
+        cp += 1;
+        loop {
+            if map[j as usize] == -1 {
+                map[j as usize] = nmap;
+                nmap += 1;
             }
-            if x < TOTFREQ - 1 || x > TOTFREQ {
+            if cp + 16 > end {
                 return None;
             }
-            if x < TOTFREQ {
-                slots[x as usize] = slots[x as usize - 1];
+            let mut f = inp[cp] as u32;
+            cp += 1;
+            if f >= 128 {
+                f = ((f & 127) << 8) | inp[cp] as u32;
+                cp += 1;
+            }
+            if f == 0 {
+                f = TOTFREQ;
+            }
+            t.s[mi][j as usize] = x | f << 16;
+            t.dirty_s[mi] = true;
+            if x + f > TOTFREQ {
+                return None;
+            }
+            t.r[mi][x as usize..(x + f) as usize].fill(j as u8);
+            t.dirty_r[mi] = true;
+            x += f;
+            if rle_j == 0 && j + 1 == inp[cp] as u32 {
+                j = inp[cp] as u32;
+                rle_j = inp[cp + 1] as u32;
+                cp += 2;
+            } else if rle_j > 0 {
+                rle_j -= 1;
+                j += 1;
+                if j > 255 {
+                    return None;
+                }
+            } else {
+                j = inp[cp] as u32;
+                cp += 1;
+            }
+            if j == 0 {
+                break;
             }
         }
-        if tabs.len() <= mi {
-            tabs.resize_with(mi + 1, Vec::new);
+        if x < TOTFREQ - 1 || x > TOTFREQ {
+            return None;
         }
-        tabs[mi] = slots;
+        if x < TOTFREQ {
+            // "historically we fill 4095": into the row of context i itself, not its mapped one.
+            let row = &mut t.r[i as usize];
+            row[x as usize] = row[x as usize - 1];
+            t.dirty_r[i as usize] = true;
+        }
         if rle_i == 0 && i + 1 == inp[cp] as u32 {
             i = inp[cp] as u32;
             rle_i = inp[cp + 1] as u32;
@@ -288,13 +354,10 @@ pub fn rans4x8_decode(inp: &[u8]) -> Option<Vec<u8>> {
             break;
         }
     }
-    for m in map.iter_mut() {
-        if *m == -1 {
-            *m = 0;
-        }
+    let mut mp = [0u8; 256];
+    for (d, &m) in mp.iter_mut().zip(map.iter()) {
+        *d = m.max(0) as u8;
     }
-    // Contexts that were only seen as symbols have no table: an all-zero one, as the C's calloc'd D[] and syms[].
-    let empty = vec![Slot::default(); TOTFREQ as usize];
     if cp + 16 > end {
         return None;
     }
@@ -306,39 +369,55 @@ pub fn rans4x8_decode(inp: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
     }
+    let mask = TOTFREQ - 1;
+    let (tr, ts) = (&*t.r, &*t.s);
     let isz4 = out_sz >> 2;
-    let mut l = [0u8; 4];
-    let tab = |c: u8| -> &Vec<Slot> {
-        let k = map[c as usize] as usize;
-        match tabs.get(k) {
-            Some(t) if !t.is_empty() => t,
-            _ => &empty,
-        }
-    };
+    let mut out = vec![0u8; out_sz];
+    let (o0, rest) = out.split_at_mut(isz4);
+    let (o1, rest) = rest.split_at_mut(isz4);
+    let (o2, rest) = rest.split_at_mut(isz4);
+    let (o3, tail) = rest.split_at_mut(isz4);
+    let mut l = [0usize; 4];
+    let first = mp[0] as usize;
+    let mut cc = [0u8; 4];
+    for z in 0..4 {
+        cc[z] = tr[first][(r[z] & mask) as usize];
+    }
+    let fast_end = end - 8;
     for k in 0..isz4 {
+        o0[k] = cc[0];
+        o1[k] = cc[1];
+        o2[k] = cc[2];
+        o3[k] = cc[3];
         for z in 0..4 {
-            let t = tab(l[z]);
-            let m = r[z] & mask;
-            let s = t[m as usize];
-            out[z * isz4 + k] = s.sym;
-            r[z] = s.freq as u32 * (r[z] >> TF_SHIFT) + m - s.start as u32;
-            l[z] = s.sym;
+            let v = ts[l[z]][cc[z] as usize];
+            r[z] = (v >> 16).wrapping_mul(r[z] >> TF_SHIFT).wrapping_add(r[z] & mask).wrapping_sub(v & 0xffff);
         }
-        for z in r.iter_mut() {
-            renorm8(z, inp, &mut cp);
+        if cp < fast_end {
+            for z in 0..4 {
+                renorm8_fast(&mut r[z], inp, &mut cp);
+            }
+        } else {
+            for z in 0..4 {
+                renorm8_safe(&mut r[z], inp, &mut cp);
+            }
+        }
+        for z in 0..4 {
+            l[z] = mp[cc[z] as usize] as usize;
+            cc[z] = tr[l[z]][(r[z] & mask) as usize];
         }
     }
-    for o in out.iter_mut().skip(4 * isz4) {
-        let t = tab(l[3]);
-        let m = r[3] & mask;
-        let s = t[m as usize];
-        *o = s.sym;
-        r[3] = s.freq as u32 * (r[3] >> TF_SHIFT) + m - s.start as u32;
-        renorm8(&mut r[3], inp, &mut cp);
-        l[3] = s.sym;
+    for o in tail.iter_mut() {
+        let c = tr[l[3]][(r[3] & mask) as usize];
+        *o = c;
+        let v = ts[l[3]][c as usize];
+        r[3] = (v >> 16).wrapping_mul(r[3] >> TF_SHIFT).wrapping_add(r[3] & mask).wrapping_sub(v & 0xffff);
+        renorm8_safe(&mut r[3], inp, &mut cp);
+        l[3] = mp[c as usize] as usize;
     }
     Some(out)
 }
+
 
 // ------------------------------------------------------------------------------------------ rANS Nx16 (CRAM 3.1)
 
