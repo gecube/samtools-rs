@@ -103,6 +103,23 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   still decompressed on the `-@` threads, a damaged block reported as htslib's single-threaded reader reports it
   (a BGZF SAM cut inside a block gives bgzf_read_block's lines, as without threads). hts-conformance runs the
   oracle without its thread options for the cases it marks "expect serial SAM" (KNOWN_DISCREPANCIES.md row 27).
+- CRAM read with `-@`/`--threads` (decoding threads) and cut short inside the file, by any command: the port returns
+  what samtools 1.25 returns without threads, the same at any `-@` and on every run. htslib 1.25's threaded
+  cram_next_slice reads containers and slices ahead of its decoding threads and, once it stops, loses why it stopped.
+  A CRAM cut at a container boundary (no EOF container) is read to the end without `[W::hts_close] EOF marker is
+  absent` ([htslib#2251](https://github.com/samtools/htslib/issues/2251)). One cut inside a container header ends as a
+  clean end of file, every record before the cut and exit 0, where without threads it is "error reading file" and exit
+  1 ([htslib#2238](https://github.com/samtools/htslib/issues/2238)). One cut inside a compression header or a slice is
+  an error either way, but the slices already queued before the cut are dropped, how many depending on the threads
+  ([htslib#2252](https://github.com/samtools/htslib/issues/2252)): 184,000 to 187,000 of the 199,000 records before
+  the cut at `-@ 4` on a 400,000-record CRAM, none of 3,000 when the cut is in the first read-ahead. The port keeps
+  how the reading ended (cram_read_container's eof when no container is left, a read error marked as one) and returns
+  the queued slices before it (`cram::Ooc`), as the fix proposed upstream does
+  ([gecube/hts-tla](https://github.com/gecube/hts-tla) `patches/cram-read-fix.diff`, linked from htslib#2238 and
+  htslib#2252). That patch covers a slice that cannot be read; the port treats a compression header that cannot be
+  read, and a failed skip past a container before a range, the same way. Slices are still decoded on the threads, and
+  one that fails to decode still reports "Slice decode failure". hts-conformance runs the oracle without its thread
+  options for the cases it marks "expect serial CRAM" (KNOWN_DISCREPANCIES.md row 29).
 
 ## Deliberate differences from minibwa r429
 
@@ -266,10 +283,8 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   sequence to the records it decodes rather than cloning the `Arc` per record: eight threads bumping one reference
   count had made each slice cost twice as much.
 - What htslib does differently with threads, the port does too: a failed slice reports "Slice decode failure"
-  (without threads "Failure to decode slice"); a CRAM cut inside a container header ends cleanly with threads (exit 0,
-  every record before the cut) and is an error without (filed: htslib#2238); a CRAM cut inside a slice is an error either way, but with
-  threads the slices already decoded ahead of the cut are dropped, and how many depends on the threads' timing (in the
-  C too, run to run), so that output is not reproducible.
+  (without threads "Failure to decode slice"). A CRAM cut short inside the file is read as without threads, unlike
+  htslib 1.25 (Deliberate differences: htslib#2238, htslib#2251, htslib#2252).
 - "EOF marker is absent" comes where htslib 1.25 prints it, and only there. BAM: bam_hdr_read's bgzf_check_EOF, so a
   file that can seek (stdin redirected from one too) gets `[W::bam_hdr_read] ... probably truncated` once per header
   read, in every command (not quickcheck: hts_verbose 0); the check is a pread when the stream opens (it moves to
@@ -278,8 +293,8 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   stream's last four bytes); the same for SAM/FASTQ text, faidx indexing a BGZF FASTA, and bcftools sort, index -f and
   concat. bcftools' synced reader (view, query, filter, call) checks first, as bcf_sr_add_reader does. CRAM: the
   reader's Drop is hts_close's `[W::hts_close] ... probably truncated` when the last cram_read_container met the end
-  without the EOF container (eof 2), from a pipe too; with `-@` htslib 1.25 has set eof to 1 by then (htslib#2238), so
-  nothing unless not even the first container could be read, and next_slice_mt does the same.
+  without the EOF container (eof 2), from a pipe too, and with `-@` as well: htslib 1.25 has set eof to 1 by then and
+  warns only when not even the first container could be read (htslib#2251, Deliberate differences).
 - Usage texts and option errors are the C's byte for byte: getopt's message as macOS libc prints it (the reference
   platform: "samtools: invalid option -- Y", "bcftools: unrecognized option `--bogus'", "option `--o' is ambiguous",
   "option `--no-PG' doesn't allow an argument", "option requires an argument -- o"; quickcheck's plain getopt
