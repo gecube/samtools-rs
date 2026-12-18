@@ -1288,7 +1288,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 n_big_files = consolidate_from + 1;
             }
             tmp.files.push(path);
-            chunk = Vec::new();
+            chunk.clear();
             mem_off = 0;
         }
     }
