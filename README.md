@@ -81,6 +81,15 @@ libbz2, as htslib links them (on Debian or Ubuntu: `zlib1g-dev` and `libbz2-dev`
 macOS and on Linux, against samtools built on each. Every run takes every input, the 1M-read BAM included, split
 between parallel jobs (four on macOS, two on Linux).
 
+The threaded code (the thread pool, BGZF reading and writing, sort, CRAM writing and reading, minibwa map) has tests
+that run it under [shuttle](https://github.com/awslabs/shuttle)'s schedulers, which try many orders of its threads and
+report a deadlock or a wrong result with the order that led to it. They need their own build, so CI runs them in a job
+of their own on Linux:
+
+```sh
+RUSTFLAGS="--cfg shuttle" cargo test --release shuttle_
+```
+
 ## Conformance
 
 The tests live in [hts-conformance](https://github.com/gecube/hts-conformance), which compares the port with samtools

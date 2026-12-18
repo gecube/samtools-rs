@@ -1,6 +1,7 @@
 name: CI
 
-# Build and tests on Linux and macOS; then the conformance harness (gecube/hts-conformance at the commit pinned in
+# Build and tests on Linux and macOS, and the threaded code's tests under shuttle's schedulers on Linux (built with
+# --cfg shuttle, see src/conc.rs); then the conformance harness (gecube/hts-conformance at the commit pinned in
 # CONFORMANCE) against samtools 1.25 built on each platform, on macOS (the reference) and Linux. Every run takes every
 # input, the 1M-read BAM and its lanes included, split between parallel jobs (diff.py --shard): four on macOS, two on
 # Linux. The weekly run catches changes in the runners.
@@ -42,6 +43,23 @@ jobs:
         run: cargo build --release --locked
       - name: Test
         run: cargo test --release --locked
+
+  shuttle:
+    name: Threads under shuttle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: libbz2
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libbz2-dev
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Test
+        env:
+          RUSTFLAGS: --cfg shuttle
+        run: cargo test --release --locked shuttle_
 
   conformance:
     name: Conformance (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.of }})
