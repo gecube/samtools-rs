@@ -4,6 +4,8 @@
 mod align;
 mod bwt;
 mod bwtlow;
+#[path = "../conc.rs"]
+mod conc;
 mod cs;
 mod format;
 mod hit;
