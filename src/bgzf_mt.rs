@@ -8,9 +8,9 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use crate::conc::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use crate::conc::sync::{Arc, Condvar, Mutex};
+use crate::conc::thread::{self, JoinHandle};
 
 use crate::hts::Src;
 
@@ -59,7 +59,7 @@ struct Running {
     reader: Option<JoinHandle<Src>>,
     /// Returns emptied batches to the reading thread, and bounds the batches in flight.
     recycle_tx: SyncSender<Batch>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<crate::conc::sync::atomic::AtomicBool>,
     /// Batches handed to the reading thread so far (up to the depth).
     granted: usize,
 }
@@ -108,10 +108,10 @@ fn read_upto(r: &mut Src, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-fn reader_loop(mut src: Src, run: u64, queue: Arc<Queue>, recycle_rx: Receiver<Batch>, stop: Arc<std::sync::atomic::AtomicBool>) -> Src {
+fn reader_loop(mut src: Src, run: u64, queue: Arc<Queue>, recycle_rx: Receiver<Batch>, stop: Arc<crate::conc::sync::atomic::AtomicBool>) -> Src {
     let mut seq = 0u64;
     while let Ok(mut b) = recycle_rx.recv() {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if stop.load(crate::conc::sync::atomic::Ordering::Relaxed) {
             break;
         }
         b.run = run;
@@ -242,7 +242,7 @@ impl MtReader {
     /// `workers` inflating threads (samtools' -@).
     pub fn new(src: Src, workers: usize) -> MtReader {
         let workers = workers.max(1);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = crate::conc::sync::mpsc::channel();
         MtReader {
             state: None,
             paused: Some(src),
@@ -274,7 +274,7 @@ impl MtReader {
             self.pool = (0..self.workers)
                 .map(|_| {
                     let (q, tx) = (self.queue.clone(), done_tx.clone());
-                    std::thread::spawn(move || worker_loop(q, tx))
+                    thread::spawn(move || worker_loop(q, tx))
                 })
                 .collect();
         }
@@ -284,10 +284,10 @@ impl MtReader {
         for _ in 0..granted {
             recycle_tx.send(Batch::empty()).unwrap();
         }
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(crate::conc::sync::atomic::AtomicBool::new(false));
         self.run += 1;
         let (run, q, st) = (self.run, self.queue.clone(), stop.clone());
-        let reader = std::thread::spawn(move || reader_loop(src, run, q, recycle_rx, st));
+        let reader = thread::spawn(move || reader_loop(src, run, q, recycle_rx, st));
         self.next_seq = 0;
         self.state = Some(Running { reader: Some(reader), recycle_tx, stop, granted });
     }
@@ -295,7 +295,7 @@ impl MtReader {
     /// Stops the reading thread and takes the source back; the batches of this run still on their way are dropped.
     fn pause(&mut self) {
         let Some(mut r) = self.state.take() else { return };
-        r.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        r.stop.store(true, crate::conc::sync::atomic::Ordering::Relaxed);
         // the reading thread, if it waits for a batch, wakes when the channel closes
         drop(r.recycle_tx);
         let src = r.reader.take().unwrap().join().expect("BGZF reader thread");
@@ -499,5 +499,154 @@ impl Drop for MtReader {
         for w in self.pool.drain(..) {
             let _ = w.join();
         }
+    }
+}
+
+/// The reader under shuttle's schedulers (`RUSTFLAGS="--cfg shuttle" cargo test shuttle_`), on small BGZF files
+/// of one-record blocks: everything in order, a block cut short in its data an error after the blocks before it
+/// (never a clean end), a bad CRC likewise, seeks back and forth, and a drop in the middle that ends every thread.
+#[cfg(all(test, shuttle))]
+mod shuttle_tests {
+    use super::MtReader;
+    use std::io::{BufRead, Read};
+
+    fn block(data: &[u8]) -> Vec<u8> {
+        let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut z = vec![0u8; c.deflate_compress_bound(data.len()) + 64];
+        let n = c.deflate_compress(data, &mut z).unwrap();
+        let mut b = vec![0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 6, 0, b'B', b'C', 2, 0, 0, 0];
+        b.extend_from_slice(&z[..n]);
+        b.extend_from_slice(&libdeflater::crc32(data).to_le_bytes());
+        b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let bsize = (b.len() - 1) as u16;
+        b[16..18].copy_from_slice(&bsize.to_le_bytes());
+        b
+    }
+
+    /// `n` blocks, block i holding `i` repeated 50 + i times; the uncompressed data and each block's offset.
+    fn file(n: usize) -> (Vec<u8>, Vec<u8>, Vec<u64>) {
+        let (mut z, mut u, mut offs) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..n {
+            let d = vec![i as u8; 50 + i];
+            offs.push(z.len() as u64);
+            z.extend(block(&d));
+            u.extend(d);
+        }
+        z.extend(block(&[])); // the EOF block
+        (z, u, offs)
+    }
+
+    fn write_tmp(name: &str, z: &[u8]) -> String {
+        let p = std::env::temp_dir().join(format!("srs-shuttle-{}-{name}", std::process::id()));
+        std::fs::write(&p, z).unwrap();
+        p.to_str().unwrap().to_string()
+    }
+
+    fn open(path: &str, workers: usize) -> MtReader {
+        MtReader::new(crate::hts::open_src(path).unwrap(), workers)
+    }
+
+    /// Reads to the end or the first error: the data, and whether it ended in an error.
+    fn read_all(r: &mut MtReader) -> (Vec<u8>, bool) {
+        let mut v = Vec::new();
+        let mut buf = [0u8; 37];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => return (v, false),
+                Ok(n) => v.extend_from_slice(&buf[..n]),
+                Err(_) => return (v, true),
+            }
+        }
+    }
+
+    #[test]
+    fn shuttle_bgzf_reads_in_order() {
+        let (z, u, _) = file(14);
+        let path = write_tmp("whole", &z);
+        shuttle::check_pct(
+            move || {
+                let mut r = open(&path, 2);
+                assert_eq!(read_all(&mut r), (u.clone(), false));
+            },
+            300,
+            3,
+        );
+    }
+
+    #[test]
+    fn shuttle_bgzf_cut_is_an_error() {
+        let (z, u, offs) = file(14);
+        // cut inside block 9's data: blocks 0..9 then an error
+        let path = write_tmp("cut", &z[..offs[9] as usize + 30]);
+        let want: Vec<u8> = u[..(0..9).map(|i| 50 + i).sum::<usize>()].to_vec();
+        shuttle::check_pct(
+            move || {
+                let mut r = open(&path, 3);
+                assert_eq!(read_all(&mut r), (want.clone(), true));
+            },
+            300,
+            3,
+        );
+    }
+
+    #[test]
+    fn shuttle_bgzf_bad_crc_is_an_error() {
+        let (mut z, u, offs) = file(14);
+        let at = offs[6] as usize + (offs[7] - offs[6]) as usize - 8; // block 6's CRC
+        z[at] ^= 0xff;
+        let path = write_tmp("crc", &z);
+        let want: Vec<u8> = u[..(0..6).map(|i| 50 + i).sum::<usize>()].to_vec();
+        shuttle::check_pct(
+            move || {
+                let mut r = open(&path, 2);
+                assert_eq!(read_all(&mut r), (want.clone(), true));
+            },
+            300,
+            3,
+        );
+    }
+
+    #[test]
+    fn shuttle_bgzf_seeks() {
+        let (z, u, offs) = file(14);
+        let path = write_tmp("seek", &z);
+        let start = |i: usize| (0..i).map(|k| 50 + k).sum::<usize>();
+        shuttle::check_pct(
+            move || {
+                let mut r = open(&path, 2);
+                let mut buf = vec![0u8; 20];
+                r.read_exact(&mut buf).unwrap();
+                for &(blk, within) in &[(11usize, 3usize), (2, 0), (12, 10), (0, 5)] {
+                    r.seek_to_virtual_position((offs[blk] << 16) | within as u64).unwrap();
+                    let at = start(blk) + within;
+                    let got = r.fill_buf().unwrap().to_vec();
+                    assert!(!got.is_empty());
+                    assert_eq!(&got[..], &u[at..at + got.len()]);
+                    r.consume(got.len().min(7));
+                }
+                // read on to the end from the last seek
+                let (rest, err) = read_all(&mut r);
+                assert!(!err);
+                assert_eq!(&rest[..], &u[start(0) + 5 + 7..]);
+            },
+            300,
+            3,
+        );
+    }
+
+    #[test]
+    fn shuttle_bgzf_drop_midway() {
+        let (z, _, _) = file(14);
+        let path = write_tmp("drop", &z);
+        shuttle::check_pct(
+            move || {
+                let mut r = open(&path, 3);
+                let mut buf = vec![0u8; 120];
+                r.read_exact(&mut buf).unwrap();
+                drop(r);
+            },
+            300,
+            3,
+        );
     }
 }

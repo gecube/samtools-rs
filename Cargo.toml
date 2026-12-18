@@ -27,6 +27,12 @@ noodles-csi = "0.64"
 noodles-core = "0.21"
 libdeflater = "1.27"
 
+[target.'cfg(shuttle)'.dev-dependencies]
+shuttle = "0.9.12"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(shuttle)"] }
+
 [profile.release]
 lto = true
 codegen-units = 1
