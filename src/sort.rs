@@ -299,10 +299,16 @@ fn sort_block(order: Order, recs: &[Record], idx: &mut [u32], nref: u32) {
 }
 
 /// sort_blocks: splits into n_threads contiguous blocks (one when fewer than n_threads*64
-/// records) and sorts each; returns the runs.
-fn sort_blocks(order: Order, recs: &[Record], from: usize, to: usize, n_threads: usize, nref: u32) -> Vec<Vec<u32>> {
+/// records) and sorts each; returns the runs and the number of blocks samtools reports.
+/// Coordinate blocks come back as one run: samtools' blocks are LSD radix sorted (stable) and merged by
+/// (key, block), which is a stable sort of the whole chunk by the radix key, done here at once on threads.
+fn sort_blocks(order: Order, recs: &[Record], from: usize, to: usize, n_threads: usize, nref: u32) -> (Vec<Vec<u32>>, usize) {
     let k = to - from;
-    let n_threads = if k < n_threads * 64 { 1 } else { n_threads.max(1) };
+    let n_blocks = if k < n_threads * 64 { 1 } else { n_threads.max(1) };
+    if order == Order::Coordinate {
+        return (vec![coord_sort(recs, from, to, nref, n_threads.max(1))], n_blocks);
+    }
+    let n_threads = n_blocks;
     let mut runs: Vec<Vec<u32>> = Vec::with_capacity(n_threads);
     let mut pos = from;
     let mut rest = k;
@@ -321,59 +327,157 @@ fn sort_blocks(order: Order, recs: &[Record], from: usize, to: usize, n_threads:
             }
         });
     }
-    runs
+    (runs, n_blocks)
+}
+
+/// A pointer shared by threads that write disjoint parts of one buffer.
+#[derive(Clone, Copy)]
+struct SharedMut<T>(*mut T);
+unsafe impl<T> Send for SharedMut<T> {}
+unsafe impl<T> Sync for SharedMut<T> {}
+
+/// ks_radixsort's key (tid with -1 as nref, ((pos + 1) << 1) | reverse) for recs[from..to], sorted stably on
+/// `threads` threads: an LSD radix sort of (key, index) packed in a u64 (only the key's bits are digits, the index
+/// keeps the order of equal keys), or a sort of (key, index) as u128 when they do not fit in 64 bits.
+fn coord_sort(recs: &[Record], from: usize, to: usize, nref: u32, threads: usize) -> Vec<u32> {
+    let n = to - from;
+    if n == 0 {
+        return Vec::new();
+    }
+    let key = |b: &Record| -> (u32, u64) {
+        let tid = if b.tid == -1 { nref } else { b.tid as u32 };
+        (tid, ((b.pos + 1) as u64).wrapping_shl(1) | (b.flag & BAM_FREVERSE != 0) as u64)
+    };
+    let threads = if n < 1 << 16 { 1 } else { threads.min(n >> 14).max(1) };
+    let part = n.div_ceil(threads);
+    // Maxima of tid and pos, on threads.
+    let (max_tid, max_pos) = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let r = &recs[from + (t * part).min(n)..from + ((t + 1) * part).min(n)];
+                sc.spawn(move || r.iter().fold((0u32, 0u64), |(a, b), r| {
+                    let (t, p) = key(r);
+                    (a.max(t), b.max(p))
+                }))
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).fold((0, 0), |(a, b), (c, d)| (a.max(c), b.max(d)))
+    });
+    let bits = |v: u64| 64 - v.leading_zeros();
+    let (tid_bits, pos_bits, idx_bits) = (bits(max_tid as u64), bits(max_pos), bits((n - 1) as u64));
+    if tid_bits + pos_bits + idx_bits > 64 {
+        let mut v: Vec<u128> = recs[from..to]
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let (t, p) = key(r);
+                ((t as u128) << 96) | ((p as u128) << 32) | i as u128
+            })
+            .collect();
+        // Large positions: tid in the top 32 bits, pos in the next 64, the index (unique) in the low 32.
+        v.sort_unstable();
+        return v.into_iter().map(|x| (x as u32) + from as u32).collect();
+    }
+    let key_bits = tid_bits + pos_bits;
+    let mut a: Vec<u64> = vec![0; n];
+    let mut b: Vec<u64> = vec![0; n];
+    {
+        let pa = SharedMut(a.as_mut_ptr());
+        std::thread::scope(|sc| {
+            for t in 0..threads {
+                let (s, e) = ((t * part).min(n), ((t + 1) * part).min(n));
+                let r = &recs[from + s..from + e];
+                sc.spawn(move || {
+                    let pa = pa;
+                    for (j, r) in r.iter().enumerate() {
+                        let (tid, pos) = key(r);
+                        let k = ((tid as u64) << pos_bits) | pos;
+                        let i = s + j;
+                        // SAFETY: each thread writes its own range s..e of `a`.
+                        unsafe { *pa.0.add(i) = (k << idx_bits) | i as u64 };
+                    }
+                });
+            }
+        });
+    }
+    const DIGIT: u32 = 11;
+    const NB: usize = 1 << DIGIT;
+    let mut shift = idx_bits;
+    let end = idx_bits + key_bits;
+    let mut counts = vec![[0usize; NB]; threads];
+    while shift < end {
+        let width = DIGIT.min(end - shift);
+        let mask = (1u64 << width) - 1;
+        // Histograms per thread part.
+        std::thread::scope(|sc| {
+            for (t, c) in counts.iter_mut().enumerate() {
+                let src = &a[(t * part).min(n)..((t + 1) * part).min(n)];
+                sc.spawn(move || {
+                    c.fill(0);
+                    for &x in src {
+                        c[((x >> shift) & mask) as usize] += 1;
+                    }
+                });
+            }
+        });
+        // A digit every key shares needs no pass.
+        let d0 = ((a[0] >> shift) & mask) as usize;
+        if counts.iter().map(|c| c[d0]).sum::<usize>() == n {
+            shift += width;
+            continue;
+        }
+        // Offsets: by digit, then by thread part (stable).
+        let mut off = 0;
+        for d in 0..NB {
+            for c in counts.iter_mut() {
+                let x = c[d];
+                c[d] = off;
+                off += x;
+            }
+        }
+        let pb = SharedMut(b.as_mut_ptr());
+        let a_ref = &a;
+        std::thread::scope(|sc| {
+            for (t, c) in counts.iter_mut().enumerate() {
+                let src = &a_ref[(t * part).min(n)..((t + 1) * part).min(n)];
+                sc.spawn(move || {
+                    let pb = pb;
+                    for &x in src {
+                        let d = ((x >> shift) & mask) as usize;
+                        // SAFETY: the offsets give each (thread, digit) its own range of `b`.
+                        unsafe { *pb.0.add(c[d]) = x };
+                        c[d] += 1;
+                    }
+                });
+            }
+        });
+        std::mem::swap(&mut a, &mut b);
+        shift += width;
+    }
+    drop(b);
+    let idx_mask = if idx_bits == 0 { 0 } else { (1u64 << idx_bits) - 1 };
+    let mut out: Vec<u32> = vec![0; n];
+    let po = SharedMut(out.as_mut_ptr());
+    let a_ref = &a;
+    std::thread::scope(|sc| {
+        for t in 0..threads {
+            let (s, e) = ((t * part).min(n), ((t + 1) * part).min(n));
+            sc.spawn(move || {
+                let po = po;
+                for i in s..e {
+                    // SAFETY: each thread writes its own range s..e of `out`.
+                    unsafe { *po.0.add(i) = (a_ref[i] & idx_mask) as u32 + from as u32 };
+                }
+            });
+        }
+    });
+    out
 }
 
 /// heap_cmp's coordinate key as one number: (tid as u32, (pos + 1) masked, strand) in that order of significance.
 #[inline]
 fn coord_key(b: &Record) -> u128 {
     ((b.tid as u32 as u128) << 72) | ((((b.pos + 1) as u64 & (u64::MAX >> 1)) as u128) << 8) | (b.flag & BAM_FREVERSE != 0) as u128
-}
-
-/// The order bam_merge_simple writes in-memory runs (coordinate order) in, as merge_sources' heap gives it: the
-/// keys taken once per run (on threads), so the heap compares numbers, not records.
-fn merged_order(mem: &[Record], runs: &[Vec<u32>]) -> Vec<u32> {
-    let keys = run_keys(mem, runs);
-    let mut pos = vec![0usize; runs.len()];
-    let less = |a: usize, b: usize, pos: &[usize]| (keys[a][pos[a]], a) < (keys[b][pos[b]], b);
-    let sift_down = |heap: &mut Vec<usize>, mut i: usize, pos: &[usize]| {
-        let n = heap.len();
-        loop {
-            let l = 2 * i + 1;
-            if l >= n {
-                break;
-            }
-            let mut m = l;
-            if l + 1 < n && less(heap[l + 1], heap[l], pos) {
-                m = l + 1;
-            }
-            if less(heap[m], heap[i], pos) {
-                heap.swap(m, i);
-                i = m;
-            } else {
-                break;
-            }
-        }
-    };
-    let mut heap: Vec<usize> = (0..runs.len()).filter(|&i| !runs[i].is_empty()).collect();
-    for i in (0..heap.len() / 2).rev() {
-        sift_down(&mut heap, i, &pos);
-    }
-    let mut out = Vec::with_capacity(runs.iter().map(|r| r.len()).sum());
-    while let Some(&top) = heap.first() {
-        out.push(runs[top][pos[top]]);
-        pos[top] += 1;
-        if pos[top] == runs[top].len() {
-            let last = heap.pop().unwrap();
-            if !heap.is_empty() {
-                heap[0] = last;
-            }
-        }
-        if !heap.is_empty() {
-            sift_down(&mut heap, 0, &pos);
-        }
-    }
-    out
 }
 
 /// Writes `mem`'s records in `order` to a BAM sink as `sink.write` one by one would, the records turned into BAM
@@ -964,7 +1068,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         if mem_full {
             // sort_blocks, then bam_merge_simple into a temporary file (with consolidation of
             // earlier ones once there are many).
-            let runs = sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref);
+            let (runs, _) = sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref);
             let n_files = tmp.files.len();
             let consolidate_from = if n_files - n_big_files >= MAX_TMP_FILES / 2 {
                 n_big_files
@@ -984,8 +1088,8 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             let srcs = tmp.files[consolidate_from..].to_vec();
             let r = sink.header(&h).map_err(|_| "write".to_string()).and_then(|_| {
                 if srcs.is_empty() && order == Order::Coordinate && n_threads > 1 {
-                    let ord = merged_order(&chunk, &runs);
-                    write_ordered(&h, &chunk, &ord, n_threads, &mut sink, false, &mut |_, _| Ok(()))
+                    // One run: sort_blocks sorts a coordinate chunk at once.
+                    write_ordered(&h, &chunk, &runs[0], n_threads, &mut sink, false, &mut |_, _| Ok(()))
                 } else if threads_io > 0 {
                     merge_sources_mt(order, &h, &srcs, &chunk, &runs, threads_io, &mut sink, false, &mut |_, _| Ok(()))
                 } else {
@@ -1008,16 +1112,16 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             mem_off = 0;
         }
     }
-    let runs = if !chunk.is_empty() { sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref) } else { Vec::new() };
+    let (runs, num_in_mem) = if !chunk.is_empty() { sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref) } else { (Vec::new(), 0) };
     if set_sort_order(&mut h, order).is_err() {
         return fail(&tmp);
     }
     let lvl = oo.level(if level >= 0 { Some(level.min(9) as u8) } else { None });
-    let single = tmp.files.is_empty() && runs.len() < 2;
+    let single = tmp.files.is_empty() && num_in_mem < 2;
     if !single {
         // bam_sort_core_ext, before bam_merge_simple opens the output (at hts_verbose >= 2).
         if crate::hts::log_enabled(2) {
-            eprintln!("[bam_sort_core] merging from {} files and {} in-memory blocks...", tmp.files.len(), runs.len());
+            eprintln!("[bam_sort_core] merging from {} files and {} in-memory blocks...", tmp.files.len(), num_in_mem);
         }
     }
     let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads_io, oo.sam_bgzf) {
@@ -1069,8 +1173,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             None => Ok(()),
         })
     } else if tmp.files.is_empty() && order == Order::Coordinate && n_threads > 1 {
-        let ord = merged_order(&chunk, &runs);
-        write_ordered(&h, &chunk, &ord, n_threads, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
+        write_ordered(&h, &chunk, &runs[0], n_threads, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
             Some(c) => c.push(hh, b),
             None => Ok(()),
         })
@@ -2067,4 +2170,48 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(tid: i32, pos: i64, flag: u16) -> Record {
+        Record { tid, pos, flag, ..Default::default() }
+    }
+
+    /// coord_sort gives the stable sort by ks_radixsort's key, on any thread count and key width.
+    #[test]
+    fn coord_sort_is_stable_radix_order() {
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for (n, nref, span) in [(1usize, 3u32, 10i64), (100, 3, 10), (70000, 5, 1000), (300000, 70000, 1 << 20), (200000, 2, 1 << 40), (100000, 4, 1 << 55)] {
+            let recs: Vec<Record> = (0..n)
+                .map(|_| {
+                    let r = next();
+                    let tid = if r % 17 == 0 { -1 } else { (r % nref as u64) as i32 };
+                    let pos = if r % 23 == 0 { -1 - ((r >> 8) % 3) as i64 } else { ((r >> 12) % span as u64) as i64 };
+                    rec(tid, pos, if r & (1 << 40) != 0 { BAM_FREVERSE } else { 0 })
+                })
+                .collect();
+            let mut want: Vec<u32> = (0..n as u32).collect();
+            sort_block(Order::Coordinate, &recs, &mut want, nref);
+            for th in [1, 3, 8] {
+                assert_eq!(coord_sort(&recs, 0, n, nref, th), want, "n={n} threads={th}");
+            }
+            if n > 10 {
+                let want2: Vec<u32> = {
+                    let mut w: Vec<u32> = (5..n as u32).collect();
+                    sort_block(Order::Coordinate, &recs, &mut w, nref);
+                    w
+                };
+                assert_eq!(coord_sort(&recs, 5, n, nref, 4), want2);
+            }
+        }
+    }
 }
