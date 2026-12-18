@@ -197,37 +197,31 @@ fn heap_cmp(order: Order, a: &Record, b: &Record) -> Ordering {
 }
 
 /// ks_mergesort(sort, ...) with bam1_lt (stable bottom-up merge sort, ported for identical results
-/// even with a comparator that is not a strict weak order).
-fn ks_mergesort<T: Clone>(a: &mut [T], lt: &dyn Fn(&T, &T) -> bool) {
+/// even with a comparator that is not a strict weak order). One buffer besides `a`, as ksort.h's.
+fn ks_mergesort<T: Copy, F: Fn(&T, &T) -> bool>(a: &mut [T], lt: F) {
     let n = a.len();
     if n < 2 {
         return;
     }
-    let mut bufs: [Vec<T>; 2] = [a.to_vec(), a.to_vec()];
+    let mut tmp: Vec<T> = a.to_vec();
     let mut curr = 0;
     let mut shift = 0;
     while (1usize << shift) < n {
-        let (x, y) = if curr == 0 {
-            let (l, r) = bufs.split_at_mut(1);
-            (&l[0], &mut r[0])
-        } else {
-            let (l, r) = bufs.split_at_mut(1);
-            (&r[0], &mut l[0])
-        };
+        let (x, y): (&[T], &mut [T]) = if curr == 0 { (&*a, &mut tmp[..]) } else { (&tmp[..], &mut *a) };
         if shift == 0 {
             let mut p = 0;
             let mut i = 0;
             while i < n {
                 if i == n - 1 {
-                    y[p] = x[i].clone();
+                    y[p] = x[i];
                     p += 1;
                 } else if lt(&x[i + 1], &x[i]) {
-                    y[p] = x[i + 1].clone();
-                    y[p + 1] = x[i].clone();
+                    y[p] = x[i + 1];
+                    y[p + 1] = x[i];
                     p += 2;
                 } else {
-                    y[p] = x[i].clone();
-                    y[p + 1] = x[i + 1].clone();
+                    y[p] = x[i];
+                    y[p + 1] = x[i + 1];
                     p += 2;
                 }
                 i += 2;
@@ -240,23 +234,18 @@ fn ks_mergesort<T: Clone>(a: &mut [T], lt: &dyn Fn(&T, &T) -> bool) {
                 let (mut j, mut k, mut p) = (i, i + step, i);
                 while j < ea && k < eb {
                     if lt(&x[k], &x[j]) {
-                        y[p] = x[k].clone();
+                        y[p] = x[k];
                         k += 1;
                     } else {
-                        y[p] = x[j].clone();
+                        y[p] = x[j];
                         j += 1;
                     }
                     p += 1;
                 }
-                while j < ea {
-                    y[p] = x[j].clone();
-                    j += 1;
-                    p += 1;
-                }
-                while k < eb {
-                    y[p] = x[k].clone();
-                    k += 1;
-                    p += 1;
+                y[p..p + (ea - j)].copy_from_slice(&x[j..ea]);
+                p += ea - j;
+                if k < eb {
+                    y[p..p + (eb - k)].copy_from_slice(&x[k..eb]);
                 }
                 i += step << 1;
             }
@@ -264,7 +253,138 @@ fn ks_mergesort<T: Clone>(a: &mut [T], lt: &dyn Fn(&T, &T) -> bool) {
         curr = 1 - curr;
         shift += 1;
     }
-    a.clone_from_slice(&bufs[curr]);
+    if curr == 1 {
+        a.copy_from_slice(&tmp);
+    }
+}
+
+/// A query name's place in strnum_cmp's order (natural, -n) or strcmp's (-N), then flag_key's, as 20 bytes that
+/// compare as numbers (memcmp order): the name after `skip` bytes every name of the sort shares, cut at its first
+/// NUL; with -n each digit run is its length without leading zeros as 0x30 + length (below 9), else 0x39 and the
+/// length, then the digits two to a byte (strnum_cmp compares runs by value and a run's first digit with any other
+/// byte; 0x30..=0x39 are between the bytes below '0' and those above '9'), other bytes as they are; then 0x00 (the
+/// end, below every name byte) and flag_key (2 bytes).
+/// Byte 19 is 1 when all of that fits in bytes 0..19 (the key is the whole comparison), else 0 and keys that tie
+/// fall back to name_cmp. Keys that differ order as name_cmp does.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct NKey(u64, u64, u32);
+
+impl NKey {
+    #[inline]
+    fn complete(&self) -> bool {
+        self.2 & 0xff != 0
+    }
+}
+
+/// The name up to its first NUL (where strnum_cmp and strcmp stop).
+#[inline]
+fn eff_name(b: &Record) -> &[u8] {
+    let q = qname(b);
+    match q.iter().position(|&c| c == 0) {
+        Some(p) => &q[..p],
+        None => q,
+    }
+}
+
+fn name_key(b: &Record, skip: usize, natural: bool) -> NKey {
+    let name = &eff_name(b)[skip..];
+    let mut k = [0u8; 20];
+    let mut n = 0usize;
+    let mut i = 0;
+    let len = name.len();
+    // At most 19 bytes of name, then (when they fit) the end and flag_key.
+    while i < len && n < 19 {
+        let c = name[i];
+        if !natural || !c.is_ascii_digit() {
+            k[n] = c;
+            n += 1;
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < len && name[j] == b'0' {
+            j += 1;
+        }
+        let mut e = j;
+        while e < len && name[e].is_ascii_digit() {
+            e += 1;
+        }
+        let l = e - j;
+        if l < 9 {
+            k[n] = 0x30 + l as u8;
+            n += 1;
+        } else {
+            k[n] = 0x39;
+            n += 1;
+            if n < 19 {
+                k[n] = l as u8;
+                n += 1;
+            }
+        }
+        let mut d = j;
+        while d < e && n < 19 {
+            let hi = name[d] - b'0';
+            let lo = if d + 1 < e { name[d + 1] - b'0' } else { 0 };
+            k[n] = (hi << 4) | lo;
+            n += 1;
+            d += 2;
+        }
+        if d < e {
+            // Cut inside the digits.
+            i = len + 1;
+            break;
+        }
+        i = e;
+    }
+    if i == len && n + 3 <= 19 {
+        let fk = flag_key(b.flag) as u16;
+        k[n + 1] = (fk >> 8) as u8;
+        k[n + 2] = fk as u8;
+        k[19] = 1;
+    }
+    NKey(
+        u64::from_be_bytes(k[0..8].try_into().unwrap()),
+        u64::from_be_bytes(k[8..16].try_into().unwrap()),
+        u32::from_be_bytes(k[16..20].try_into().unwrap()),
+    )
+}
+
+/// The query-name comparison by keys, name_cmp's only where they tie short of the whole name.
+#[inline]
+fn nkey_cmp(ka: &NKey, a: &Record, kb: &NKey, b: &Record, natural: bool) -> Ordering {
+    match ka.cmp(kb) {
+        Ordering::Equal if !ka.complete() => name_cmp(a, b, natural).cmp(&0),
+        o => o,
+    }
+}
+
+/// How many leading bytes of `m` every record's name (to its first NUL) in `recs` starts with, on threads; with
+/// `natural` cut back to before a trailing digit run, so the rest of each name starts a strnum_cmp token.
+fn common_name_prefix(recs: &[Record], m: &[u8], natural: bool, threads: usize) -> usize {
+    let n = recs.len();
+    let threads = if n < 1 << 14 { 1 } else { threads.max(1) };
+    let part = n.div_ceil(threads).max(1);
+    let mut l = std::thread::scope(|sc| {
+        let hs: Vec<_> = recs
+            .chunks(part)
+            .map(|r| {
+                sc.spawn(move || {
+                    r.iter().fold(m.len(), |l, b| {
+                        let q = eff_name(b);
+                        let q = &q[..q.len().min(l)];
+                        q.iter().zip(m).take_while(|(x, y)| x == y).count()
+                    })
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).min().unwrap_or(m.len())
+    });
+    if natural {
+        while l > 0 && m[l - 1].is_ascii_digit() {
+            l -= 1;
+        }
+    }
+    l
 }
 
 /// Sorts one block (worker()): LSD radix by (tid with -1 last, pos+1, strand) for coordinates,
@@ -281,14 +401,14 @@ fn sort_block(order: Order, recs: &[Record], idx: &mut [u32], nref: u32) {
             });
         }
         Order::QueryName { natural } => {
-            ks_mergesort(idx, &|x: &u32, y: &u32| name_cmp(&recs[*x as usize], &recs[*y as usize], natural) < 0);
+            ks_mergesort(idx, |x: &u32, y: &u32| name_cmp(&recs[*x as usize], &recs[*y as usize], natural) < 0);
         }
         Order::Tag { tag, name } => {
             // bam_sort_core_ext keeps each record's bam_aux_get result: taken once here.
             let mut v: Vec<(u32, u32)> =
                 idx.iter().map(|&i| (i, recs[i as usize].aux_find(tag).map_or(u32::MAX, |s| s as u32))).collect();
             let off = |s: u32| if s == u32::MAX { None } else { Some(s as usize) };
-            ks_mergesort(&mut v, &|x: &(u32, u32), y: &(u32, u32)| {
+            ks_mergesort(&mut v, |x: &(u32, u32), y: &(u32, u32)| {
                 tag_cmp(name, &recs[x.0 as usize], off(x.1), &recs[y.0 as usize], off(y.1)) < 0
             });
             for (d, s) in idx.iter_mut().zip(v) {
@@ -299,14 +419,15 @@ fn sort_block(order: Order, recs: &[Record], idx: &mut [u32], nref: u32) {
 }
 
 /// sort_blocks: splits into n_threads contiguous blocks (one when fewer than n_threads*64
-/// records) and sorts each; returns the runs and the number of blocks samtools reports.
+/// records) and sorts each; returns the runs, their name keys (-n/-N, for the merge) and the number of blocks
+/// samtools reports.
 /// Coordinate blocks come back as one run: samtools' blocks are LSD radix sorted (stable) and merged by
 /// (key, block), which is a stable sort of the whole chunk by the radix key, done here at once on threads.
-fn sort_blocks(order: Order, recs: &[Record], from: usize, to: usize, n_threads: usize, nref: u32) -> (Vec<Vec<u32>>, usize) {
+fn sort_blocks(order: Order, recs: &[Record], from: usize, to: usize, n_threads: usize, nref: u32, nskip: usize) -> Sorted {
     let k = to - from;
     let n_blocks = if k < n_threads * 64 { 1 } else { n_threads.max(1) };
     if order == Order::Coordinate {
-        return (vec![coord_sort(recs, from, to, nref, n_threads.max(1))], n_blocks);
+        return Sorted { runs: vec![coord_sort(recs, from, to, nref, n_threads.max(1))], nkeys: Vec::new(), n_blocks };
     }
     let n_threads = n_blocks;
     let mut runs: Vec<Vec<u32>> = Vec::with_capacity(n_threads);
@@ -318,16 +439,72 @@ fn sort_blocks(order: Order, recs: &[Record], from: usize, to: usize, n_threads:
         pos += len;
         rest -= len;
     }
-    if n_threads == 1 {
-        sort_block(order, recs, &mut runs[0], nref);
+    let one = |r: &mut Vec<u32>| match order {
+        Order::QueryName { natural } => name_sort(recs, r, nskip, natural),
+        _ => {
+            sort_block(order, recs, r, nref);
+            Vec::new()
+        }
+    };
+    let mut nkeys: Vec<Vec<NKey>> = if n_threads == 1 {
+        vec![one(&mut runs[0])]
     } else {
         std::thread::scope(|sc| {
-            for r in runs.iter_mut() {
-                sc.spawn(move || sort_block(order, recs, r, nref));
-            }
-        });
+            let hs: Vec<_> = runs.iter_mut().map(|r| sc.spawn(move || one(r))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+    if !matches!(order, Order::QueryName { .. }) {
+        nkeys.clear();
     }
-    (runs, n_blocks)
+    Sorted { runs, nkeys, n_blocks }
+}
+
+/// sort_blocks' result.
+struct Sorted {
+    runs: Vec<Vec<u32>>,
+    /// name_key of each run's records in run order (-n/-N only).
+    nkeys: Vec<Vec<NKey>>,
+    /// The number of blocks samtools sorts (and reports in its merge message).
+    n_blocks: usize,
+}
+
+/// A block's ks_mergesort by name, comparing name_key's keys (taken once per record) and the records only where
+/// they tie short of the whole name: the same comparisons' results, so the same order.
+fn name_sort(recs: &[Record], idx: &mut [u32], skip: usize, natural: bool) -> Vec<NKey> {
+    #[derive(Clone, Copy)]
+    struct Ent {
+        k: (u64, u64),
+        k2: u32,
+        i: u32,
+    }
+    let mut v: Vec<Ent> = idx
+        .iter()
+        .map(|&i| {
+            let k = name_key(&recs[i as usize], skip, natural);
+            Ent { k: (k.0, k.1), k2: k.2, i }
+        })
+        .collect();
+    ks_mergesort(&mut v, |x: &Ent, y: &Ent| match (x.k, x.k2).cmp(&(y.k, y.k2)) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => x.k2 & 0xff == 0 && name_cmp(&recs[x.i as usize], &recs[y.i as usize], natural) < 0,
+    });
+    idx.iter_mut().zip(&v).map(|(d, e)| {
+        *d = e.i;
+        NKey(e.k.0, e.k.1, e.k2)
+    }).collect()
+}
+
+/// The name bytes left out of name keys (-n/-N): `m`, the prefix every name so far starts with, cut to this
+/// chunk's names too; 0 for other orders.
+fn name_skip(m: &mut Option<Vec<u8>>, chunk: &[Record], order: Order, threads: usize) -> usize {
+    let Order::QueryName { natural } = order else { return 0 };
+    let Some(first) = chunk.first() else { return m.as_ref().map_or(0, |m| m.len()) };
+    let m = m.get_or_insert_with(|| eff_name(first).to_vec());
+    let l = common_name_prefix(chunk, m, natural, threads);
+    m.truncate(l);
+    l
 }
 
 /// A pointer shared by threads that write disjoint parts of one buffer.
@@ -1045,6 +1222,8 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let mut chunk: Vec<Record> = Vec::new();
     let mut n_big_files = 0usize;
     let mut mem_off = 0usize;
+    // The name bytes every record so far starts with (-n/-N), which the name keys leave out.
+    let mut name_prefix: Option<Vec<u8>> = None;
     let fail = |tmp: &TmpFiles| {
         tmp.remove_all();
         1
@@ -1068,7 +1247,8 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         if mem_full {
             // sort_blocks, then bam_merge_simple into a temporary file (with consolidation of
             // earlier ones once there are many).
-            let (runs, _) = sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref);
+            let nskip = name_skip(&mut name_prefix, &chunk, order, n_threads);
+            let Sorted { runs, nkeys, .. } = sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref, nskip);
             let n_files = tmp.files.len();
             let consolidate_from = if n_files - n_big_files >= MAX_TMP_FILES / 2 {
                 n_big_files
@@ -1091,7 +1271,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                     // One run: sort_blocks sorts a coordinate chunk at once.
                     write_ordered(&h, &chunk, &runs[0], n_threads, &mut sink, false, &mut |_, _| Ok(()))
                 } else if threads_io > 0 {
-                    merge_sources_mt(order, &h, &srcs, &chunk, &runs, threads_io, &mut sink, false, &mut |_, _| Ok(()))
+                    merge_sources_mt(order, &h, &srcs, &chunk, &runs, &nkeys, nskip, threads_io, &mut sink, false, &mut |_, _| Ok(()))
                 } else {
                     merge_sources(order, &h, &srcs, &chunk, &runs, threads_io, &mut |hh, b| sink.write(hh, b))
                 }
@@ -1112,7 +1292,12 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             mem_off = 0;
         }
     }
-    let (runs, num_in_mem) = if !chunk.is_empty() { sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref) } else { (Vec::new(), 0) };
+    let nskip = name_skip(&mut name_prefix, &chunk, order, n_threads);
+    let Sorted { runs, nkeys, n_blocks: num_in_mem } = if !chunk.is_empty() {
+        sort_blocks(order, &chunk, 0, chunk.len(), n_threads, nref, nskip)
+    } else {
+        Sorted { runs: Vec::new(), nkeys: Vec::new(), n_blocks: 0 }
+    };
     if set_sort_order(&mut h, order).is_err() {
         return fail(&tmp);
     }
@@ -1179,7 +1364,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         })
     } else if threads_io > 0 {
         let srcs = tmp.files.clone();
-        merge_sources_mt(order, &h, &srcs, &chunk, &runs, threads_io, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
+        merge_sources_mt(order, &h, &srcs, &chunk, &runs, &nkeys, nskip, threads_io, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
             Some(c) => c.push(hh, b),
             None => Ok(()),
         })
@@ -1365,6 +1550,8 @@ struct FileBatch {
     recs: Vec<Record>,
     /// coord_key of each record (coordinate order only).
     keys: Vec<u128>,
+    /// name_key of each record (-n/-N only).
+    nkeys: Vec<NKey>,
     /// The batch ends at the end of the file.
     end: bool,
     /// The batch ends at a record that could not be read.
@@ -1379,8 +1566,11 @@ const BATCH_BYTES: usize = 1 << 19;
 type Spare = std::sync::Arc<std::sync::Mutex<Vec<Record>>>;
 const SPARE_MAX: usize = 1 << 16;
 
-fn read_batch(mut rd: Bgzf, i: usize, n_targets: i32, coord: bool, spare: &Spare) -> FileBatch {
-    let mut f = FileBatch { i, rd: None, recs: Vec::with_capacity(BATCH_RECS), keys: Vec::new(), end: false, err: false };
+fn read_batch(mut rd: Bgzf, i: usize, n_targets: i32, coord: bool, nk: Option<(usize, bool)>, spare: &Spare) -> FileBatch {
+    let mut f = FileBatch { i, rd: None, recs: Vec::with_capacity(BATCH_RECS), keys: Vec::new(), nkeys: Vec::new(), end: false, err: false };
+    if nk.is_some() {
+        f.nkeys.reserve(BATCH_RECS);
+    }
     if coord {
         f.keys.reserve(BATCH_RECS);
     }
@@ -1407,6 +1597,9 @@ fn read_batch(mut rd: Bgzf, i: usize, n_targets: i32, coord: bool, spare: &Spare
         if coord {
             f.keys.push(coord_key(&b));
         }
+        if let Some((skip, natural)) = nk {
+            f.nkeys.push(name_key(&b, skip, natural));
+        }
         f.recs.push(b);
     }
     if !f.end && !f.err {
@@ -1428,6 +1621,8 @@ struct Heads<'a> {
     runs: &'a [Vec<u32>],
     /// coord_key of the in-memory runs' records (coordinate order only).
     mkeys: Vec<Vec<u128>>,
+    /// name_key of the in-memory runs' records (-n/-N only).
+    nkeys: &'a [Vec<NKey>],
     pos: Vec<usize>,
     cur: Vec<FileBatch>,
     at: Vec<usize>,
@@ -1446,6 +1641,10 @@ impl Heads<'_> {
             let nf = self.cur.len();
             let key = |i: usize| if i < nf { self.cur[i].keys[self.at[i]] } else { self.mkeys[i - nf][self.pos[i - nf]] };
             (key(a), a) < (key(b), b)
+        } else if let Order::QueryName { natural } = self.order {
+            let nf = self.cur.len();
+            let key = |i: usize| if i < nf { &self.cur[i].nkeys[self.at[i]] } else { &self.nkeys[i - nf][self.pos[i - nf]] };
+            nkey_cmp(key(a), self.rec(a), key(b), self.rec(b), natural).then(a.cmp(&b)) == Ordering::Less
         } else {
             heap_cmp(self.order, self.rec(a), self.rec(b)).then(a.cmp(&b)) == Ordering::Less
         }
@@ -1491,6 +1690,8 @@ fn merge_sources_mt(
     files: &[String],
     mem: &[Record],
     runs: &[Vec<u32>],
+    run_nkeys: &[Vec<NKey>],
+    nskip: usize,
     threads: usize,
     sink: &mut Sink,
     has_each: bool,
@@ -1499,11 +1700,12 @@ fn merge_sources_mt(
     let nf = files.len();
     let ns = nf + runs.len();
     let coord = order == Order::Coordinate;
+    let nk = if let Order::QueryName { natural } = order { Some((nskip, natural)) } else { None };
     let nt = h.n_targets();
     let spare: Spare = Default::default();
     let sp = spare.clone();
     let mut pool: crate::tpool::Pool<(Bgzf, usize), FileBatch> =
-        crate::tpool::Pool::new(threads, move |(rd, i)| read_batch(rd, i, nt, coord, &sp));
+        crate::tpool::Pool::new(threads, move |(rd, i)| read_batch(rd, i, nt, coord, nk, &sp));
     for (i, f) in files.iter().enumerate() {
         let src = open_src(f).map_err(|e| format!("fail to open \"{f}\": {e}"))?;
         let mut rd = Bgzf::new_pooled(src);
@@ -1515,6 +1717,7 @@ fn merge_sources_mt(
         mem,
         runs,
         mkeys: if coord { run_keys(mem, runs) } else { Vec::new() },
+        nkeys: run_nkeys,
         pos: vec![0; runs.len()],
         cur: Vec::with_capacity(nf),
         at: vec![0; nf],
@@ -2178,6 +2381,77 @@ mod tests {
 
     fn rec(tid: i32, pos: i64, flag: u16) -> Record {
         Record { tid, pos, flag, ..Default::default() }
+    }
+
+    fn named(name: &[u8], flag: u16) -> Record {
+        let mut data = name.to_vec();
+        data.push(0);
+        let l = data.len();
+        let extra = (4 - l % 4) % 4;
+        data.resize(l + extra, 0);
+        Record { l_qname: (l + extra) as u16, l_extranul: extra as u8, flag, data, ..Default::default() }
+    }
+
+    /// name keys order pairs as name_cmp does wherever they differ, and tie fully only where name_cmp ties.
+    #[test]
+    fn name_keys_agree_with_name_cmp() {
+        let mut x: u64 = 0x1234_5678_9abc_def1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let alpha = b"0000123456789:/-_AZaz.\x01\xff";
+        for natural in [true, false] {
+            for prefix in [&b""[..], b"A00742:381:H", b"r0", b"x9:"] {
+                let fixed = [
+                    &b"123456789012"[..], b"12345678", b"123456789", b"0000000001", b"1", b"01", b"", b":", b"-", b"9", b"A",
+                    b"1234567890123456789012", b"99999999:1", b"100000000:1", b"0:0:0:0:0:0:0:0:0:0", b"2:2559:19176:24341",
+                ];
+                let mut recs: Vec<Record> = fixed
+                    .iter()
+                    .flat_map(|t| {
+                        let mut nm = prefix.to_vec();
+                        nm.extend_from_slice(t);
+                        [named(&nm, 0x40), named(&nm, 0x80)]
+                    })
+                    .collect();
+                recs.extend((0..600)
+                    .map(|_| {
+                        let len = (next() % 30) as usize;
+                        let mut nm = prefix.to_vec();
+                        for _ in 0..len {
+                            nm.push(alpha[(next() % alpha.len() as u64) as usize]);
+                        }
+                        if next() % 9 == 0 {
+                            nm.push(0);
+                            nm.push(b'q');
+                        }
+                        let f = [0u16, 0x40, 0x80, 0x100, 0x800, 0x41, 0x81][(next() % 7) as usize];
+                        named(&nm, f)
+                    }));
+                let skip = {
+                    let mut m = None;
+                    name_skip(&mut m, &recs, Order::QueryName { natural }, 3)
+                };
+                let keys: Vec<NKey> = recs.iter().map(|r| name_key(r, skip, natural)).collect();
+                for i in 0..recs.len() {
+                    for j in 0..recs.len() {
+                        let want = name_cmp(&recs[i], &recs[j], natural).cmp(&0);
+                        let got = nkey_cmp(&keys[i], &recs[i], &keys[j], &recs[j], natural);
+                        assert_eq!(got, want, "{:?} {:?} skip {skip}", qname(&recs[i]), qname(&recs[j]));
+                    }
+                }
+                // The keyed block sort gives ks_mergesort's order with name_cmp.
+                let mut want: Vec<u32> = (0..recs.len() as u32).collect();
+                sort_block(Order::QueryName { natural }, &recs, &mut want, 0);
+                let mut got: Vec<u32> = (0..recs.len() as u32).collect();
+                let k = name_sort(&recs, &mut got, skip, natural);
+                assert_eq!(got, want);
+                assert!(k.iter().zip(&got).all(|(k, &i)| *k == keys[i as usize]));
+            }
+        }
     }
 
     /// coord_sort gives the stable sort by ks_radixsort's key, on any thread count and key width.
