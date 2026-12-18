@@ -1564,9 +1564,8 @@ fn merge_sources(
     Ok(())
 }
 
-/// A temporary file's next records, read and decompressed on the pool (`read_batch`).
+/// A temporary file's next records, read and decompressed by its reader thread (`read_batch`).
 struct FileBatch {
-    i: usize,
     /// The file's reader, handed back for its next batch while there is more to read.
     rd: Option<Bgzf>,
     recs: Vec<Record>,
@@ -1588,8 +1587,8 @@ const BATCH_BYTES: usize = 1 << 19;
 type Spare = std::sync::Arc<std::sync::Mutex<Vec<Record>>>;
 const SPARE_MAX: usize = 1 << 16;
 
-fn read_batch(mut rd: Bgzf, i: usize, n_targets: i32, coord: bool, nk: Option<(usize, bool)>, spare: &Spare) -> FileBatch {
-    let mut f = FileBatch { i, rd: None, recs: Vec::with_capacity(BATCH_RECS), keys: Vec::new(), nkeys: Vec::new(), end: false, err: false };
+fn read_batch(mut rd: Bgzf, n_targets: i32, coord: bool, nk: Option<(usize, bool)>, spare: &Spare) -> FileBatch {
+    let mut f = FileBatch { rd: None, recs: Vec::with_capacity(BATCH_RECS), keys: Vec::new(), nkeys: Vec::new(), end: false, err: false };
     if nk.is_some() {
         f.nkeys.reserve(BATCH_RECS);
     }
@@ -1671,26 +1670,6 @@ impl Heads<'_> {
             heap_cmp(self.order, self.rec(a), self.rec(b)).then(a.cmp(&b)) == Ordering::Less
         }
     }
-
-    fn sift_down(&self, heap: &mut [usize], mut i: usize) {
-        let n = heap.len();
-        loop {
-            let l = 2 * i + 1;
-            if l >= n {
-                break;
-            }
-            let mut m = l;
-            if l + 1 < n && self.less(heap[l + 1], heap[l]) {
-                m = l + 1;
-            }
-            if self.less(heap[m], heap[i]) {
-                heap.swap(m, i);
-                i = m;
-            } else {
-                break;
-            }
-        }
-    }
 }
 
 /// coord_key of every record of the in-memory runs, a run per thread.
@@ -1702,7 +1681,8 @@ fn run_keys(mem: &[Record], runs: &[Vec<u32>]) -> Vec<Vec<u128>> {
 }
 
 /// merge_sources with `threads` threads (bam_merge_simple with its thread pool): the temporary files read and
-/// decompressed in batches on a pool, the heap on this thread, and the merged records written to `sink` on a thread
+/// decompressed in batches on a thread each (FILE_AHEAD batches ahead), the merge on this thread (a loser tree that
+/// picks what the heap's top would be), and the merged records written to `sink` on a thread
 /// of their own as write_ordered writes them (encoded on threads, the blocks cut from those bytes as before). The
 /// same records in the same order, and the same errors after the same records.
 #[allow(clippy::too_many_arguments)]
@@ -1725,48 +1705,58 @@ fn merge_sources_mt(
     let nk = if let Order::QueryName { natural } = order { Some((nskip, natural)) } else { None };
     let nt = h.n_targets();
     let spare: Spare = Default::default();
-    let sp = spare.clone();
-    let mut pool: crate::tpool::Pool<(Bgzf, usize), FileBatch> =
-        crate::tpool::Pool::new(threads, move |(rd, i)| read_batch(rd, i, nt, coord, nk, &sp));
-    for (i, f) in files.iter().enumerate() {
+    let mut rds = Vec::with_capacity(nf);
+    for f in files {
         let src = open_src(f).map_err(|e| format!("fail to open \"{f}\": {e}"))?;
         let mut rd = Bgzf::new_pooled(src);
         Header::read(&mut rd).map_err(|_| format!("failed to read header from \"{f}\""))?;
-        pool.dispatch((rd, i));
-    }
-    let mut hd = Heads {
-        order,
-        mem,
-        runs,
-        mkeys: if coord { run_keys(mem, runs) } else { Vec::new() },
-        nkeys: run_nkeys,
-        pos: vec![0; runs.len()],
-        cur: Vec::with_capacity(nf),
-        at: vec![0; nf],
-    };
-    for i in 0..nf {
-        let b = pool.next_result_wait().unwrap();
-        if b.recs.is_empty() && b.err {
-            return Err(format!("failed to read first record from \"{}\"", files[i]));
-        }
-        hd.cur.push(b);
-    }
-    // A file's next batch: arrived (`next`) or on the pool; one at a time, asked for when its batch before is taken.
-    let mut next: Vec<Option<FileBatch>> = (0..nf).map(|_| None).collect();
-    for i in 0..nf {
-        if let Some(rd) = hd.cur[i].rd.take() {
-            pool.dispatch((rd, i));
-        }
-    }
-    let mut heap: Vec<usize> =
-        (0..ns).filter(|&i| if i < nf { !hd.cur[i].recs.is_empty() } else { !runs[i - nf].is_empty() }).collect();
-    for i in (0..heap.len() / 2).rev() {
-        hd.sift_down(&mut heap, i);
+        rds.push(rd);
     }
     let out_len = 4096 * threads.max(1);
     std::thread::scope(|sc| {
+        // A reader thread per file, a few batches ahead.
+        let mut rxs = Vec::with_capacity(nf);
+        for rd in rds {
+            let (ftx, frx) = std::sync::mpsc::sync_channel::<FileBatch>(FILE_AHEAD);
+            let sp = &spare;
+            sc.spawn(move || {
+                let mut rd = rd;
+                loop {
+                    let mut b = read_batch(rd, nt, coord, nk, sp);
+                    let next = b.rd.take();
+                    if ftx.send(b).is_err() {
+                        break;
+                    }
+                    match next {
+                        Some(r) => rd = r,
+                        None => break,
+                    }
+                }
+            });
+            rxs.push(frx);
+        }
+        let mut hd = Heads {
+            order,
+            mem,
+            runs,
+            mkeys: if coord { run_keys(mem, runs) } else { Vec::new() },
+            nkeys: run_nkeys,
+            pos: vec![0; runs.len()],
+            cur: Vec::with_capacity(nf),
+            at: vec![0; nf],
+        };
+        for (i, rx) in rxs.iter().enumerate() {
+            let b = rx.recv().unwrap();
+            if b.recs.is_empty() && b.err {
+                return Err(format!("failed to read first record from \"{}\"", files[i]));
+            }
+            hd.cur.push(b);
+        }
+        let live: Vec<bool> = (0..ns).map(|i| if i < nf { !hd.cur[i].recs.is_empty() } else { !runs[i - nf].is_empty() }).collect();
+        let mut lt = LoserTree::new(&hd, live);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Item>>(1);
         let (btx, brx) = std::sync::mpsc::channel::<Vec<Item>>();
+        let spare = &spare;
         let w = sc.spawn(move || -> Result<(), String> {
             let mut bufs = Vec::new();
             for mut batch in rx {
@@ -1794,7 +1784,7 @@ fn merge_sources_mt(
             tx.send(std::mem::replace(out, fresh)).map_err(|_| "write".to_string())
         };
         let r = (|| -> Result<(), String> {
-            while let Some(&top) = heap.first() {
+            while let Some(top) = lt.winner() {
                 let more = if top < nf {
                     let r = std::mem::take(&mut hd.cur[top].recs[hd.at[top]]);
                     out.push(Item::Own(r));
@@ -1812,16 +1802,7 @@ fn merge_sources_mt(
                         if c.end {
                             break false;
                         }
-                        while next[top].is_none() {
-                            let b = pool.next_result_wait().unwrap();
-                            let j = b.i;
-                            next[j] = Some(b);
-                        }
-                        let mut b = next[top].take().unwrap();
-                        if let Some(rd) = b.rd.take() {
-                            pool.dispatch((rd, top));
-                        }
-                        hd.cur[top] = b;
+                        hd.cur[top] = rxs[top].recv().map_err(|_| format!("Error reading \"{}\"", files[top]))?;
                         hd.at[top] = 0;
                     }
                 } else {
@@ -1833,15 +1814,7 @@ fn merge_sources_mt(
                 if out.len() >= out_len {
                     send(&mut out)?;
                 }
-                if !more {
-                    let last = heap.pop().unwrap();
-                    if !heap.is_empty() {
-                        heap[0] = last;
-                    }
-                }
-                if !heap.is_empty() {
-                    hd.sift_down(&mut heap, 0);
-                }
+                lt.replay(&hd, more);
             }
             if !out.is_empty() {
                 send(&mut out)?;
@@ -1849,11 +1822,86 @@ fn merge_sources_mt(
             Ok(())
         })();
         drop(tx);
+        drop(rxs);
         match w.join().unwrap() {
             Err(e) => Err(e),
             Ok(()) => r,
         }
     })
+}
+
+/// Batches a temporary file's reader thread may have ready ahead of the merge.
+const FILE_AHEAD: usize = 2;
+
+/// A tournament (loser) tree over the merge's sources: the winner is the smallest (key, source) of the live
+/// sources, as the heap's top is; replaying the winner's path after it advances takes one comparison per level.
+struct LoserTree {
+    /// Leaves rounded up to a power of two.
+    k: usize,
+    /// tree[0]: the winner; tree[1..k]: the loser at each inner node.
+    tree: Vec<usize>,
+    live: Vec<bool>,
+}
+
+impl LoserTree {
+    fn new(hd: &Heads, live: Vec<bool>) -> Self {
+        let n = live.len();
+        let k = n.next_power_of_two().max(2);
+        let mut lt = LoserTree { k, tree: vec![usize::MAX; k], live };
+        // Winners of each node, bottom up.
+        let mut win = vec![usize::MAX; 2 * k];
+        for i in 0..k {
+            win[k + i] = if i < n { i } else { usize::MAX };
+        }
+        for node in (1..k).rev() {
+            let (a, b) = (win[2 * node], win[2 * node + 1]);
+            if lt.less(hd, b, a) {
+                win[node] = b;
+                lt.tree[node] = a;
+            } else {
+                win[node] = a;
+                lt.tree[node] = b;
+            }
+        }
+        lt.tree[0] = win[1];
+        lt
+    }
+
+    /// Source `a` before `b`: a dead or padding source never is.
+    #[inline]
+    fn less(&self, hd: &Heads, a: usize, b: usize) -> bool {
+        let la = a < self.live.len() && self.live[a];
+        let lb = b < self.live.len() && self.live[b];
+        match (la, lb) {
+            (false, _) => false,
+            (true, false) => true,
+            (true, true) => hd.less(a, b),
+        }
+    }
+
+    #[inline]
+    fn winner(&self) -> Option<usize> {
+        let w = self.tree[0];
+        (w < self.live.len() && self.live[w]).then_some(w)
+    }
+
+    /// After the winner took its next record (`more`) or ran out.
+    fn replay(&mut self, hd: &Heads, more: bool) {
+        let mut w = self.tree[0];
+        if !more {
+            self.live[w] = false;
+        }
+        let mut node = (w + self.k) / 2;
+        while node >= 1 {
+            let t = self.tree[node];
+            if self.less(hd, t, w) {
+                self.tree[node] = w;
+                w = t;
+            }
+            node /= 2;
+        }
+        self.tree[0] = w;
+    }
 }
 
 // ---------------------------------------------------------------- merge
