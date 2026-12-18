@@ -1520,7 +1520,8 @@ mod shuttle_tests {
     }
 
     /// The CRAM reader decoding on threads: the records read without threads, in order; a file cut inside a slice
-    /// an error (htslib's threaded reader drops slices decoded ahead of it, so only the error is checked).
+    /// the records before the cut and then an error, as without threads (`cram::Ooc`; htslib 1.25's threaded reader
+    /// drops the slices read ahead of the cut, htslib#2252).
     #[test]
     fn shuttle_cram_reader_threads() {
         let (h, recs) = input("cram-reader");
@@ -1543,10 +1544,17 @@ mod shuttle_tests {
                     let want = read_cram(&whole, 0);
                     assert!(want.1 && want.0.len() == recs.len());
                     assert!(read_cram(&whole, threads) == want, "threads {threads}: records differ");
-                    let (_, ended_clean) = read_cram(&cut, 0);
-                    let (_, t_clean) = read_cram(&cut, threads);
+                    let (want_cut, ended_clean) = read_cram(&cut, 0);
+                    let (got_cut, t_clean) = read_cram(&cut, threads);
                     assert!(!ended_clean, "cut CRAM read cleanly without threads");
                     assert!(!t_clean, "cut CRAM read cleanly with {threads} threads");
+                    assert!(!want_cut.is_empty() && want_cut.len() < recs.len());
+                    assert!(
+                        got_cut == want_cut,
+                        "cut CRAM: {threads} threads gave {} records before the error, {} without threads",
+                        got_cut.len(),
+                        want_cut.len()
+                    );
                 },
                 60,
                 3,
