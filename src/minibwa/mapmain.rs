@@ -12,7 +12,8 @@ use crate::ketopt::{ketopt, Ketopt, LongOpt, NO_ARG, OPT_ARG, REQ_ARG};
 use crate::kseq::{bseq_open, bseq_read, bseq_read_frag, qname_same, BSeq, BSeqFile, GzFile, KStream, SEP_LINE};
 use crate::l2b::L2b;
 use crate::opt::*;
-use crate::pe::{pair, pestat, PairBuf, PeStat};
+use crate::gpu::{Arena, Gpu, Job};
+use crate::pe::{matesw_scoring, pair, pestat, FillRef, PairBuf, PeStat, RescueMode};
 use crate::util::{c_atof, c_atoi, c_strtod, c_strtol, die_abort, parse_num, percent_cpu, realtime, NT4};
 use std::io::Write;
 use crate::conc::sync::atomic::{AtomicUsize, Ordering};
@@ -120,7 +121,130 @@ fn kt_for<F: Fn(usize, &mut WorkBuf) + Sync>(bufs: &mut [WorkBuf], n: usize, f: 
     });
 }
 
-fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
+/// SAMTOOLS_RS_ACCEL=gpu: the GPU, and the buffers of the batches it is not aligning (two at most are in use).
+struct Accel<'a> {
+    gpu: &'a Gpu,
+    free: Vec<Arena>,
+    // the most bytes and tasks a batch has wanted, which the arenas make room for
+    want_seq: usize,
+    want_task: usize,
+}
+
+/// A batch's mate rescue on the GPU: its calls being aligned (or, Err, left to the CPU), and pairing still to do.
+struct Pending {
+    job: Result<Job, Arena>,
+    keys: Vec<i32>,
+    tix: Vec<u32>,
+    start: Vec<usize>,
+}
+
+/// map_start and, if it left pairing for the GPU, map_finish at once.
+fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut acc: Option<&mut Accel>) {
+    if let Some(p) = map_start(opt, idx, s, bufs, acc.as_deref_mut()) {
+        map_finish(opt, idx, s, bufs, p, acc);
+    }
+}
+
+/// Pairs every fragment of two reads, prep setting each thread's pairing state first.
+fn pair_all(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], prep: &(dyn Fn(usize, &mut PairBuf) + Sync)) {
+    let n_seq = s.seqs.len();
+    let pes = s.pes;
+    let hits = Slots(s.hits.as_mut_ptr(), n_seq);
+    let seqs = &s.seqs;
+    let (seg_off, seg_cnt) = (&s.seg_off, &s.seg_cnt);
+    kt_for(bufs, seg_off.len(), |i, b| {
+        if seg_cnt[i] != 2 {
+            return;
+        }
+        prep(i, &mut b.pb);
+        let off = seg_off[i] as usize;
+        // SAFETY: the two reads of fragment i are touched by this item only.
+        let (h0, h1) = unsafe { (std::mem::take(hits.get(off)), std::mem::take(hits.get(off + 1))) };
+        let mut hp = [h0, h1];
+        let len = [seqs[off].seq.len() as i32, seqs[off + 1].seq.len() as i32];
+        pair(opt, &idx.l2b, &mut hp, &pes, len, [&seqs[off].seq, &seqs[off + 1].seq], &mut b.pb);
+        let [h0, h1] = hp;
+        unsafe {
+            *hits.get(off) = h0;
+            *hits.get(off + 1) = h1;
+        }
+    });
+    for b in bufs.iter_mut() {
+        b.pb.rc.mode = RescueMode::Off;
+    }
+}
+
+/// The collect pass, and the GPU started on the batch's rescue calls (pe.rs RescueCtx): the threads write the calls
+/// into an arena, and the replay finds a fragment's answers through keys and tix.
+fn collect_rescue(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: &mut Accel) -> Pending {
+    let mut arena = acc.free.pop().unwrap_or_else(Arena::new);
+    // room for the largest batch so far and a quarter more; the first batch guesses from its bases (about 1.5 bytes
+    // and 1/800 call per base on GRCh38)
+    let (cap_task, cap_seq) = if acc.want_seq > 0 {
+        (acc.want_task + acc.want_task / 4 + 1024, acc.want_seq + acc.want_seq / 4 + (1 << 16))
+    } else {
+        let bp: usize = s.seqs.iter().map(|t| t.seq.len()).sum();
+        (bp / 200 + 1024, bp * 2 + (1 << 16))
+    };
+    let fill = arena.fill(acc.gpu, cap_task, cap_seq);
+    let fp = FillRef(&fill);
+    pair_all(opt, idx, s, bufs, &|i, pb| {
+        pb.rc.mode = RescueMode::Collect;
+        pb.rc.frag = i as u32;
+        pb.rc.fill = fp;
+    });
+    let (n, want_seq, want_task) = fill.counts();
+    acc.want_seq = acc.want_seq.max(want_seq);
+    acc.want_task = acc.want_task.max(want_task);
+    // in fragment order; a fragment's calls come from one thread, in call order
+    let n_frag = s.seg_off.len();
+    let mut start = vec![0usize; n_frag + 1];
+    for b in bufs.iter() {
+        for j in &b.pb.rc.jobs {
+            start[j.frag as usize + 1] += 1;
+        }
+    }
+    for i in 0..n_frag {
+        start[i + 1] += start[i];
+    }
+    let mut at = start[..n_frag].to_vec();
+    let mut keys = vec![0i32; n];
+    let mut tix = vec![0u32; n];
+    for b in bufs.iter_mut() {
+        for j in &b.pb.rc.jobs {
+            let f = &mut at[j.frag as usize];
+            keys[*f] = j.key;
+            tix[*f] = j.tix;
+            *f += 1;
+        }
+        b.pb.rc.jobs.clear();
+        b.pb.rc.fill = FillRef::default();
+    }
+    arena.set_tasks(n);
+    let job = if n > 0 { acc.gpu.submit(arena) } else { Err(arena) };
+    Pending { job, keys, tix, start }
+}
+
+/// The replay pass with the GPU's answers (or the CPU's, if it gave none); the arena back to acc.
+fn map_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], p: Pending, acc: Option<&mut Accel>) {
+    let (arena, ok) = match p.job {
+        Ok(j) => j.wait(),
+        Err(a) => (a, false),
+    };
+    let (keys, tix, start) = (&p.keys, &p.tix, &p.start);
+    let res = arena.results();
+    if ok && res.len() == keys.len() {
+        pair_all(opt, idx, s, bufs, &|i, pb| pb.rc.replay(&keys[start[i]..start[i + 1]], &tix[start[i]..start[i + 1]], res));
+    } else {
+        pair_all(opt, idx, s, bufs, &|_, pb| pb.rc.replay(&[], &[], &[]));
+    }
+    if let Some(acc) = acc {
+        acc.free.push(arena);
+    }
+}
+
+/// worker_pipeline step 1: the batch mapped and paired; with a GPU, pairing waits for map_finish.
+fn map_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: Option<&mut Accel>) -> Option<Pending> {
     let n_seq = s.seqs.len();
     s.hits.clear();
     s.hits.resize_with(n_seq, Vec::new);
@@ -199,25 +323,12 @@ fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
         } else {
             s.pes = pestat(opt, seg_off, seg_cnt, &s.hits);
         }
-        let pes = s.pes;
-        let hits = Slots(s.hits.as_mut_ptr(), n_seq);
-        kt_for(bufs, n_frag, |i, b| {
-            if seg_cnt[i] != 2 {
-                return;
-            }
-            let off = seg_off[i] as usize;
-            // SAFETY: the two reads of fragment i are touched by this item only.
-            let (h0, h1) = unsafe { (std::mem::take(hits.get(off)), std::mem::take(hits.get(off + 1))) };
-            let mut hp = [h0, h1];
-            let len = [seqs[off].seq.len() as i32, seqs[off + 1].seq.len() as i32];
-            pair(opt, &idx.l2b, &mut hp, &pes, len, [&seqs[off].seq, &seqs[off + 1].seq], &mut b.pb);
-            let [h0, h1] = hp;
-            unsafe {
-                *hits.get(off) = h0;
-                *hits.get(off + 1) = h1;
-            }
-        });
+        if let Some(acc) = acc {
+            return Some(collect_rescue(opt, idx, s, bufs, acc));
+        }
+        pair_all(opt, idx, s, bufs, &|_, _| {});
     }
+    None
 }
 
 /// The SAM lines of fragments (start, count) of seqs/hits, appended to out (the output loop of worker_pipeline's
@@ -484,6 +595,14 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
         }
     }
     let mut bufs: Vec<WorkBuf> = (0..nt).map(|_| WorkBuf::default()).collect();
+    // SAMTOOLS_RS_ACCEL=gpu: mate rescue on the GPU (paired reads), the same output
+    let gpu = if crate::gpu::wanted() && opt.flag & F_PE != 0 && opt.flag & (F_NO_PAIRING | F_NO_ALN) == 0 && opt.max_rescue > 0 {
+        let (mat, gapo, gape) = matesw_scoring(opt);
+        Gpu::new(&mat, gapo, gape)
+    } else {
+        None
+    };
+    let mut acc = gpu.as_ref().map(|gpu| Accel { gpu, free: Vec::new(), want_seq: 0, want_task: 0 });
     // the mapping threads format only with a writer thread of its own (three batches in flight)
     let fmt_chunk = if nt.min(3).min(mem.inflight.max(1)) == 3 { mem.fmt_chunk } else { 0 };
     // SAM chunks of a batch and a half come back to be filled again
@@ -525,7 +644,7 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
     let mut buf: Vec<u8> = Vec::with_capacity(mem.out_buf.min(1 << 24) + (1 << 16));
     if depth == 1 {
         while let Some(mut s) = read_step(opt, &mut fps, vecs) {
-            map_step(opt, idx, &mut s, &mut bufs);
+            map_step(opt, idx, &mut s, &mut bufs, acc.as_mut());
             write(s, &mut buf, &mut out);
         }
         let _ = out.flush();
@@ -542,7 +661,7 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
         });
         if depth == 2 {
             for mut s in rx_r {
-                map_step(opt, idx, &mut s, &mut bufs);
+                map_step(opt, idx, &mut s, &mut bufs, acc.as_mut());
                 write(s, &mut buf, &mut out);
             }
             let _ = out.flush();
@@ -596,8 +715,18 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
                 let _ = out.flush();
             });
             let mut k = 0;
-            for mut s in rx_r {
-                map_step(opt, idx, &mut s, &mut bufs);
+            // with a GPU the loop runs a batch behind: a batch's rescue is aligned while the next one maps
+            let mut prev: Option<(Step, Option<Pending>)> = None;
+            for next in rx_r.into_iter().map(Some).chain(std::iter::once(None)) {
+                let cur = next.map(|mut s| {
+                    let p = map_start(opt, idx, &mut s, &mut bufs, acc.as_mut());
+                    (s, p)
+                });
+                let ready = if acc.is_some() { std::mem::replace(&mut prev, cur) } else { cur };
+                let Some((mut s, p)) = ready else { continue };
+                if let Some(p) = p {
+                    map_finish(opt, idx, &mut s, &mut bufs, p, acc.as_mut());
+                }
                 if k > 0 && rx_done.recv().is_err() {
                     break;
                 }
@@ -622,8 +751,17 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
             }
             let _ = out.flush();
         });
-        for mut s in rx_r {
-            map_step(opt, idx, &mut s, &mut bufs);
+        let mut prev: Option<(Step, Option<Pending>)> = None;
+        for next in rx_r.into_iter().map(Some).chain(std::iter::once(None)) {
+            let cur = next.map(|mut s| {
+                let p = map_start(opt, idx, &mut s, &mut bufs, acc.as_mut());
+                (s, p)
+            });
+            let ready = if acc.is_some() { std::mem::replace(&mut prev, cur) } else { cur };
+            let Some((mut s, p)) = ready else { continue };
+            if let Some(p) = p {
+                map_finish(opt, idx, &mut s, &mut bufs, p, acc.as_mut());
+            }
             if tx_w.send(s).is_err() {
                 break;
             }
