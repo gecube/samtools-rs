@@ -58,6 +58,22 @@ pub fn find_byte(s: &[u8], c: u8) -> Option<usize> {
 
 pub use slice::{ALL_FIELDS, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_QUAL, SAM_RNAME, SAM_RNEXT, SAM_SEQ};
 
+/// fd->ooc: why cram_next_slice stopped reading containers. With threads it reads ahead of the decoders, so it
+/// keeps returning the slices it queued before it says why it stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ooc {
+    /// It has not.
+    No,
+    /// The end of the range: EOF.
+    Range,
+    /// With threads, no container could be read: fd->eof as cram_read_container left it (0 a read error, 1 the
+    /// end of the file, 2 the end without the EOF container). htslib 1.25 makes that 1 (htslib#2238, htslib#2251).
+    End,
+    /// With threads, a read error in a container's compression header or a slice, after which htslib 1.25
+    /// returns at once and drops the slices already queued (htslib#2252).
+    Err,
+}
+
 /// cram_range: refid -2 none, -1 unmapped.
 #[derive(Clone, Copy)]
 struct Range {
@@ -217,7 +233,7 @@ pub struct CramReader {
     slice: Option<Slice>,
     range: Range,
     eof: i32,
-    ooc: bool,
+    ooc: Ooc,
     empty_container: bool,
     unsorted: bool,
     index: Option<index::Crai>,
@@ -234,8 +250,8 @@ pub fn is_cram(head: &[u8]) -> bool {
 
 impl Drop for CramReader {
     /// hts_close of a CRAM opened for reading: the data ended without the EOF container (cram_eof() == 2, set by
-    /// cram_read_container). With decoding threads htslib 1.25 has overwritten that with 1 by then (htslib#2238), and
-    /// so has next_slice_mt, so nothing is printed.
+    /// cram_read_container). With decoding threads htslib 1.25 has overwritten that with 1 by then and prints nothing
+    /// (htslib#2251); the port keeps it, as without threads (NOTES.md, "Deliberate differences").
     fn drop(&mut self) {
         if self.eof == 2 {
             crate::hts::hts_log_warning("hts_close", "EOF marker is absent. The input is probably truncated");
@@ -311,7 +327,7 @@ impl CramReader {
             slice: None,
             range: Range { refid: -2, start: 0, end: 0 },
             eof: 1,
-            ooc: false,
+            ooc: Ooc::No,
             empty_container: false,
             unsorted: false,
             index: None,
@@ -422,7 +438,7 @@ impl CramReader {
                 && (c.c.ref_seq_id < self.range.refid
                     || (self.range.refid >= 0 && c.c.ref_seq_id == self.range.refid && c.c.ref_seq_start + c.c.ref_seq_span - 1 < self.range.start))
             {
-                self.ooc = false;
+                self.ooc = Ooc::No;
                 self.drain();
                 if !self.inp.skip(c.c.length as i64) {
                     return None;
@@ -463,7 +479,7 @@ impl CramReader {
             self.ctr = None;
         }
         loop {
-            if self.ooc {
+            if self.ooc != Ooc::No {
                 break;
             }
             let need_new = match &self.ctr {
@@ -483,18 +499,18 @@ impl CramReader {
                 if self.range.refid != -2 && c.c.ref_seq_id != -2 {
                     if c.c.ref_seq_id != self.range.refid {
                         self.ctr = None;
-                        self.ooc = true;
+                        self.ooc = Ooc::Range;
                         break;
                     }
                     if self.range.refid != -1 && c.c.ref_seq_start > self.range.end {
                         self.ctr = None;
-                        self.ooc = true;
+                        self.ooc = Ooc::Range;
                         break;
                     }
                     if self.range.refid != -1 && c.c.ref_seq_start + c.c.ref_seq_span - 1 < self.range.start {
                         let skip = c.c.length as i64;
                         self.ctr = None;
-                        self.ooc = false;
+                        self.ooc = Ooc::No;
                         if !self.inp.skip(skip) {
                             return Err(());
                         }
@@ -518,11 +534,11 @@ impl CramReader {
             s.max_rec = s.hdr.num_records.max(0) as usize;
             if self.range.refid != -2 && s.hdr.ref_seq_id != -2 {
                 if s.hdr.ref_seq_id != self.range.refid {
-                    self.ooc = true;
+                    self.ooc = Ooc::Range;
                     break;
                 }
                 if self.range.refid != -1 && s.hdr.ref_seq_start > self.range.end {
-                    self.ooc = true;
+                    self.ooc = Ooc::Range;
                     break;
                 }
                 if self.range.refid != -1 && s.hdr.ref_seq_start + s.hdr.ref_seq_span - 1 < self.range.start {
@@ -663,7 +679,7 @@ impl CramReader {
             if let Some((c, sl)) = self.mt.as_mut().unwrap().pending.take() {
                 c_next = Some(c);
                 s_next = Some(sl);
-            } else if !self.ooc {
+            } else if self.ooc == Ooc::No {
                 let mut fresh = false;
                 let mut c = loop {
                     // empty_container: a container with slices left to read (a new one counts, even with no
@@ -692,7 +708,7 @@ impl CramReader {
                     let mut cont = loop {
                         match self.read_cont() {
                             None => {
-                                self.ooc = true;
+                                self.ooc = Ooc::End;
                                 break None;
                             }
                             Some(c) if c.c.length != 0 => break Some(c),
@@ -705,13 +721,14 @@ impl CramReader {
                             || (self.range.refid != -1 && cont.c.ref_seq_start > self.range.end)
                         {
                             self.mt.as_mut().unwrap().ctr_mt = None;
-                            self.ooc = true;
+                            self.ooc = Ooc::Range;
                             break None;
                         }
                         if self.range.refid != -1 && cont.c.ref_seq_start + cont.c.ref_seq_span - 1 < self.range.start {
-                            self.ooc = false;
+                            self.ooc = Ooc::No;
                             if !self.inp.skip(cont.c.length as i64) {
-                                return Err(());
+                                self.ooc = Ooc::Err;
+                                break None;
                             }
                             c_next = self.mt.as_ref().unwrap().ctr_mt.clone();
                             continue;
@@ -719,7 +736,8 @@ impl CramReader {
                     }
                     let mut cont = cont;
                     if !self.read_comp(&mut cont) {
-                        return Err(());
+                        self.ooc = Ooc::Err;
+                        break None;
                     }
                     let max_slice = cont.max_slice;
                     let cr = Rc::new(MtCont { c: cont.c, comp: cont.comp, curr_slice: Cell::new(0), curr_slice_mt: Cell::new(0), max_slice });
@@ -728,14 +746,17 @@ impl CramReader {
                     fresh = true;
                 };
                 let Some(c) = c.take() else { break };
-                let mut sl = slice::read_slice(&mut self.inp, self.major, self.decode_md).ok_or(())?;
+                let Some(mut sl) = slice::read_slice(&mut self.inp, self.major, self.decode_md) else {
+                    self.ooc = Ooc::Err;
+                    break;
+                };
                 c.curr_slice_mt.set(c.curr_slice_mt.get() + 1);
                 sl.slice_num = c.curr_slice_mt.get();
                 sl.curr_rec = 0;
                 sl.max_rec = sl.hdr.num_records.max(0) as usize;
                 if self.range.refid != -2 && sl.hdr.ref_seq_id != -2 {
                     if sl.hdr.ref_seq_id != self.range.refid || (self.range.refid != -1 && sl.hdr.ref_seq_start > self.range.end) {
-                        self.ooc = true;
+                        self.ooc = Ooc::Range;
                         break;
                     }
                     if self.range.refid != -1 && sl.hdr.ref_seq_start + sl.hdr.ref_seq_span - 1 < self.range.start {
@@ -765,9 +786,15 @@ impl CramReader {
                 break;
             }
         }
+        // The queued slices are all returned before the reason reading stopped, as without threads. htslib 1.25
+        // sets fd->eof to 1 here whatever the reason; the port keeps it as the fix proposed in htslib#2238 does.
         let m = self.mt.as_mut().unwrap();
-        if self.ooc && m.pool.is_empty() {
-            self.eof = 1;
+        if self.ooc != Ooc::No && m.pool.is_empty() {
+            match self.ooc {
+                Ooc::Range => self.eof = 1,
+                Ooc::Err => self.eof = 0,
+                _ => {}
+            }
             return Ok(false);
         }
         let Some(d) = m.pool.next_result_wait() else {
@@ -956,7 +983,7 @@ impl CramReader {
             self.range = r;
             return Ok(false);
         };
-        self.ooc = false;
+        self.ooc = Ooc::No;
         self.drain();
         if !self.inp.seek(e.offset as u64) {
             self.range = r;
@@ -976,7 +1003,7 @@ impl CramReader {
                 m.ctr_mt = None;
             }
             self.drop_slice();
-            self.ooc = false;
+            self.ooc = Ooc::No;
             self.eof = 0;
         }
         Ok(true)
