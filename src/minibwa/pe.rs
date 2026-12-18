@@ -307,7 +307,17 @@ fn pair_hits(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], r
 }
 
 /// mb_ungap: a Hough-transform-like search for the best ungapped diagonal by k-mer hits.
-fn ungap(qseq: &[u8], tseq: &[u8], kmer: i32, mt: i32, max_i: &mut i32, n_good: &mut i32, n_kmer: &mut i32) -> i32 {
+/// ungap's scratch, one per pairing thread: the k-mer table, all zero between calls (a call clears the entries its
+/// query set), and the diagonal counts. The C allocates and zeroes both per call.
+#[derive(Default)]
+pub struct UgBuf {
+    h: Vec<u16>,
+    a: Vec<i32>,
+    refs: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ungap(qseq: &[u8], tseq: &[u8], kmer: i32, mt: i32, max_i: &mut i32, n_good: &mut i32, n_kmer: &mut i32, ug: &mut UgBuf) -> i32 {
     const C2T: [u8; 4] = [0, 3, 2, 3];
     const G2A: [u8; 4] = [0, 1, 0, 3];
     let (qlen, tlen) = (qseq.len(), tseq.len());
@@ -319,8 +329,13 @@ fn ungap(qseq: &[u8], tseq: &[u8], kmer: i32, mt: i32, max_i: &mut i32, n_good: 
     if qlen >= u16::MAX as usize {
         return 0;
     }
-    let mut a = vec![0i32; tlen];
-    let mut h = vec![0u16; cap];
+    if ug.h.len() != cap {
+        ug.h.clear();
+        ug.h.resize(cap, 0);
+    }
+    ug.a.clear();
+    ug.a.resize(tlen, 0);
+    let (h, a) = (&mut ug.h, &mut ug.a);
     let conv = |c: u8| -> u8 {
         match mt {
             1 => C2T[c as usize],
@@ -365,6 +380,20 @@ fn ungap(qseq: &[u8], tseq: &[u8], kmer: i32, mt: i32, max_i: &mut i32, n_good: 
         }
     }
     *n_good = a.iter().filter(|&&v| v > max >> 1).count() as i32;
+    // the table back to all zero: the entries the query set
+    let (mut x, mut l) = (0u16, 0i32);
+    for &c in qseq {
+        if c < 4 {
+            x = ((x as u32) << 2 | conv(c) as u32) as u16 & mask;
+            l += 1;
+            if l >= kmer {
+                h[x as usize] = 0;
+            }
+        } else {
+            x = 0;
+            l = 0;
+        }
+    }
     max
 }
 
@@ -429,7 +458,7 @@ fn matesw_align(opt: &Opt, qseq: &mut [u8], tseq: &mut [u8], h: &mut Hit, min_sc
 
 /// mb_matesw_core: the mate of h0 looked for in each permitted orientation's window; a rescued hit is appended to h1.
 #[allow(clippy::too_many_arguments)]
-fn matesw_core(opt: &Opt, l2b: &L2b, pes: &[PeStat; 4], h0: &Hit, r0: usize, seq: &mut [Vec<u8>; 2], mt0: i32, h1: &mut Vec<Hit>, min_sc: i32, ez: &mut Ez, kb: &mut KswBuf) -> Option<usize> {
+fn matesw_core(opt: &Opt, l2b: &L2b, pes: &[PeStat; 4], h0: &Hit, r0: usize, seq: &mut [Vec<u8>; 2], mt0: i32, h1: &mut Vec<Hit>, min_sc: i32, ez: &mut Ez, kb: &mut KswBuf, ug: &mut UgBuf) -> Option<usize> {
     let len = seq[0].len() as i64;
     let skip: [bool; 4] = [pes[0].failed, pes[1].failed, pes[2].failed, pes[3].failed];
     if skip.iter().all(|&s| s) {
@@ -455,10 +484,12 @@ fn matesw_core(opt: &Opt, l2b: &L2b, pes: &[PeStat; 4], h0: &Hit, r0: usize, seq
         if te - ts > len {
             let (mut ts2, mut te2) = (ts, te);
             let (mut max_i, mut n_good, mut n_kmer) = (0, 0, 0);
-            let mut refs = vec![0u8; (te - ts) as usize];
+            let mut refs = std::mem::take(&mut ug.refs);
+            refs.clear();
+            refs.resize((te - ts) as usize, 0);
             let mt = if is_rev != 0 { match mt0 { 0 => 0, 1 => 2, _ => 1 } } else { mt0 };
             l2b.getseq(h0.tid, ts, te, &mut refs);
-            let max_ug = ungap(&seq[is_rev], &refs, 7, mt, &mut max_i, &mut n_good, &mut n_kmer);
+            let max_ug = ungap(&seq[is_rev], &refs, 7, mt, &mut max_i, &mut n_good, &mut n_kmer, ug);
             if max_ug >= 10 && max_ug as i64 >= len >> 1 && n_good == 1 {
                 ts2 = ts + max_i as i64 - len / 2;
                 te2 = ts2 + len * 2;
@@ -474,6 +505,7 @@ fn matesw_core(opt: &Opt, l2b: &L2b, pes: &[PeStat; 4], h0: &Hit, r0: usize, seq
                 let (a, b) = ((ts2 - ts) as usize, (te2 - ts) as usize);
                 matesw_align(opt, &mut seq[is_rev], &mut refs[a..b], &mut ht, min_sc, mt, ez, kb);
             }
+            ug.refs = refs;
             if ht.p.is_some() {
                 ht.tid = h0.tid;
                 ht.ts += ts2;
@@ -493,7 +525,7 @@ fn matesw_core(opt: &Opt, l2b: &L2b, pes: &[PeStat; 4], h0: &Hit, r0: usize, seq
 }
 
 #[allow(clippy::too_many_arguments)]
-fn matesw(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], paux0: &PairAux, qseq: [&[u8]; 2], is_meth: bool, ez: &mut Ez, kb: &mut KswBuf) -> i32 {
+fn matesw(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], paux0: &PairAux, qseq: [&[u8]; 2], is_meth: bool, ez: &mut Ez, kb: &mut KswBuf, ug: &mut UgBuf) -> i32 {
     if opt.max_rescue == 0 {
         return 0;
     }
@@ -542,7 +574,7 @@ fn matesw(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], paux
             (&y[0], &mut x[0])
         };
         let h0 = &h0s[j];
-        let res = matesw_core(opt, l2b, pes, h0, r, &mut qs[1 - r], mt, h1s, min_sc[1 - r], ez, kb);
+        let res = matesw_core(opt, l2b, pes, h0, r, &mut qs[1 - r], mt, h1s, min_sc[1 - r], ez, kb, ug);
         if let Some(k) = res {
             let sc = pair_score(h0, &h1s[k], pes, opt.a) as i32;
             if sc > max[r] {
@@ -566,6 +598,7 @@ pub struct PairBuf {
     kb: KswBuf,
     cov: Vec<u64>,
     w: Vec<usize>,
+    ug: UgBuf,
 }
 
 /// mb_pair: the best pair chosen (and mapping qualities set) for one read pair's hits.
@@ -584,7 +617,7 @@ pub fn pair(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], ql
     let do_matesw = !(paux.n_pp > 0 && paux.score == paux.sub_sc);
     if do_matesw && opt.max_rescue > 0 {
         let sub_diff = if opt.a + opt.b > opt.q + opt.e { opt.a + opt.b } else { opt.q + opt.e };
-        if matesw(opt, l2b, hit, pes, &paux, qseq, is_meth, &mut pb.ez, &mut pb.kb) > 0 {
+        if matesw(opt, l2b, hit, pes, &paux, qseq, is_meth, &mut pb.ez, &mut pb.kb, &mut pb.ug) > 0 {
             for r in 0..2 {
                 for h in hit[r].iter_mut() {
                     if !h.rescued {
@@ -723,5 +756,86 @@ pub fn pair(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], ql
     if reset_sam_pri {
         set_sam_pri(&mut hit[0], opt.flag & F_PRIMARY5 != 0);
         set_sam_pri(&mut hit[1], opt.flag & F_PRIMARY5 != 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ungap as the C has it, its tables allocated and zeroed per call: the reference.
+    fn ungap_c(qseq: &[u8], tseq: &[u8], kmer: i32, mt: i32) -> (i32, i32, i32, i32) {
+        const C2T: [u8; 4] = [0, 3, 2, 3];
+        const G2A: [u8; 4] = [0, 1, 0, 3];
+        let conv = |c: u8| -> u8 {
+            match mt {
+                1 => C2T[c as usize],
+                2 => G2A[c as usize],
+                _ => c,
+            }
+        };
+        let cap = 1usize << (kmer * 2);
+        let mask = (cap - 1) as u16;
+        let (mut max_i, mut n_kmer) = (-1i32, 0i32);
+        let mut a = vec![0i32; tseq.len()];
+        let mut h = vec![0u16; cap];
+        let (mut x, mut l) = (0u16, 0i32);
+        for (i, &c) in qseq.iter().enumerate() {
+            if c < 4 {
+                x = ((x as u32) << 2 | conv(c) as u32) as u16 & mask;
+                l += 1;
+                if l >= kmer {
+                    if h[x as usize] == 0 {
+                        n_kmer += 1;
+                    }
+                    h[x as usize] = i as u16;
+                }
+            } else {
+                (x, l) = (0, 0);
+            }
+        }
+        let (mut x, mut l) = (0u16, 0i32);
+        for (i, &c) in tseq.iter().enumerate() {
+            if c < 4 {
+                x = ((x as u32) << 2 | conv(c) as u32) as u16 & mask;
+                l += 1;
+                if l >= kmer && h[x as usize] > 0 && i >= h[x as usize] as usize {
+                    a[i - h[x as usize] as usize] += 1;
+                }
+            } else {
+                (x, l) = (0, 0);
+            }
+        }
+        let mut max = 0i32;
+        for (i, &v) in a.iter().enumerate() {
+            if max < v {
+                max = v;
+                max_i = i as i32;
+            }
+        }
+        (max, max_i, a.iter().filter(|&&v| v > max >> 1).count() as i32, n_kmer)
+    }
+
+    /// A run of calls through one UgBuf (its table cleared by each call) answers as the C's fresh tables do.
+    #[test]
+    fn ungap_reused_table_matches_c() {
+        let mut s = 11u64;
+        let mut ug = UgBuf::default();
+        for it in 0..3000 {
+            let base = |s: &mut u64| if crate::util::splitmix64(s) % 40 == 0 { 4 } else { (crate::util::splitmix64(s) % 4) as u8 };
+            let ql = 1 + (crate::util::splitmix64(&mut s) % 300) as usize;
+            let q: Vec<u8> = (0..ql).map(|_| base(&mut s)).collect();
+            let tl = (crate::util::splitmix64(&mut s) % 1500) as usize;
+            let mut t: Vec<u8> = (0..tl).map(|_| base(&mut s)).collect();
+            if tl > ql && it % 2 == 0 {
+                let at = (crate::util::splitmix64(&mut s) % (tl - ql) as u64) as usize;
+                t[at..at + ql].copy_from_slice(&q);
+            }
+            let mt = (it % 3) as i32;
+            let (mut max_i, mut n_good, mut n_kmer) = (0, 0, 0);
+            let max = ungap(&q, &t, 7, mt, &mut max_i, &mut n_good, &mut n_kmer, &mut ug);
+            assert_eq!((max, max_i, n_good, n_kmer), ungap_c(&q, &t, 7, mt), "it {it}");
+            assert!(ug.h.iter().all(|&v| v == 0), "it {it}: the table is not back to zero");
+        }
     }
 }

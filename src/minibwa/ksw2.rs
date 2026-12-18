@@ -439,33 +439,8 @@ pub fn extz2_k<S: V>(buf: &mut KswBuf, qlen: i32, query: &[u8], tlen: i32, targe
                     *h.add(en0 as usize) = he;
                     max_h = he;
                     max_t = en0;
-                    let mut max_h_ = S::set1_32(max_h);
-                    let mut max_t_ = S::set1_32(max_t);
-                    let qe_ = S::set1_32(q as i32 + e as i32);
-                    let mut t = st0;
-                    while t < en1 {
-                        let hp = h.add(t as usize) as *mut u8;
-                        let mut h1 = S::load(hp);
-                        let tv = S::setr32(*v8p.add(t as usize) as i32, *v8p.add(t as usize + 1) as i32, *v8p.add(t as usize + 2) as i32, *v8p.add(t as usize + 3) as i32);
-                        h1 = h1.add32(tv);
-                        h1 = h1.sub32(qe_);
-                        h1.store(hp);
-                        let t_ = S::set1_32(t);
-                        let tmp = h1.cmpgt32(max_h_);
-                        max_h_ = S::blendv(max_h_, h1, tmp);
-                        max_t_ = S::blendv(max_t_, t_, tmp);
-                        t += 4;
-                    }
-                    let mut hh = [0i32; 4];
-                    let mut tt = [0i32; 4];
-                    max_h_.store(hh.as_mut_ptr() as *mut u8);
-                    max_t_.store(tt.as_mut_ptr() as *mut u8);
-                    for i in 0..4 {
-                        if max_h < hh[i] {
-                            max_h = hh[i];
-                            max_t = tt[i] + i as i32;
-                        }
-                    }
+                    (max_h, max_t) = S::exact_max::<true>(h, v8p, qe, st0, en1, max_h, max_t);
+                    let mut t = en1;
                     while t < en0 {
                         let hp = h.add(t as usize);
                         *hp += *v8p.add(t as usize) as i32 - qe;
@@ -880,33 +855,8 @@ pub fn extd2_k<S: V>(buf: &mut KswBuf, qlen: i32, query: &[u8], tlen: i32, targe
                     *h.add(en0 as usize) = he;
                     max_h = he;
                     max_t = en0;
-                    let mut max_h_ = S::set1_32(max_h);
-                    let mut max_t_ = S::set1_32(max_t);
-                    let mut t_ = S::set1_32(st0);
-                    let t4_ = S::set1_32(4);
-                    let mut t = st0;
-                    while t < en1 {
-                        let hp = h.add(t as usize) as *mut u8;
-                        let mut h1 = S::load(hp);
-                        let v_ = S::i8x4_to_i32x4(v8p.add(t as usize));
-                        h1 = h1.add32(v_);
-                        h1.store(hp);
-                        let tmp = h1.cmpgt32(max_h_);
-                        max_h_ = max_h_.max32(h1);
-                        max_t_ = S::blendv(max_t_, t_, tmp);
-                        t_ = t_.add32(t4_);
-                        t += 4;
-                    }
-                    let mut hh = [0i32; 4];
-                    let mut tt = [0i32; 4];
-                    max_h_.store(hh.as_mut_ptr() as *mut u8);
-                    max_t_.store(tt.as_mut_ptr() as *mut u8);
-                    for i in 0..4 {
-                        if max_h < hh[i] {
-                            max_h = hh[i];
-                            max_t = tt[i] + i as i32;
-                        }
-                    }
+                    (max_h, max_t) = S::exact_max::<false>(h, v8p as *const u8, 0, st0, en1, max_h, max_t);
+                    let mut t = en1;
                     while t < en0 {
                         let hp = h.add(t as usize);
                         *hp += *v8p.add(t as usize) as i32;
@@ -1331,6 +1281,75 @@ mod tests {
 
     fn rng(s: &mut u64) -> u64 {
         crate::util::splitmix64(s)
+    }
+
+    /// extd2 timed on a corpus of real calls, one thread, best of 5 (`cargo test --release --bin minibwa
+    /// extd2_corpus_bench -- --ignored --nocapture`). MB_EXTD2_CORPUS: records of qlen, tlen, w, zdrop, end_bonus,
+    /// flag (i32, little-endian), m, q, e, q2, e2 (i8), mat (m * m bytes), query, target. MB_EXTD2_EXPECT=FILE: every
+    /// Ez compared with FILE's (written when it does not exist), to keep a change to the kernel byte for byte.
+    #[test]
+    #[ignore]
+    fn extd2_corpus_bench() {
+        let Some(path) = std::env::var_os("MB_EXTD2_CORPUS") else { return };
+        let d = std::fs::read(path).unwrap();
+        struct R { a: [i32; 6], g: [i8; 5], mat: Vec<i8>, q: Vec<u8>, t: Vec<u8> }
+        let mut recs = Vec::new();
+        let mut o = 0;
+        let i32at = |o: usize| i32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        while o + 29 <= d.len() {
+            let a = [i32at(o), i32at(o + 4), i32at(o + 8), i32at(o + 12), i32at(o + 16), i32at(o + 20)];
+            let g = [d[o + 24] as i8, d[o + 25] as i8, d[o + 26] as i8, d[o + 27] as i8, d[o + 28] as i8];
+            o += 29;
+            let mm = (g[0] as usize) * (g[0] as usize);
+            let mat: Vec<i8> = d[o..o + mm].iter().map(|&x| x as i8).collect();
+            o += mm;
+            let q = d[o..o + a[0] as usize].to_vec();
+            o += a[0] as usize;
+            let t = d[o..o + a[1] as usize].to_vec();
+            o += a[1] as usize;
+            recs.push(R { a, g, mat, q, t });
+        }
+        let cells: f64 = recs.iter().map(|r| r.a[0] as f64 * r.a[1] as f64).sum();
+        let cig = recs.iter().filter(|r| r.a[5] & EZ_SCORE_ONLY == 0).count();
+        let amax = recs.iter().filter(|r| r.a[5] & EZ_APPROX_MAX != 0).count();
+        let extz = recs.iter().filter(|r| r.a[5] & EZ_EXTZ_ONLY != 0).count();
+        let mut ql: Vec<i32> = recs.iter().map(|r| r.a[0]).collect();
+        let mut tl: Vec<i32> = recs.iter().map(|r| r.a[1]).collect();
+        let mut ws: Vec<i32> = recs.iter().map(|r| r.a[2]).collect();
+        ql.sort();
+        tl.sort();
+        ws.sort();
+        let med = |v: &Vec<i32>| (v[v.len() / 10], v[v.len() / 2], v[v.len() * 9 / 10]);
+        eprintln!("{} calls, {:.3e} cells (qlen x tlen); with CIGAR {cig}, APPROX_MAX {amax}, EXTZ_ONLY {extz}; qlen p10/50/90 {:?}, tlen {:?}, w {:?}", recs.len(), cells, med(&ql), med(&tl), med(&ws));
+        let mut kb = KswBuf::default();
+        let mut ez = Ez::default();
+        let mut out: Vec<u8> = Vec::new();
+        let mut best = f64::MAX;
+        for round in 0..5 {
+            let t0 = std::time::Instant::now();
+            for r in &recs {
+                extd2(&mut kb, r.a[0], &r.q, r.a[1], &r.t, r.g[0], &r.mat, r.g[1], r.g[2], r.g[3], r.g[4], r.a[2], r.a[3], r.a[4], r.a[5], &mut ez);
+                if round == 0 {
+                    out.extend_from_slice(format!("{:?}\n", ez).as_bytes());
+                }
+            }
+            best = best.min(t0.elapsed().as_secs_f64());
+        }
+        eprintln!("extd2: best {:.3} s, {:.0} ns/call", best, best * 1e9 / recs.len() as f64);
+        if let Some(e) = std::env::var_os("MB_EXTD2_EXPECT") {
+            match std::fs::read(&e) {
+                Ok(want) => {
+                    let (a, b): (Vec<&[u8]>, Vec<&[u8]>) = (out.split(|&c| c == b'\n').collect(), want.split(|&c| c == b'\n').collect());
+                    let bad = a.iter().zip(&b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len());
+                    eprintln!("compared with {:?}: {} of {} differ", e, bad, recs.len());
+                    assert_eq!(bad, 0);
+                }
+                Err(_) => {
+                    std::fs::write(&e, &out).unwrap();
+                    eprintln!("wrote {:?}", e);
+                }
+            }
+        }
     }
 
     /// The scalar lanes (the x86-64 fallback, and SSE's semantics) give NEON's results on random alignments.

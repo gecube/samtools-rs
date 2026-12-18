@@ -48,6 +48,54 @@ pub trait V: Copy {
     fn le_u8(a: Self, b: Self) -> bool;
     /// every i16 of a <= the one of b (signed)
     fn le_i16(a: Self, b: Self) -> bool;
+
+    /// The exact maximum of an anti-diagonal in extz2 and extd2, the C's SSE loop: over cells st0..en1 (en1 - st0 a
+    /// multiple of 4) H[t] += v[t] - sub (extz2: v unsigned, sub q + e; extd2: v signed, sub 0), four at a time, each 32-bit lane keeping the first H strictly above its running maximum (from
+    /// max_h at max_t); then lanes 0 to 3 in turn replace (max_h, max_t) where strictly larger. Returns the new pair.
+    ///
+    /// SAFETY: h and v are readable (h writable) over st0..en1.
+    #[inline(always)]
+    unsafe fn exact_max<const UNSIGNED: bool>(h: *mut i32, v: *const u8, sub: i32, st0: i32, en1: i32, mut max_h: i32, mut max_t: i32) -> (i32, i32) {
+        let sub_ = Self::set1_32(sub);
+        let mut max_h_ = Self::set1_32(max_h);
+        let mut max_t_ = Self::set1_32(max_t);
+        let mut t_ = Self::set1_32(st0);
+        let t4_ = Self::set1_32(4);
+        let mut t = st0;
+        while t < en1 {
+            // SAFETY: t..t + 4 is inside st0..en1.
+            unsafe {
+                let hp = h.add(t as usize) as *mut u8;
+                let p = v.add(t as usize);
+                let w = if UNSIGNED {
+                    Self::setr32(*p as i32, *p.add(1) as i32, *p.add(2) as i32, *p.add(3) as i32)
+                } else {
+                    Self::i8x4_to_i32x4(p as *const i8)
+                };
+                let h1 = Self::load(hp).add32(w).sub32(sub_);
+                h1.store(hp);
+                let tmp = h1.cmpgt32(max_h_);
+                max_h_ = max_h_.max32(h1);
+                max_t_ = Self::blendv(max_t_, t_, tmp);
+            }
+            t_ = t_.add32(t4_);
+            t += 4;
+        }
+        let mut hh = [0i32; 4];
+        let mut tt = [0i32; 4];
+        // SAFETY: 16 bytes each.
+        unsafe {
+            max_h_.store(hh.as_mut_ptr() as *mut u8);
+            max_t_.store(tt.as_mut_ptr() as *mut u8);
+        }
+        for i in 0..4 {
+            if max_h < hh[i] {
+                max_h = hh[i];
+                max_t = tt[i] + i as i32;
+            }
+        }
+        (max_h, max_t)
+    }
 }
 
 /// The scalar reference (the fallback where neither NEON nor SSE4.1 is there).
@@ -289,6 +337,86 @@ pub mod neon {
 
     // SAFETY (for every method): NEON is part of the aarch64 baseline.
     impl V for Neon {
+        /// The trait's exact_max, 16 cells a load: four accumulators (cells t + 4k + i, k = 0..3) per lane i keep the
+        /// first strictly larger H of their cells, each from (max_h, max_t); merged, a lane holds its maximum at the
+        /// smallest position among its accumulators, which is where the C's one accumulator stops (the first cell
+        /// reaching the lane's maximum; the starting pair where no cell exceeds it). Positions are kept whole, not
+        /// as the C's row of t plus the lane.
+        #[inline(always)]
+        unsafe fn exact_max<const UNSIGNED: bool>(h: *mut i32, v: *const u8, sub: i32, st0: i32, en1: i32, mut max_h: i32, mut max_t: i32) -> (i32, i32) {
+            // SAFETY: h and v cover st0..en1 (the caller's contract); every access below stays inside.
+            unsafe {
+                let sv = vdupq_n_s32(sub);
+                let ih = vdupq_n_s32(max_h);
+                let it = vdupq_n_s32(max_t);
+                let (mut m0, mut m1, mut m2, mut m3) = (ih, ih, ih, ih);
+                let (mut p0, mut p1, mut p2, mut p3) = (it, it, it, it);
+                let lane: [i32; 4] = [0, 1, 2, 3];
+                let mut tv = vaddq_s32(vdupq_n_s32(st0), vld1q_s32(lane.as_ptr()));
+                let (c4, c8, c12, c16) = (vdupq_n_s32(4), vdupq_n_s32(8), vdupq_n_s32(12), vdupq_n_s32(16));
+                let mut t = st0;
+                while t + 16 <= en1 {
+                    // 16 bytes widened to 16 bits: signed, or unsigned (at most 255, so the same as signed after)
+                    let (lo, hi) = if UNSIGNED {
+                        let x = vld1q_u8(v.add(t as usize));
+                        (vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(x))), vreinterpretq_s16_u16(vmovl_high_u8(x)))
+                    } else {
+                        let x = vld1q_s8(v.add(t as usize) as *const i8);
+                        (vmovl_s8(vget_low_s8(x)), vmovl_high_s8(x))
+                    };
+                    let hp = h.add(t as usize);
+                    let h0 = vsubq_s32(vaddq_s32(vld1q_s32(hp), vmovl_s16(vget_low_s16(lo))), sv);
+                    let h1 = vsubq_s32(vaddq_s32(vld1q_s32(hp.add(4)), vmovl_high_s16(lo)), sv);
+                    let h2 = vsubq_s32(vaddq_s32(vld1q_s32(hp.add(8)), vmovl_s16(vget_low_s16(hi))), sv);
+                    let h3 = vsubq_s32(vaddq_s32(vld1q_s32(hp.add(12)), vmovl_high_s16(hi)), sv);
+                    vst1q_s32(hp, h0);
+                    vst1q_s32(hp.add(4), h1);
+                    vst1q_s32(hp.add(8), h2);
+                    vst1q_s32(hp.add(12), h3);
+                    p0 = vbslq_s32(vcgtq_s32(h0, m0), tv, p0);
+                    m0 = vmaxq_s32(m0, h0);
+                    p1 = vbslq_s32(vcgtq_s32(h1, m1), vaddq_s32(tv, c4), p1);
+                    m1 = vmaxq_s32(m1, h1);
+                    p2 = vbslq_s32(vcgtq_s32(h2, m2), vaddq_s32(tv, c8), p2);
+                    m2 = vmaxq_s32(m2, h2);
+                    p3 = vbslq_s32(vcgtq_s32(h3, m3), vaddq_s32(tv, c12), p3);
+                    m3 = vmaxq_s32(m3, h3);
+                    tv = vaddq_s32(tv, c16);
+                    t += 16;
+                }
+                while t < en1 {
+                    let hp = h.add(t as usize);
+                    let w = std::ptr::read_unaligned(v.add(t as usize) as *const u32) as u64;
+                    let x = if UNSIGNED { vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(w))) } else { vmovl_s8(vcreate_s8(w)) };
+                    let h0 = vsubq_s32(vaddq_s32(vld1q_s32(hp), vmovl_s16(vget_low_s16(x))), sv);
+                    vst1q_s32(hp, h0);
+                    p0 = vbslq_s32(vcgtq_s32(h0, m0), tv, p0);
+                    m0 = vmaxq_s32(m0, h0);
+                    tv = vaddq_s32(tv, c4);
+                    t += 4;
+                }
+                // per lane: the maximum, at the smallest position holding it
+                let m = vmaxq_s32(vmaxq_s32(m0, m1), vmaxq_s32(m2, m3));
+                let big = vdupq_n_s32(i32::MAX);
+                let q0 = vbslq_s32(vceqq_s32(m0, m), p0, big);
+                let q1 = vbslq_s32(vceqq_s32(m1, m), p1, big);
+                let q2 = vbslq_s32(vceqq_s32(m2, m), p2, big);
+                let q3 = vbslq_s32(vceqq_s32(m3, m), p3, big);
+                let p = vminq_s32(vminq_s32(q0, q1), vminq_s32(q2, q3));
+                // lanes 0 to 3 in turn, strictly larger: the lowest lane holding the largest maximum, if above max_h
+                let mx = vmaxvq_s32(m);
+                if mx > max_h {
+                    let idx: [i32; 4] = [0, 1, 2, 3];
+                    let k = vminvq_s32(vbslq_s32(vceqq_s32(m, vdupq_n_s32(mx)), vld1q_s32(idx.as_ptr()), vdupq_n_s32(4)));
+                    let mut pp = [0i32; 4];
+                    vst1q_s32(pp.as_mut_ptr(), p);
+                    max_h = mx;
+                    max_t = pp[k as usize];
+                }
+                (max_h, max_t)
+            }
+        }
+
         #[inline(always)]
         unsafe fn load(p: *const u8) -> Self {
             Neon(unsafe { vld1q_u8(p) })

@@ -165,15 +165,46 @@ fn get_bases(pac: &[u64], st: u64, out: &mut [u8]) {
     let mut k = 0usize;
     let n = out.len();
     while k < n {
-        let w = pac[(i >> 5) as usize] >> ((i & 31) << 1);
         let m = (32 - (i & 31) as usize).min(n - k);
-        let mut x = w;
-        for o in &mut out[k..k + m] {
-            *o = (x & 3) as u8;
-            x >>= 2;
+        if m == 32 {
+            word_bases(pac[(i >> 5) as usize], &mut out[k..k + 32]);
+        } else {
+            let mut x = pac[(i >> 5) as usize] >> ((i & 31) << 1);
+            for o in &mut out[k..k + m] {
+                *o = (x & 3) as u8;
+                x >>= 2;
+            }
         }
         k += m;
         i += m as u64;
+    }
+}
+
+/// The 32 bases of a pac word, base j at bits 2j..2j+1.
+#[inline(always)]
+fn word_bases(w: u64, out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of the aarch64 baseline; out holds 32 bytes.
+    unsafe {
+        use std::arch::aarch64::*;
+        // lane j of a half takes byte j / 4 of its 32 bits and shifts it right by 2 * (j % 4)
+        const IDX: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        const SHR: [i8; 16] = [0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6];
+        assert!(out.len() >= 32);
+        let t = vcombine_u8(vcreate_u8(w), vdup_n_u8(0));
+        let (idx, shr, three) = (vld1q_u8(IDX.as_ptr()), vld1q_s8(SHR.as_ptr()), vdupq_n_u8(3));
+        let lo = vandq_u8(vshlq_u8(vqtbl1q_u8(t, idx), shr), three);
+        let hi = vandq_u8(vshlq_u8(vqtbl1q_u8(t, vaddq_u8(idx, vdupq_n_u8(4))), shr), three);
+        vst1q_u8(out.as_mut_ptr(), lo);
+        vst1q_u8(out.as_mut_ptr().add(16), hi);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut x = w;
+        for o in &mut out[..32] {
+            *o = (x & 3) as u8;
+            x >>= 2;
+        }
     }
 }
 
@@ -405,4 +436,27 @@ pub fn write_u64s<W: Write>(w: &mut W, v: &[u64]) -> io::Result<()> {
         w.write_all(&b)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// get_bases, a word at a time, gives the bases the plain loop does, at every start and length.
+    #[test]
+    fn get_bases_matches_plain() {
+        let mut st = 7u64;
+        let pac: Vec<u64> = (0..64).map(|_| crate::util::splitmix64(&mut st)).collect();
+        for s0 in 0..200u64 {
+            for n in [0usize, 1, 5, 31, 32, 33, 63, 64, 65, 100, 500, 1000] {
+                if s0 as usize + n > pac.len() * 32 {
+                    continue;
+                }
+                let mut a = vec![9u8; n];
+                get_bases(&pac, s0, &mut a);
+                let b: Vec<u8> = (s0..s0 + n as u64).map(|i| (pac[(i >> 5) as usize] >> ((i & 31) << 1) & 3) as u8).collect();
+                assert_eq!(a, b, "st {s0}, n {n}");
+            }
+        }
+    }
 }
