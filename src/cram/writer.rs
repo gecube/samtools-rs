@@ -5,10 +5,10 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use crate::conc::sync::atomic::{AtomicBool, Ordering};
+use crate::conc::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use crate::conc::sync::{Arc, Condvar, Mutex};
+use crate::conc::thread::JoinHandle;
 
 use super::encode::{self, Blk, CompCtx, CompOpts, Container, EncCtx, FdRef, Metrics, DS_END, FILE_HEADER};
 use super::index::GzWriter;
@@ -213,7 +213,7 @@ impl Shared {
         }
     }
 
-    fn fd(&self) -> std::sync::MutexGuard<'_, FdRef> {
+    fn fd(&self) -> crate::conc::sync::MutexGuard<'_, FdRef> {
         self.fdref.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -487,7 +487,7 @@ impl Pipe {
         let mut workers = Vec::new();
         for _ in 0..threads {
             let (jrx, shared, state, ab) = (jrx.clone(), shared.clone(), state.clone(), ab.clone());
-            workers.push(std::thread::spawn(move || {
+            workers.push(crate::conc::thread::spawn(move || {
                 loop {
                     let job = jrx.lock().unwrap().recv();
                     let Ok((seq, mut c, reset)) = job else { break };
@@ -510,7 +510,7 @@ impl Pipe {
             }));
         }
         let (st, ab2) = (state.clone(), ab.clone());
-        let writer = std::thread::spawn(move || run_ahead(sink, st, ab2, threads));
+        let writer = crate::conc::thread::spawn(move || run_ahead(sink, st, ab2, threads));
         Pipe { jobs: Some(jtx), workers, writer: Some(writer), state, submitted: 0, ahead: Some(ab) }
     }
 
@@ -528,7 +528,7 @@ impl Pipe {
         let mut workers = Vec::new();
         for _ in 0..threads {
             let (jrx, rtx, shared, state) = (jrx.clone(), rtx.clone(), shared.clone(), state.clone());
-            workers.push(std::thread::spawn(move || {
+            workers.push(crate::conc::thread::spawn(move || {
                 loop {
                     let job = jrx.lock().unwrap().recv();
                     let Ok((seq, mut c, reset)) = job else { break };
@@ -548,7 +548,7 @@ impl Pipe {
         }
         drop(rtx);
         let st = state.clone();
-        let writer = std::thread::spawn(move || {
+        let writer = crate::conc::thread::spawn(move || {
             let rrx: Receiver<_> = rrx;
             let mut next = 0u64;
             let mut held: BTreeMap<u64, (Result<Container, ()>, bool)> = BTreeMap::new();
@@ -628,7 +628,7 @@ fn run_ahead(mut sink: Box<Sink>, st: Arc<PipeState>, ab: Arc<Ahead2>, threads: 
     let pool: Vec<JoinHandle<()>> = (0..threads)
         .map(|_| {
             let ab = ab.clone();
-            std::thread::spawn(move || {
+            crate::conc::thread::spawn(move || {
                 loop {
                     let job = {
                         let mut q = ab.jobs.lock().unwrap();
@@ -1384,5 +1384,117 @@ pub fn strerror(e: &std::io::Error) -> String {
         // SAFETY: strerror returns a NUL-terminated string, copied at once.
         Some(n) => unsafe { std::ffi::CStr::from_ptr(strerror(n)) }.to_string_lossy().into_owned(),
         None => e.to_string(),
+    }
+}
+
+/// The CRAM writer's threads under shuttle's schedulers (`RUSTFLAGS="--cfg shuttle" cargo test shuttle_`): with 2
+/// and 3 threads (containers encoded on the threads, compressed ahead of their turn) the file is the one written
+/// without threads, byte for byte, under every schedule tried; a sink that fails partway makes put or close fail,
+/// and every thread ends.
+#[cfg(all(test, shuttle))]
+mod shuttle_tests {
+    use super::{CramOpts, CramWriter};
+    use crate::bam::{Header, Record};
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>, usize);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let mut v = self.0.lock().unwrap();
+            if v.len() + b.len() > self.1 {
+                return Err(io::Error::other("disk full"));
+            }
+            v.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 400 records of a small coordinate-sorted SAM (the header and records read once, outside shuttle).
+    fn input() -> (Header, Vec<Record>) {
+        let p = std::env::temp_dir().join(format!("srs-shuttle-{}-cram.sam", std::process::id()));
+        let mut t = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c1\tLN:100000\n");
+        let bases = b"ACGT";
+        for i in 0..400u32 {
+            let seq: String = (0..30).map(|k| bases[((i * 7 + k * 13) % 4) as usize] as char).collect();
+            t += &format!("r{i}\t{}\tc1\t{}\t60\t30M\t*\t0\t0\t{seq}\t{}\tNM:i:{}\n", if i % 5 == 0 { 16 } else { 0 }, i * 3 + 1, "I".repeat(30), i % 3);
+        }
+        std::fs::write(&p, t).unwrap();
+        let path = p.to_str().unwrap();
+        let mut a = crate::samin::AlnIn::open_ref(path, 0, None).ok().unwrap();
+        let h = a.read_header().unwrap();
+        let mut recs = Vec::new();
+        loop {
+            let mut b = Record::default();
+            match a.read(&h, &mut b) {
+                Ok(true) => recs.push(b),
+                _ => break,
+            }
+        }
+        (h, recs)
+    }
+
+    fn write(h: &Header, recs: &[Record], threads: usize, fail_after: usize) -> (Vec<u8>, bool) {
+        let o = CramOpts { no_ref: 1, seqs_per_slice: 60, ..CramOpts::default() };
+        let sink = Sink(Arc::default(), fail_after);
+        let mut w = CramWriter::new(Box::new(sink.clone()), "t.cram", o);
+        w.set_threads(threads);
+        let mut ok = w.write_header(h, None).is_ok();
+        for r in recs {
+            ok &= w.put(r).is_ok();
+            if !ok {
+                break;
+            }
+        }
+        ok &= w.close().is_ok();
+        let v = sink.0.lock().unwrap().clone();
+        (v, ok)
+    }
+
+    #[test]
+    fn shuttle_cram_writer_bytes_as_without_threads() {
+        let (h, recs) = input();
+        let (h, recs) = (Arc::new(h), Arc::new(recs));
+        for threads in [2, 3] {
+            let (h, recs) = (h.clone(), recs.clone());
+            shuttle::check_pct(
+                move || {
+                    // the CRAM written without threads (no thread is started, so it is the same in every run)
+                    let (want, ok) = write(&h, &recs, 0, usize::MAX);
+                    assert!(ok && want.len() > 1000);
+                    let (got, ok) = write(&h, &recs, threads, usize::MAX);
+                    assert!(ok);
+                    assert!(got == want, "threads {threads}: {} bytes against {}", got.len(), want.len());
+                },
+                60,
+                3,
+            );
+        }
+    }
+
+    #[test]
+    fn shuttle_cram_writer_sink_fails() {
+        let (h, recs) = input();
+        let (h, recs) = (Arc::new(h), Arc::new(recs));
+        for part in [3usize, 1] {
+            for threads in [1, 3] {
+                let (h, recs) = (h.clone(), recs.clone());
+                shuttle::check_pct(
+                    move || {
+                        let (full, _) = write(&h, &recs, 0, usize::MAX);
+                        // a third of the file, or all but the last 40 bytes (the EOF container)
+                        let cut = if part == 3 { full.len() / 3 } else { full.len() - 40 };
+                        let (_, ok) = write(&h, &recs, threads, cut);
+                        assert!(!ok, "a failed write was not reported (threads {threads}, cut at {cut})");
+                    },
+                    60,
+                    3,
+                );
+            }
+        }
     }
 }
