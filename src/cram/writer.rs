@@ -1497,4 +1497,56 @@ mod shuttle_tests {
             }
         }
     }
+
+    /// Every record of a CRAM (and how the reading ended) read with `threads` decoding threads.
+    fn read_cram(path: &str, threads: usize) -> (Vec<(i32, i64, u16, Vec<u8>)>, bool) {
+        let mut a = crate::samin::AlnIn::open_ref(path, 0, None).ok().unwrap();
+        if threads > 0 {
+            a.set_cram_threads(threads, crate::cram::qsize_nthreads(threads));
+        }
+        let h = a.read_header().unwrap();
+        let mut v = Vec::new();
+        loop {
+            let mut b = Record::default();
+            match a.read(&h, &mut b) {
+                Ok(true) => v.push((b.tid, b.pos, b.flag, b.data.clone())),
+                Ok(false) => return (v, true),
+                Err(_) => return (v, false),
+            }
+        }
+    }
+
+    /// The CRAM reader decoding on threads: the records read without threads, in order; a file cut inside a slice
+    /// an error (htslib's threaded reader drops slices decoded ahead of it, so only the error is checked).
+    #[test]
+    fn shuttle_cram_reader_threads() {
+        let (h, recs) = input();
+        let (h, recs) = (Arc::new(h), Arc::new(recs));
+        let dir = std::env::temp_dir();
+        let (whole, cut) = (
+            dir.join(format!("srs-shuttle-{}-r.cram", std::process::id())),
+            dir.join(format!("srs-shuttle-{}-rcut.cram", std::process::id())),
+        );
+        let (whole, cut) = (whole.to_str().unwrap().to_string(), cut.to_str().unwrap().to_string());
+        for threads in [1, 3] {
+            let (h, recs, whole, cut) = (h.clone(), recs.clone(), whole.clone(), cut.clone());
+            shuttle::check_pct(
+                move || {
+                    let (z, ok) = write(&h, &recs, 0, usize::MAX);
+                    assert!(ok);
+                    std::fs::write(&whole, &z).unwrap();
+                    std::fs::write(&cut, &z[..z.len() * 2 / 3]).unwrap();
+                    let want = read_cram(&whole, 0);
+                    assert!(want.1 && want.0.len() == recs.len());
+                    assert!(read_cram(&whole, threads) == want, "threads {threads}: records differ");
+                    let (_, ended_clean) = read_cram(&cut, 0);
+                    let (_, t_clean) = read_cram(&cut, threads);
+                    assert!(!ended_clean, "cut CRAM read cleanly without threads");
+                    assert!(!t_clean, "cut CRAM read cleanly with {threads} threads");
+                },
+                60,
+                3,
+            );
+        }
+    }
 }
