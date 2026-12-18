@@ -116,10 +116,10 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   how the reading ended (cram_read_container's eof when no container is left, a read error marked as one) and returns
   the queued slices before it (`cram::Ooc`), as the fix proposed upstream does
   ([gecube/hts-tla](https://github.com/gecube/hts-tla) `patches/cram-read-fix.diff`, linked from htslib#2238 and
-  htslib#2252). That patch covers a slice that cannot be read; the port treats a compression header that cannot be
-  read, and a failed skip past a container before a range, the same way. Slices are still decoded on the threads, and
-  one that fails to decode still reports "Slice decode failure". hts-conformance runs the oracle without its thread
-  options for the cases it marks "expect serial CRAM" (KNOWN_DISCREPANCIES.md row 29).
+  htslib#2252). It covers a slice or a compression header that cannot be read and a failed skip past a container
+  before a range, as the port does. Slices are still decoded on the threads, and one that fails to decode still
+  reports "Slice decode failure". hts-conformance runs the oracle without its thread options for the cases it marks
+  "expect serial CRAM" (KNOWN_DISCREPANCIES.md row 29).
 
 ## Deliberate differences from minibwa r429
 
