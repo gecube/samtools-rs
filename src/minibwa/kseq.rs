@@ -76,8 +76,8 @@ pub struct KStream {
 /// The fills a reader thread made: chunks of whole fills of `unit` bytes, the last chunk ending with the one fill
 /// that came short (the end of the stream, or a gzread error, after which the C reads no more).
 struct ChanSrc {
-    rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
-    back: std::sync::mpsc::Sender<Vec<u8>>,
+    rx: crate::conc::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    back: crate::conc::sync::mpsc::Sender<Vec<u8>>,
     cur: Vec<u8>,
     pos: usize,
     last: bool,
@@ -90,9 +90,9 @@ impl GzFile {
     fn spawn_reader(mut self, unit: usize, ahead: usize) -> ChanSrc {
         let fills = (ahead / 2 / unit).clamp(1, 64);
         let depth = (ahead / (fills * unit)).max(1);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(depth - 1);
-        let (back_tx, back_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        std::thread::spawn(move || {
+        let (tx, rx) = crate::conc::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(depth - 1);
+        let (back_tx, back_rx) = crate::conc::sync::mpsc::channel::<Vec<u8>>();
+        crate::conc::thread::spawn(move || {
             loop {
                 let mut chunk = back_rx.try_recv().unwrap_or_default();
                 chunk.resize(unit * fills, 0);
@@ -336,7 +336,7 @@ struct Rec {
 /// The records of a file: kseq_read in turn here, or read ahead by a parsing thread (fed by a gzread thread).
 enum RecSrc {
     Direct(Box<KSeq>),
-    Chan { rx: std::sync::mpsc::Receiver<Vec<Rec>>, back: std::sync::mpsc::Sender<Vec<Rec>>, cur: Vec<Rec>, pos: usize, done: bool },
+    Chan { rx: crate::conc::sync::mpsc::Receiver<Vec<Rec>>, back: crate::conc::sync::mpsc::Sender<Vec<Rec>>, cur: Vec<Rec>, pos: usize, done: bool },
 }
 
 pub struct BSeqFile {
@@ -368,10 +368,10 @@ pub fn bseq_open(path: &[u8], with_qual: bool, with_comment: bool, read_ahead: u
         // records of about 400 bytes (150 bp, its qualities, name and the BSeq) per batch of RECS
         const RECS: usize = 1024;
         let depth = (read_ahead / 2 / (RECS * 400)).max(1);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Rec>>(depth - 1);
-        let (back_tx, back_rx) = std::sync::mpsc::channel::<Vec<Rec>>();
+        let (tx, rx) = crate::conc::sync::mpsc::sync_channel::<Vec<Rec>>(depth - 1);
+        let (back_tx, back_rx) = crate::conc::sync::mpsc::channel::<Vec<Rec>>();
         let mut ks = KSeq::new_threaded(f, read_ahead / 2);
-        std::thread::spawn(move || {
+        crate::conc::thread::spawn(move || {
             loop {
                 let mut v = back_rx.try_recv().unwrap_or_default();
                 v.clear();

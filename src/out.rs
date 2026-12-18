@@ -5,7 +5,7 @@
 use std::fs::File;
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, MutexGuard};
+use crate::conc::sync::{Arc, Mutex, MutexGuard};
 
 use crate::tpool::Pool;
 
@@ -88,12 +88,12 @@ pub struct Deflater {
     max_inflight: usize,
     spare: Vec<Vec<u8>>,
     blocks: Vec<Vec<u8>>,
-    tx: Option<std::sync::mpsc::SyncSender<WMsg>>,
+    tx: Option<crate::conc::sync::mpsc::SyncSender<WMsg>>,
     /// Block buffers back from the writer thread.
-    back: std::sync::mpsc::Receiver<Vec<u8>>,
+    back: crate::conc::sync::mpsc::Receiver<Vec<u8>>,
     /// Results of Finish.
-    done: std::sync::mpsc::Receiver<io::Result<()>>,
-    writer: Option<std::thread::JoinHandle<()>>,
+    done: crate::conc::sync::mpsc::Receiver<io::Result<()>>,
+    writer: Option<crate::conc::thread::JoinHandle<()>>,
     /// Each sink's compressed block lengths in order, kept for an on-the-fly index (None: not tracked).
     clens: Vec<Option<VecDeque<u32>>>,
 }
@@ -114,11 +114,11 @@ impl Deflater {
         });
         let max_inflight = 4 * threads.max(1);
         let errs: Arc<Mutex<Vec<Option<io::Error>>>> = Arc::default();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<WMsg>(2 * max_inflight);
-        let (btx, back) = std::sync::mpsc::channel();
-        let (dtx, done) = std::sync::mpsc::channel();
+        let (tx, rx) = crate::conc::sync::mpsc::sync_channel::<WMsg>(2 * max_inflight);
+        let (btx, back) = crate::conc::sync::mpsc::channel();
+        let (dtx, done) = crate::conc::sync::mpsc::channel();
         let werrs = errs.clone();
-        let writer = std::thread::spawn(move || {
+        let writer = crate::conc::thread::spawn(move || {
             let mut sinks: Vec<Option<Box<dyn Write + Send>>> = Vec::new();
             let mut failed: Vec<bool> = Vec::new();
             for m in rx {
@@ -607,5 +607,110 @@ impl TextOut {
             }
         }
         self.w.flush()
+    }
+}
+
+/// The threaded BGZF writer under shuttle's schedulers (`RUSTFLAGS="--cfg shuttle" cargo test shuttle_`): two
+/// files on one Deflater get their blocks in their own order, whole, with the EOF block; a file whose writes fail
+/// reports it by its finish at the latest, and the other file is not touched; dropping unfinished files ends the
+/// writer thread and the pool.
+#[cfg(all(test, shuttle))]
+mod shuttle_tests {
+    use super::{BgzfOut, Deflater, BGZF_EOF};
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// A sink that keeps what it is given, and fails every write once `fail_after` bytes are in.
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>, usize);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let mut v = self.0.lock().unwrap();
+            if v.len() + b.len() > self.1 {
+                return Err(io::Error::other("disk full"));
+            }
+            v.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The data of a BGZF stream, and whether it ends in the EOF block.
+    fn inflate_all(z: &[u8]) -> (Vec<u8>, bool) {
+        let (mut out, mut at, mut eof) = (Vec::new(), 0, false);
+        let mut d = libdeflater::Decompressor::new();
+        while at + 18 <= z.len() {
+            let bsize = u16::from_le_bytes([z[at + 16], z[at + 17]]) as usize + 1;
+            let isize = u32::from_le_bytes(z[at + bsize - 4..at + bsize].try_into().unwrap()) as usize;
+            let mut u = vec![0u8; isize];
+            d.deflate_decompress(&z[at + 18..at + bsize - 8], &mut u).unwrap();
+            eof = z[at..at + bsize] == BGZF_EOF;
+            out.extend(u);
+            at += bsize;
+        }
+        (out, eof)
+    }
+
+    /// Unit i of file f: 33,000 bytes, so each unit starts a block of its own.
+    fn unit(f: u8, i: u8) -> Vec<u8> {
+        (0..33_000u32).map(|k| f.wrapping_mul(31).wrapping_add(i).wrapping_add((k % 251) as u8)).collect()
+    }
+
+    fn two_files(fail_b_after: usize) {
+        let d = Deflater::shared(2, Some(1));
+        let (a, b) = (Sink(Arc::default(), usize::MAX), Sink(Arc::default(), fail_b_after));
+        let mut fa = BgzfOut::on(&d, Box::new(a.clone()));
+        let mut fb = BgzfOut::on(&d, Box::new(b.clone()));
+        drop(d);
+        let mut b_err = false;
+        for i in 0..3 {
+            fa.write_unit(&unit(1, i)).unwrap();
+            b_err |= fb.write_unit(&unit(2, i)).is_err();
+        }
+        fa.finish().unwrap();
+        b_err |= fb.finish().is_err();
+        let want_a: Vec<u8> = (0..3).flat_map(|i| unit(1, i)).collect();
+        assert_eq!(inflate_all(&a.0.lock().unwrap()), (want_a, true));
+        if fail_b_after == usize::MAX {
+            let want_b: Vec<u8> = (0..3).flat_map(|i| unit(2, i)).collect();
+            assert!(!b_err);
+            assert_eq!(inflate_all(&b.0.lock().unwrap()), (want_b, true));
+        } else {
+            assert!(b_err, "a failed write was not reported");
+        }
+    }
+
+    #[test]
+    fn shuttle_deflater_two_files() {
+        shuttle::check_pct(|| two_files(usize::MAX), 200, 3);
+    }
+
+    #[test]
+    fn shuttle_deflater_write_error() {
+        shuttle::check_pct(|| two_files(100), 200, 3);
+    }
+
+    #[test]
+    fn shuttle_deflater_drop_unfinished() {
+        shuttle::check_pct(
+            || {
+                let d = Deflater::shared(3, Some(1));
+                let a = Sink(Arc::default(), usize::MAX);
+                let mut fa = BgzfOut::on(&d, Box::new(a.clone()));
+                drop(d);
+                for i in 0..2 {
+                    fa.write_unit(&unit(3, i)).unwrap();
+                }
+                drop(fa);
+                // dropped: the blocks given so far and the EOF block (what was staged is lost)
+                let (data, eof) = inflate_all(&a.0.lock().unwrap());
+                assert!(eof);
+                assert_eq!(data, unit(3, 0));
+            },
+            200,
+            3,
+        );
     }
 }

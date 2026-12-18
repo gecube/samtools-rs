@@ -5,8 +5,8 @@
 //! `_empty`, the `qsize` input limit of a non-blocking dispatch).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::JoinHandle;
+use crate::conc::sync::{Arc, Condvar, Mutex, MutexGuard};
+use crate::conc::thread::{self, JoinHandle};
 
 struct State<J, R> {
     input: VecDeque<(u64, J)>,
@@ -52,7 +52,7 @@ impl<J: Send + 'static, R: Send + 'static> Pool<J, R> {
             .map(|_| {
                 let sh = sh.clone();
                 let f = f.clone();
-                std::thread::spawn(move || {
+                thread::spawn(move || {
                     loop {
                         let (id, job) = {
                             let mut st = sh.lock();
@@ -157,5 +157,62 @@ mod tests {
         }
         assert!(p.is_empty());
         assert_eq!(p.next_result_wait(), None);
+    }
+}
+
+/// The pool under shuttle's schedulers (`RUSTFLAGS="--cfg shuttle" cargo test shuttle_`): results come back in
+/// dispatch order, whatever the workers' order, and dropping the pool with jobs queued, running or not taken
+/// ends every worker (shuttle reports a thread left blocked as a deadlock).
+#[cfg(all(test, shuttle))]
+mod shuttle_tests {
+    use super::Pool;
+
+    fn scenario(workers: usize, jobs: u64, take: u64) {
+        let mut p: Pool<u64, u64> = Pool::new(workers, |x| x * 3 + 1);
+        for i in 0..jobs {
+            p.dispatch(i);
+        }
+        for i in 0..take {
+            assert_eq!(p.next_result_wait(), Some(i * 3 + 1));
+        }
+        if take == jobs {
+            assert!(p.is_empty());
+            assert_eq!(p.next_result_wait(), None);
+        }
+    }
+
+    /// Dispatches and takes interleaved, as the CRAM reader and the BGZF writer use it.
+    fn interleaved(workers: usize, rounds: u64) {
+        let mut p: Pool<u64, u64> = Pool::new(workers, |x| x + 100);
+        let mut next = 0;
+        for i in 0..rounds {
+            p.dispatch(i);
+            p.dispatch(i + rounds);
+            // dispatch order: 0, rounds, 1, 1 + rounds, ...
+            let want = if next % 2 == 0 { next / 2 } else { next / 2 + rounds };
+            assert_eq!(p.next_result_wait(), Some(want + 100));
+            next += 1;
+        }
+    }
+
+    #[test]
+    fn shuttle_pool_in_order_random() {
+        shuttle::check_random(|| scenario(2, 4, 4), 3000);
+    }
+
+    #[test]
+    fn shuttle_pool_in_order_pct() {
+        shuttle::check_pct(|| scenario(3, 5, 5), 3000, 3);
+    }
+
+    #[test]
+    fn shuttle_pool_drop_with_work_left() {
+        shuttle::check_pct(|| scenario(2, 5, 2), 3000, 3);
+        shuttle::check_pct(|| scenario(3, 4, 0), 3000, 3);
+    }
+
+    #[test]
+    fn shuttle_pool_interleaved() {
+        shuttle::check_pct(|| interleaved(2, 3), 3000, 3);
     }
 }

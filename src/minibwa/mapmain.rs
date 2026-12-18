@@ -12,8 +12,8 @@ use crate::opt::*;
 use crate::pe::{pair, pestat, PairBuf, PeStat};
 use crate::util::{c_atof, c_atoi, c_strtod, c_strtol, die_abort, parse_num, percent_cpu, realtime, NT4};
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::sync_channel;
+use crate::conc::sync::atomic::{AtomicUsize, Ordering};
+use crate::conc::sync::mpsc::sync_channel;
 
 pub struct Idx {
     pub l2b: L2b,
@@ -100,7 +100,7 @@ fn kt_for<F: Fn(usize, &mut WorkBuf) + Sync>(bufs: &mut [WorkBuf], n: usize, f: 
         return;
     }
     let next = AtomicUsize::new(0);
-    std::thread::scope(|sc| {
+    crate::conc::thread::scope(|sc| {
         for b in bufs.iter_mut() {
             let next = &next;
             let f = &f;
@@ -273,7 +273,7 @@ struct StepVecs(Vec<BSeq>, Vec<Vec<Hit>>);
 /// next, rather than freed: macOS's malloc keeps freed large blocks resident, and a run's resident size grew by
 /// hundreds of megabytes with them.
 struct Pool<T> {
-    v: std::sync::Mutex<Vec<T>>,
+    v: crate::conc::sync::Mutex<Vec<T>>,
     cap: usize,
 }
 
@@ -293,14 +293,14 @@ impl<T: Default> Pool<T> {
 /// number, bytes) as soon as it is done: the writer puts them back in order. Each chunk's reads and hits are freed
 /// once formatted. The C formats and writes on one thread.
 #[allow(clippy::too_many_arguments)]
-fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBuf], frags_per: usize, pool: &Pool<Vec<u8>>, tx: &std::sync::mpsc::Sender<WMsg>) {
+fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBuf], frags_per: usize, pool: &Pool<Vec<u8>>, tx: &crate::conc::sync::mpsc::Sender<WMsg>) {
     let n_frag = s.seg_off.len();
     let n_chunk = n_frag.div_ceil(frags_per);
     let _ = tx.send(WMsg::Begin);
     let seqs = Slots(s.seqs.as_mut_ptr(), s.seqs.len());
     let hits = Slots(s.hits.as_mut_ptr(), s.hits.len());
     let (seg_off, seg_cnt) = (&s.seg_off, &s.seg_cnt);
-    let tx = std::sync::Mutex::new(tx.clone());
+    let tx = crate::conc::sync::Mutex::new(tx.clone());
     kt_for(bufs, n_chunk, |c, _| {
         let (f0, f1) = (c * frags_per, ((c + 1) * frags_per).min(n_frag));
         let r0 = seg_off[f0] as usize;
@@ -423,9 +423,9 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
     // the mapping threads format only with a writer thread of its own (three batches in flight)
     let fmt_chunk = if nt.min(3).min(mem.inflight.max(1)) == 3 { mem.fmt_chunk } else { 0 };
     // SAM chunks of a batch and a half come back to be filled again
-    let pool: Pool<Vec<u8>> = Pool { v: std::sync::Mutex::new(Vec::new()), cap: if fmt_chunk > 0 { 4 * nt } else { 0 } };
+    let pool: Pool<Vec<u8>> = Pool { v: crate::conc::sync::Mutex::new(Vec::new()), cap: if fmt_chunk > 0 { 4 * nt } else { 0 } };
     let pool = &pool;
-    let vecs: Pool<StepVecs> = Pool { v: std::sync::Mutex::new(Vec::new()), cap: 3 };
+    let vecs: Pool<StepVecs> = Pool { v: crate::conc::sync::Mutex::new(Vec::new()), cap: 3 };
     let vecs = &vecs;
     // Step 2: the batch's SAM: the chunks fmt_step formatted, or formatted here (--fmt-chunk=0, as the C) and written
     // every out_buf bytes; write errors are ignored as the C ignores fwrite's, and SIGPIPE ends a closed pipe
@@ -468,7 +468,7 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
         return 0;
     }
     let (tx_r, rx_r) = sync_channel::<Step>(0);
-    std::thread::scope(|sc| {
+    crate::conc::thread::scope(|sc| {
         sc.spawn(move || {
             while let Some(s) = read_step(opt, &mut fps, vecs) {
                 if tx_r.send(s).is_err() {
@@ -488,8 +488,8 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
             // the mapping threads format; the writer puts the chunks in order as they come and writes them. Before
             // formatting a batch the mapping waits until the writer is done with the one before, so at most about a
             // batch of SAM waits for a slow output.
-            let (tx_w, rx_w) = std::sync::mpsc::channel::<WMsg>();
-            let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+            let (tx_w, rx_w) = crate::conc::sync::mpsc::channel::<WMsg>();
+            let (tx_done, rx_done) = crate::conc::sync::mpsc::channel::<()>();
             let out = &mut out;
             let done = &done;
             let writer = sc.spawn(move || {
@@ -1018,5 +1018,70 @@ mod tests {
         assert_eq!(fmt_bytes(8 << 20), "8MiB");
         assert_eq!(fmt_bytes(0), "0");
         assert_eq!(fmt_bytes(1000), "1000");
+    }
+}
+
+/// map's pipeline under shuttle's schedulers (`RUSTFLAGS="--cfg shuttle" cargo test --bin minibwa shuttle_`): with
+/// -t 2 (read ahead, map and write in turn) and -t 3 with SAM chunks formatted on the mapping threads, on a small
+/// genome and batches of a few reads, the SAM is the one -t 1 writes (the @PG line aside, as in the C) under
+/// every schedule tried, and every thread ends.
+#[cfg(all(test, shuttle))]
+mod shuttle_tests {
+    fn a(s: &str) -> Vec<u8> {
+        s.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn shuttle_minibwa_map_threads() {
+        let dir = std::env::temp_dir().join(format!("mbw-shuttle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = crate::conc::TmpPath(dir.clone());
+        let p = move |n: &str| dir.join(n).to_str().unwrap().to_string();
+        // a pseudo-random genome of three contigs, and 160 reads of 80 bp from it with a mismatch each
+        let mut x: u64 = 88172645463325252;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut fa = String::new();
+        let mut ctg = Vec::new();
+        for c in 0..3 {
+            let s: Vec<u8> = (0..3000).map(|_| b"ACGT"[(rnd() % 4) as usize]).collect();
+            fa += &format!(">c{c}\n{}\n", String::from_utf8_lossy(&s));
+            ctg.push(s);
+        }
+        std::fs::write(p("ref.fa"), fa).unwrap();
+        let mut fq = String::new();
+        for i in 0..160 {
+            let c = &ctg[i % 3];
+            let at = (rnd() % (c.len() as u64 - 80)) as usize;
+            let mut r = c[at..at + 80].to_vec();
+            let m = (rnd() % 80) as usize;
+            r[m] = if r[m] == b'A' { b'C' } else { b'A' };
+            fq += &format!("@r{i}\n{}\n+\n{}\n", String::from_utf8_lossy(&r), "I".repeat(80));
+        }
+        std::fs::write(p("reads.fq"), fq).unwrap();
+        assert_eq!(super::super::index::main_index(vec![a("index"), a(&p("ref.fa")), a(&p("ref.fa"))]), 0);
+        let map = move |t: &str, extra: &[&str]| -> String {
+            let out = p(&format!("t{t}.sam"));
+            let mut argv = vec![a("map"), a("-t"), a(t), a("-Y"), a("-K"), a("2000")];
+            argv.extend(extra.iter().map(|s| a(s)));
+            argv.extend([a("-o"), a(&out), a(&p("ref.fa")), a(&p("reads.fq"))]);
+            assert_eq!(super::main_map(argv), 0);
+            let s = std::fs::read_to_string(&out).unwrap();
+            s.lines().filter(|l| !l.starts_with("@PG")).collect::<Vec<_>>().join("\n")
+        };
+        shuttle::check_pct(
+            move || {
+                let want = map("1", &[]);
+                assert!(want.lines().filter(|l| !l.starts_with('@')).count() == 160);
+                assert!(map("2", &[]) == want, "-t 2 differs");
+                assert!(map("3", &["--fmt-chunk=8", "--read-ahead=512"]) == want, "-t 3 differs");
+            },
+            15,
+            3,
+        );
     }
 }

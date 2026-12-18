@@ -443,12 +443,12 @@ pub fn par_run<T: Send, F: FnOnce() -> T + Send>(threads: usize, jobs: Vec<F>) -
     if threads <= 1 || n <= 1 {
         return jobs.into_iter().map(|f| f()).collect();
     }
-    let jobs: Vec<std::sync::Mutex<Option<F>>> = jobs.into_iter().map(|f| std::sync::Mutex::new(Some(f))).collect();
-    let res: Vec<std::sync::Mutex<Option<T>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let jobs: Vec<crate::conc::sync::Mutex<Option<F>>> = jobs.into_iter().map(|f| crate::conc::sync::Mutex::new(Some(f))).collect();
+    let res: Vec<crate::conc::sync::Mutex<Option<T>>> = (0..n).map(|_| crate::conc::sync::Mutex::new(None)).collect();
+    let next = crate::conc::sync::atomic::AtomicUsize::new(0);
     let work = || {
         loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let i = next.fetch_add(1, crate::conc::sync::atomic::Ordering::Relaxed);
             if i >= n {
                 break;
             }
@@ -457,7 +457,7 @@ pub fn par_run<T: Send, F: FnOnce() -> T + Send>(threads: usize, jobs: Vec<F>) -
             *res[i].lock().unwrap() = Some(r);
         }
     };
-    std::thread::scope(|sc| {
+    crate::conc::thread::scope(|sc| {
         for _ in 1..threads.min(n) {
             sc.spawn(work);
         }
@@ -1045,13 +1045,13 @@ pub struct EncCtx<'a> {
     /// @SQ M5 values (validate_md5).
     pub m5: &'a [Option<Vec<u8>>],
     /// The references whose M5 has been checked (shared by the containers encoding at once).
-    pub validated: &'a std::sync::Mutex<Vec<bool>>,
+    pub validated: &'a crate::conc::sync::Mutex<Vec<bool>>,
     /// fd->embed_ref, fd->no_ref and fd->no_ref_counter, which a container's encoding can change (fd->ref_lock).
-    pub fdref: &'a std::sync::Mutex<FdRef>,
+    pub fdref: &'a crate::conc::sync::Mutex<FdRef>,
     /// The @SQ LN lengths (ref_id[i]->LN_length).
     pub ln: &'a [i64],
     /// Records of encoded containers, for new ones to reuse (fd->bl, the spare bam lists).
-    pub spare: &'a std::sync::Mutex<Vec<Vec<Record>>>,
+    pub spare: &'a crate::conc::sync::Mutex<Vec<Vec<Record>>>,
 }
 
 /// The reference mode of the file (cram_fd): what new containers start with, changed when a reference cannot be had

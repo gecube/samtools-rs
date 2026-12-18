@@ -18,6 +18,7 @@ mod bgzf_mt;
 mod catrh;
 mod cmds;
 mod collate;
+mod conc;
 mod coverage;
 mod cram;
 mod expr;
