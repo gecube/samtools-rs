@@ -172,6 +172,20 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   snprintf leaves it for a one-letter tag. Not ported: `-M`/`-I` (minimiser order) and `--template-coordinate`
   (each says "not supported by this port", unless `-t` overrides the order as it does in samtools), and
   `--input-fmt-option` other than `reference=`; `-K`, `-w`, `-R`, `-H` are checked and have no effect without `-M`.
+- sort speed, with samtools' order kept (every comparison gives samtools' result, or the order is one that any
+  stable sort by the same total key gives): a coordinate chunk is one stable LSD radix sort of (key, index) on
+  threads instead of per-thread blocks and a heap merge (the blocks' merge by (key, block) is that stable sort; the
+  merge message still counts samtools' blocks); -n/-N sort and merge on 20-byte keys (the name after the prefix all
+  names share, digit runs as length and packed digits, then flag_key) that order as `strnum_cmp`/strcmp do where they
+  differ, falling back to `name_cmp` where they tie short of the whole name; the chunk vector is kept between spills
+  (a new one each time doubled the RSS with -m that spills); output records are encoded on threads a few parts ahead
+  of the BGZF writer; the final merge is a loser tree (the heap's winner, one comparison per level) with a reader
+  thread per temporary file two batches ahead. Temporary files are still level-1 BAM as samtools writes them.
+  Perf set (pe.bam, 5 M pairs of 151 bp; M4 Pro, -@ 8, load 5-12, medians, wall s / RSS MB), C samtools 1.25 /
+  port 0.1.6 / now: `-m 1G -l 1` 2.59/4136, 2.56/4052, 1.99/3985 (5 runs); `-m 64M` 6.23/639, 6.46/1212,
+  6.01/726 (5 runs); `-n -m 1G` 7.96/4169, 8.69/3899, 5.72/4323 (3 runs); `fixmate -m -u | sort -m 1G -l 1`
+  6.84, 7.41, 6.11. The rest is mostly BGZF compression (level 7 by default) on the 8 threads, as in samtools; the
+  -n keys cost about 240 MB (24 bytes a record) with all records in memory.
 - merge's random ID suffixes use a port of POSIX `srand48`/`lrand48` seeded like samtools (`-s`, else the time).
 - cat and reheader copy BGZF blocks raw like samtools; the new header and the rest of the current block are
   recompressed.
