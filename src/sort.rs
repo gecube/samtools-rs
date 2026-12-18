@@ -692,62 +692,84 @@ fn write_each<'a, G: Fn(usize) -> &'a Record + Sync>(
         }
         return Ok(());
     }
-    // Parts of PART records, one per thread.
-    const PART: usize = 8192;
+    // Parts of PART records encoded on `threads` threads (part p on thread p % threads, each a few parts ahead),
+    // written here in order while the next parts are encoded and the blocks compressed.
+    const PART: usize = 4096;
+    const AHEAD: usize = 2;
     let part = PART.min(n.div_ceil(threads).max(1));
-    bufs.resize_with(threads, Vec::new);
-    let mut at = 0;
-    while at < n {
-        let cuts: Vec<usize> = (0..=threads).map(|k| (at + k * part).min(n)).collect();
-        let j = cuts[threads];
-        let parts = threads;
-        let ok = std::thread::scope(|sc| {
-            let hs: Vec<_> = bufs[..parts]
-                .iter_mut()
-                .enumerate()
-                .map(|(k, buf)| {
-                    let (from, to) = (cuts[k], cuts[k + 1]);
-                    sc.spawn(move || {
-                        buf.clear();
-                        (from..to).all(|i| {
-                            let b = get(i);
-                            b.bam_writable() && b.write_bam(buf).is_ok()
-                        })
-                    })
-                })
-                .collect();
-            hs.into_iter().all(|h| h.join().unwrap())
-        });
-        if !ok {
-            for i in at..j {
-                let b = get(i);
-                sink.write(h, b).and_then(|_| each(h, b)).map_err(|_| "write".to_string())?;
+    let nparts = n.div_ceil(part);
+    let nw = threads.min(nparts);
+    let per_record = has_each || matches!(sink, Sink::Bam(w, _) if w.otf_on());
+    std::thread::scope(|sc| {
+        let mut rxs = Vec::with_capacity(nw);
+        let mut backs = Vec::with_capacity(nw);
+        let mut hs = Vec::with_capacity(nw);
+        for w in 0..nw {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(AHEAD);
+            let (btx, brx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let mine: Vec<Vec<u8>> = (0..AHEAD + 2).filter_map(|_| bufs.pop()).collect();
+            for v in mine {
+                let _ = btx.send(v);
             }
-        } else {
-            let per_record = has_each || matches!(sink, Sink::Bam(w, _) if w.otf_on());
-            for k in 0..parts {
-                if !per_record {
-                    sink.write_serialized(&bufs[k]).map_err(|_| "write".to_string())?;
-                    continue;
-                }
-                let mut end = 0;
-                for i in cuts[k]..cuts[k + 1] {
-                    let b = get(i);
-                    sink.note(b);
-                    let buf = &bufs[k];
-                    end += 4 + u32::from_le_bytes([buf[end], buf[end + 1], buf[end + 2], buf[end + 3]]) as usize;
-                    if each(h, b).is_err() {
-                        // As one by one: the record is written, then its check fails.
-                        let _ = sink.write_serialized(&bufs[k][..end]);
-                        return Err("write".to_string());
+            hs.push(sc.spawn(move || {
+                let mut p = w;
+                while p < nparts {
+                    let mut buf = brx.try_recv().unwrap_or_default();
+                    buf.clear();
+                    let (from, to) = (p * part, ((p + 1) * part).min(n));
+                    let ok = (from..to).all(|i| {
+                        let b = get(i);
+                        b.bam_writable() && b.write_bam(&mut buf).is_ok()
+                    });
+                    if tx.send((buf, ok)).is_err() {
+                        break;
                     }
+                    p += nw;
                 }
-                sink.write_serialized(&bufs[k]).map_err(|_| "write".to_string())?;
-            }
+                drop(tx);
+                brx.into_iter().collect::<Vec<Vec<u8>>>()
+            }));
+            rxs.push(rx);
+            backs.push(btx);
         }
-        at = j;
-    }
-    Ok(())
+        let r = (|| -> Result<(), String> {
+            for p in 0..nparts {
+                let (buf, ok) = rxs[p % nw].recv().map_err(|_| "write".to_string())?;
+                let (from, to) = (p * part, ((p + 1) * part).min(n));
+                if !ok {
+                    for i in from..to {
+                        let b = get(i);
+                        sink.write(h, b).and_then(|_| each(h, b)).map_err(|_| "write".to_string())?;
+                    }
+                } else if !per_record {
+                    sink.write_serialized(&buf).map_err(|_| "write".to_string())?;
+                } else {
+                    let mut end = 0;
+                    for i in from..to {
+                        let b = get(i);
+                        sink.note(b);
+                        end += 4 + u32::from_le_bytes([buf[end], buf[end + 1], buf[end + 2], buf[end + 3]]) as usize;
+                        if each(h, b).is_err() {
+                            // As one by one: the record is written, then its check fails.
+                            let _ = sink.write_serialized(&buf[..end]);
+                            return Err("write".to_string());
+                        }
+                    }
+                    sink.write_serialized(&buf).map_err(|_| "write".to_string())?;
+                }
+                if let Err(e) = backs[p % nw].send(buf) {
+                    bufs.push(e.0);
+                }
+            }
+            Ok(())
+        })();
+        drop(rxs);
+        drop(backs);
+        for hd in hs {
+            bufs.extend(hd.join().unwrap());
+        }
+        r
+    })
 }
 
 /// sam_hdr_update_sort + removal of GO/SS (set_sort_order for coordinate and queryname).
