@@ -1035,6 +1035,7 @@ mod shuttle_tests {
     fn shuttle_minibwa_map_threads() {
         let dir = std::env::temp_dir().join(format!("mbw-shuttle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = crate::conc::TmpPath(dir.clone());
         let p = move |n: &str| dir.join(n).to_str().unwrap().to_string();
         // a pseudo-random genome of three contigs, and 160 reads of 80 bp from it with a mismatch each
         let mut x: u64 = 88172645463325252;

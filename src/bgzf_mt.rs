@@ -536,10 +536,11 @@ mod shuttle_tests {
         (z, u, offs)
     }
 
-    fn write_tmp(name: &str, z: &[u8]) -> String {
+    fn write_tmp(name: &str, z: &[u8]) -> (crate::conc::TmpPath, String) {
         let p = std::env::temp_dir().join(format!("srs-shuttle-{}-{name}", std::process::id()));
         std::fs::write(&p, z).unwrap();
-        p.to_str().unwrap().to_string()
+        let s = p.to_str().unwrap().to_string();
+        (crate::conc::TmpPath(p), s)
     }
 
     fn open(path: &str, workers: usize) -> MtReader {
@@ -562,7 +563,7 @@ mod shuttle_tests {
     #[test]
     fn shuttle_bgzf_reads_in_order() {
         let (z, u, _) = file(14);
-        let path = write_tmp("whole", &z);
+        let (_tmp, path) = write_tmp("whole", &z);
         shuttle::check_pct(
             move || {
                 let mut r = open(&path, 2);
@@ -577,7 +578,7 @@ mod shuttle_tests {
     fn shuttle_bgzf_cut_is_an_error() {
         let (z, u, offs) = file(14);
         // cut inside block 9's data: blocks 0..9 then an error
-        let path = write_tmp("cut", &z[..offs[9] as usize + 30]);
+        let (_tmp, path) = write_tmp("cut", &z[..offs[9] as usize + 30]);
         let want: Vec<u8> = u[..(0..9).map(|i| 50 + i).sum::<usize>()].to_vec();
         shuttle::check_pct(
             move || {
@@ -594,7 +595,7 @@ mod shuttle_tests {
         let (mut z, u, offs) = file(14);
         let at = offs[6] as usize + (offs[7] - offs[6]) as usize - 8; // block 6's CRC
         z[at] ^= 0xff;
-        let path = write_tmp("crc", &z);
+        let (_tmp, path) = write_tmp("crc", &z);
         let want: Vec<u8> = u[..(0..6).map(|i| 50 + i).sum::<usize>()].to_vec();
         shuttle::check_pct(
             move || {
@@ -609,7 +610,7 @@ mod shuttle_tests {
     #[test]
     fn shuttle_bgzf_seeks() {
         let (z, u, offs) = file(14);
-        let path = write_tmp("seek", &z);
+        let (_tmp, path) = write_tmp("seek", &z);
         let start = |i: usize| (0..i).map(|k| 50 + k).sum::<usize>();
         shuttle::check_pct(
             move || {
@@ -637,7 +638,7 @@ mod shuttle_tests {
     #[test]
     fn shuttle_bgzf_drop_midway() {
         let (z, _, _) = file(14);
-        let path = write_tmp("drop", &z);
+        let (_tmp, path) = write_tmp("drop", &z);
         shuttle::check_pct(
             move || {
                 let mut r = open(&path, 3);

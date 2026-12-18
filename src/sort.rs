@@ -2573,6 +2573,7 @@ mod shuttle_tests {
     fn shuttle_sort_merge_temporary_files() {
         let dir = std::env::temp_dir().join(format!("srs-shuttle-{}-sort", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _tmp = crate::conc::TmpPath(dir.clone());
         let input = dir.join("in.sam");
         let mut t = String::from("@HD\tVN:1.6\n@SQ\tSN:c1\tLN:10000000\n@SQ\tSN:c2\tLN:10000000\n");
         let q = "I".repeat(60);

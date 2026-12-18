@@ -1414,9 +1414,10 @@ mod shuttle_tests {
         }
     }
 
-    /// 400 records of a small coordinate-sorted SAM (the header and records read once, outside shuttle).
-    fn input() -> (Header, Vec<Record>) {
-        let p = std::env::temp_dir().join(format!("srs-shuttle-{}-cram.sam", std::process::id()));
+    /// 400 records of a small coordinate-sorted SAM (the header and records read once, outside shuttle). Each test
+    /// has its own file: the tests of one process run in parallel and share its pid.
+    fn input(name: &str) -> (Header, Vec<Record>) {
+        let p = std::env::temp_dir().join(format!("srs-shuttle-{}-{name}.sam", std::process::id()));
         let mut t = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c1\tLN:100000\n");
         let bases = b"ACGT";
         for i in 0..400u32 {
@@ -1435,6 +1436,8 @@ mod shuttle_tests {
                 _ => break,
             }
         }
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(recs.len(), 400);
         (h, recs)
     }
 
@@ -1457,7 +1460,7 @@ mod shuttle_tests {
 
     #[test]
     fn shuttle_cram_writer_bytes_as_without_threads() {
-        let (h, recs) = input();
+        let (h, recs) = input("cram-bytes");
         let (h, recs) = (Arc::new(h), Arc::new(recs));
         for threads in [2, 3] {
             let (h, recs) = (h.clone(), recs.clone());
@@ -1478,7 +1481,7 @@ mod shuttle_tests {
 
     #[test]
     fn shuttle_cram_writer_sink_fails() {
-        let (h, recs) = input();
+        let (h, recs) = input("cram-sink");
         let (h, recs) = (Arc::new(h), Arc::new(recs));
         for part in [3usize, 1] {
             for threads in [1, 3] {
@@ -1520,13 +1523,14 @@ mod shuttle_tests {
     /// an error (htslib's threaded reader drops slices decoded ahead of it, so only the error is checked).
     #[test]
     fn shuttle_cram_reader_threads() {
-        let (h, recs) = input();
+        let (h, recs) = input("cram-reader");
         let (h, recs) = (Arc::new(h), Arc::new(recs));
         let dir = std::env::temp_dir();
         let (whole, cut) = (
             dir.join(format!("srs-shuttle-{}-r.cram", std::process::id())),
             dir.join(format!("srs-shuttle-{}-rcut.cram", std::process::id())),
         );
+        let _tmp = (crate::conc::TmpPath(whole.clone()), crate::conc::TmpPath(cut.clone()));
         let (whole, cut) = (whole.to_str().unwrap().to_string(), cut.to_str().unwrap().to_string());
         for threads in [1, 3] {
             let (h, recs, whole, cut) = (h.clone(), recs.clone(), whole.clone(), cut.clone());
