@@ -545,9 +545,9 @@ pub struct RecQueue {
 }
 
 struct QueueWriter {
-    tx: std::sync::mpsc::SyncSender<Vec<Record>>,
-    back: std::sync::mpsc::Receiver<Vec<Record>>,
-    thread: std::thread::JoinHandle<(BgzfOut, io::Result<()>)>,
+    tx: crate::conc::sync::mpsc::SyncSender<Vec<Record>>,
+    back: crate::conc::sync::mpsc::Receiver<Vec<Record>>,
+    thread: crate::conc::thread::JoinHandle<(BgzfOut, io::Result<()>)>,
 }
 
 /// Records per part handed to the writer.
@@ -621,9 +621,9 @@ impl RecQueue {
             r.map_err(|_| ())?;
         }
         let mut w = std::mem::replace(w, BgzfOut::new(Box::new(io::sink()), Some(0), 0));
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Record>>(QUEUE_DEPTH);
-        let (btx, back) = std::sync::mpsc::sync_channel::<Vec<Record>>(QUEUE_DEPTH + 2);
-        let thread = std::thread::spawn(move || {
+        let (tx, rx) = crate::conc::sync::mpsc::sync_channel::<Vec<Record>>(QUEUE_DEPTH);
+        let (btx, back) = crate::conc::sync::mpsc::sync_channel::<Vec<Record>>(QUEUE_DEPTH + 2);
+        let thread = crate::conc::thread::spawn(move || {
             let mut bytes = Vec::new();
             for part in rx {
                 bytes.clear();

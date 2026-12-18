@@ -364,7 +364,7 @@ fn common_name_prefix(recs: &[Record], m: &[u8], natural: bool, threads: usize) 
     let n = recs.len();
     let threads = if n < 1 << 14 { 1 } else { threads.max(1) };
     let part = n.div_ceil(threads).max(1);
-    let mut l = std::thread::scope(|sc| {
+    let mut l = crate::conc::thread::scope(|sc| {
         let hs: Vec<_> = recs
             .chunks(part)
             .map(|r| {
@@ -449,7 +449,7 @@ fn sort_blocks(order: Order, recs: &[Record], from: usize, to: usize, n_threads:
     let mut nkeys: Vec<Vec<NKey>> = if n_threads == 1 {
         vec![one(&mut runs[0])]
     } else {
-        std::thread::scope(|sc| {
+        crate::conc::thread::scope(|sc| {
             let hs: Vec<_> = runs.iter_mut().map(|r| sc.spawn(move || one(r))).collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         })
@@ -528,7 +528,7 @@ fn coord_sort(recs: &[Record], from: usize, to: usize, nref: u32, threads: usize
     let threads = if n < 1 << 16 { 1 } else { threads.min(n >> 14).max(1) };
     let part = n.div_ceil(threads);
     // Maxima of tid and pos, on threads.
-    let (max_tid, max_pos) = std::thread::scope(|sc| {
+    let (max_tid, max_pos) = crate::conc::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
                 let r = &recs[from + (t * part).min(n)..from + ((t + 1) * part).min(n)];
@@ -560,7 +560,7 @@ fn coord_sort(recs: &[Record], from: usize, to: usize, nref: u32, threads: usize
     let mut b: Vec<u64> = vec![0; n];
     {
         let pa = SharedMut(a.as_mut_ptr());
-        std::thread::scope(|sc| {
+        crate::conc::thread::scope(|sc| {
             for t in 0..threads {
                 let (s, e) = ((t * part).min(n), ((t + 1) * part).min(n));
                 let r = &recs[from + s..from + e];
@@ -586,7 +586,7 @@ fn coord_sort(recs: &[Record], from: usize, to: usize, nref: u32, threads: usize
         let width = DIGIT.min(end - shift);
         let mask = (1u64 << width) - 1;
         // Histograms per thread part.
-        std::thread::scope(|sc| {
+        crate::conc::thread::scope(|sc| {
             for (t, c) in counts.iter_mut().enumerate() {
                 let src = &a[(t * part).min(n)..((t + 1) * part).min(n)];
                 sc.spawn(move || {
@@ -614,7 +614,7 @@ fn coord_sort(recs: &[Record], from: usize, to: usize, nref: u32, threads: usize
         }
         let pb = SharedMut(b.as_mut_ptr());
         let a_ref = &a;
-        std::thread::scope(|sc| {
+        crate::conc::thread::scope(|sc| {
             for (t, c) in counts.iter_mut().enumerate() {
                 let src = &a_ref[(t * part).min(n)..((t + 1) * part).min(n)];
                 sc.spawn(move || {
@@ -636,7 +636,7 @@ fn coord_sort(recs: &[Record], from: usize, to: usize, nref: u32, threads: usize
     let mut out: Vec<u32> = vec![0; n];
     let po = SharedMut(out.as_mut_ptr());
     let a_ref = &a;
-    std::thread::scope(|sc| {
+    crate::conc::thread::scope(|sc| {
         for t in 0..threads {
             let (s, e) = ((t * part).min(n), ((t + 1) * part).min(n));
             sc.spawn(move || {
@@ -700,13 +700,13 @@ fn write_each<'a, G: Fn(usize) -> &'a Record + Sync>(
     let nparts = n.div_ceil(part);
     let nw = threads.min(nparts);
     let per_record = has_each || matches!(sink, Sink::Bam(w, _) if w.otf_on());
-    std::thread::scope(|sc| {
+    crate::conc::thread::scope(|sc| {
         let mut rxs = Vec::with_capacity(nw);
         let mut backs = Vec::with_capacity(nw);
         let mut hs = Vec::with_capacity(nw);
         for w in 0..nw {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(AHEAD);
-            let (btx, brx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (tx, rx) = crate::conc::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(AHEAD);
+            let (btx, brx) = crate::conc::sync::mpsc::channel::<Vec<u8>>();
             let mine: Vec<Vec<u8>> = (0..AHEAD + 2).filter_map(|_| bufs.pop()).collect();
             for v in mine {
                 let _ = btx.send(v);
@@ -1584,7 +1584,7 @@ const BATCH_BYTES: usize = 1 << 19;
 
 /// sam_read1 on a temporary file until a batch is full, the file ends or a read fails.
 /// Records written already, kept for read_batch to read into (their buffers reused).
-type Spare = std::sync::Arc<std::sync::Mutex<Vec<Record>>>;
+type Spare = crate::conc::sync::Arc<crate::conc::sync::Mutex<Vec<Record>>>;
 const SPARE_MAX: usize = 1 << 16;
 
 fn read_batch(mut rd: Bgzf, n_targets: i32, coord: bool, nk: Option<(usize, bool)>, spare: &Spare) -> FileBatch {
@@ -1674,7 +1674,7 @@ impl Heads<'_> {
 
 /// coord_key of every record of the in-memory runs, a run per thread.
 fn run_keys(mem: &[Record], runs: &[Vec<u32>]) -> Vec<Vec<u128>> {
-    std::thread::scope(|sc| {
+    crate::conc::thread::scope(|sc| {
         let hs: Vec<_> = runs.iter().map(|r| sc.spawn(move || r.iter().map(|&i| coord_key(&mem[i as usize])).collect::<Vec<u128>>())).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     })
@@ -1713,11 +1713,11 @@ fn merge_sources_mt(
         rds.push(rd);
     }
     let out_len = 4096 * threads.max(1);
-    std::thread::scope(|sc| {
+    crate::conc::thread::scope(|sc| {
         // A reader thread per file, a few batches ahead.
         let mut rxs = Vec::with_capacity(nf);
         for rd in rds {
-            let (ftx, frx) = std::sync::mpsc::sync_channel::<FileBatch>(FILE_AHEAD);
+            let (ftx, frx) = crate::conc::sync::mpsc::sync_channel::<FileBatch>(FILE_AHEAD);
             let sp = &spare;
             sc.spawn(move || {
                 let mut rd = rd;
@@ -1754,8 +1754,8 @@ fn merge_sources_mt(
         }
         let live: Vec<bool> = (0..ns).map(|i| if i < nf { !hd.cur[i].recs.is_empty() } else { !runs[i - nf].is_empty() }).collect();
         let mut lt = LoserTree::new(&hd, live);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Item>>(1);
-        let (btx, brx) = std::sync::mpsc::channel::<Vec<Item>>();
+        let (tx, rx) = crate::conc::sync::mpsc::sync_channel::<Vec<Item>>(1);
+        let (btx, brx) = crate::conc::sync::mpsc::channel::<Vec<Item>>();
         let spare = &spare;
         let w = sc.spawn(move || -> Result<(), String> {
             let mut bufs = Vec::new();
@@ -2557,5 +2557,49 @@ mod tests {
                 assert_eq!(coord_sort(&recs, 5, n, nref, 4), want2);
             }
         }
+    }
+}
+
+/// sort under shuttle's schedulers (`RUSTFLAGS="--cfg shuttle" cargo test shuttle_`): with -@ 2 and -m 1M the
+/// records go to temporary files, which are merged on their reader threads; the BAM written is the one written
+/// without threads, byte for byte, under every schedule tried, and every thread ends.
+#[cfg(all(test, shuttle))]
+mod shuttle_tests {
+    fn arg(s: &str) -> Vec<u8> {
+        s.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn shuttle_sort_merge_temporary_files() {
+        let dir = std::env::temp_dir().join(format!("srs-shuttle-{}-sort", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.sam");
+        let mut t = String::from("@HD\tVN:1.6\n@SQ\tSN:c1\tLN:10000000\n@SQ\tSN:c2\tLN:10000000\n");
+        let q = "I".repeat(60);
+        for i in 0..24_000u64 {
+            let k = (i * 7919) % 24_000; // a fixed shuffle
+            let seq: String = (0..60).map(|j| b"ACGT"[((k + j) % 4) as usize] as char).collect();
+            t += &format!("r{k}\t0\tc{}\t{}\t60\t60M\t*\t0\t0\t{seq}\t{q}\n", 1 + k % 2, (k * 37) % 9_000_000 + 1);
+        }
+        std::fs::write(&input, t).unwrap();
+        let p = move |n: &str| dir.join(n).to_str().unwrap().to_string();
+        let run = move |threads: &str, out: &str| {
+            let args: Vec<Vec<u8>> =
+                ["sort", "-@", threads, "-m", "1M", "-T", &p(&format!("tmp{threads}")), "--no-PG", "-o", &p(out), &p("in.sam")]
+                    .iter()
+                    .map(|s| arg(s))
+                    .collect();
+            assert_eq!(super::sort_main(&args), 0);
+            std::fs::read(p(out)).unwrap()
+        };
+        shuttle::check_pct(
+            move || {
+                let want = run("0", "want.bam");
+                let got = run("2", "got.bam");
+                assert!(got == want, "-@ 2 wrote {} bytes against {}", got.len(), want.len());
+            },
+            12,
+            3,
+        );
     }
 }
