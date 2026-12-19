@@ -1,0 +1,481 @@
+//! htslib's sam_parse1: one SAM text line into a BAM record, with its warnings and errors, and the aux fields
+//! (aux_parse). Shared by the samtools tree and minibwa's `--rs-fixmate`, so it needs only bam.rs, getopt's strtol
+//! and numfmt's strtod.
+
+use crate::bam::{Header, Record, reg2bin};
+
+const NT16: [u8; 256] = {
+    let mut t = [15u8; 256];
+    let s = b"=ACMGRSVTWYHKDBN";
+    let mut i = 0;
+    while i < 16 {
+        t[s[i] as usize] = i as u8;
+        t[s[i].to_ascii_lowercase() as usize] = i as u8;
+        i += 1;
+    }
+    // seq_nt16_table: U is T
+    t[b'U' as usize] = 8;
+    t[b'u' as usize] = 8;
+    t
+};
+
+pub fn nt16(c: u8) -> u8 {
+    NT16[c as usize]
+}
+
+/// hts_str2uint: digits (a leading '+' allowed), saturating with `overflow` past `bits`.
+fn str2uint(s: &[u8], p: &mut usize, bits: u32, overflow: &mut bool) -> u64 {
+    let limit: u64 = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    if *p < s.len() && s[*p] == b'+' {
+        *p += 1;
+    }
+    let mut n: u64 = 0;
+    while *p < s.len() && s[*p].is_ascii_digit() {
+        let d = (s[*p] - b'0') as u64;
+        if n > (limit - d) / 10 {
+            *overflow = true;
+            n = limit;
+            while *p < s.len() && s[*p].is_ascii_digit() {
+                *p += 1;
+            }
+            return n;
+        }
+        n = n * 10 + d;
+        *p += 1;
+    }
+    n
+}
+
+fn str2int(s: &[u8], p: &mut usize, bits: u32, overflow: &mut bool) -> i64 {
+    let limit: u64 = (1u64 << (bits - 1)) - 1;
+    let neg = *p < s.len() && s[*p] == b'-';
+    if neg {
+        *p += 1;
+        let v = str2uint(s, p, 64, overflow);
+        if v > limit + 1 {
+            *overflow = true;
+            return -((limit + 1) as i128) as i64;
+        }
+        -(v as i128) as i64
+    } else {
+        let v = str2uint(s, p, 64, overflow);
+        if v > limit {
+            *overflow = true;
+            return limit as i64;
+        }
+        v as i64
+    }
+}
+
+fn token<'a>(s: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
+    let st = *p;
+    let t = s[st..].iter().position(|&c| c == b'\t')?;
+    *p = st + t + 1;
+    Some(&s[st..st + t])
+}
+
+const CIGAR_OPS: &[u8] = b"MIDNSHP=XB";
+
+fn parse_flag(s: &[u8], p: &mut usize, overflow: &mut bool) -> u16 {
+    let c = s.get(*p).copied().unwrap_or(0);
+    if (b'1'..=b'9').contains(&c) {
+        str2uint(s, p, 16, overflow) as u16
+    } else if c == b'0' {
+        if s.get(*p + 1) == Some(&b'\t') {
+            *p += 1;
+            0
+        } else {
+            let (v, n) = crate::getopt::strtol(&s[*p..], 0);
+            *p += n.max(1);
+            if v > 65535 || v < 0 {
+                *overflow = true;
+                65535
+            } else {
+                v as u16
+            }
+        }
+    } else {
+        0
+    }
+}
+
+/// sam_parse1 for one line (no trailing newline).
+pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
+    let err = |m: &str| {
+        hts_err!("[E::sam_parse1] {m}");
+    };
+    let mut ov = false;
+    let mut p = 0usize;
+    *b = Record::default();
+    let qname = token(s, &mut p).ok_or(())?;
+    if qname.is_empty() {
+        hts_warn!("[W::sam_parse1] empty query name");
+    }
+    if qname.len() + 1 > 255 {
+        err("query name too long");
+        return Err(());
+    }
+    let mut data = Vec::with_capacity(s.len());
+    data.extend_from_slice(qname);
+    data.push(0);
+    let extranul = (4 - (data.len() & 3)) & 3;
+    data.extend(std::iter::repeat_n(0u8, extranul));
+    b.l_extranul = extranul as u8;
+    b.l_qname = (qname.len() + 1 + extranul) as u16;
+    b.flag = parse_flag(s, &mut p, &mut ov);
+    if s.get(p) != Some(&b'\t') {
+        return Err(());
+    }
+    p += 1;
+    let rname = token(s, &mut p).ok_or(())?;
+    if rname != b"*" {
+        if h.names.is_empty() {
+            err("no SQ lines present in the header");
+            return Err(());
+        }
+        b.tid = h.names.iter().position(|n| n.as_slice() == rname).map_or(-1, |x| x as i32);
+        if b.tid < 0 {
+            hts_warn!("[W::sam_parse1] unrecognized reference name \"{}\"; treated as unmapped", String::from_utf8_lossy(rname));
+        }
+    } else {
+        b.tid = -1;
+    }
+    b.pos = str2uint(s, &mut p, 62, &mut ov) as i64 - 1;
+    if s.get(p) != Some(&b'\t') {
+        return Err(());
+    }
+    p += 1;
+    if b.pos < 0 && b.tid >= 0 {
+        hts_warn!("[W::sam_parse1] mapped query cannot have zero coordinate; treated as unmapped");
+        b.tid = -1;
+    }
+    if b.tid < 0 {
+        b.flag |= 4;
+    }
+    b.qual = str2uint(s, &mut p, 8, &mut ov) as u8;
+    if s.get(p) != Some(&b'\t') {
+        return Err(());
+    }
+    p += 1;
+    let cigreflen: i64;
+    if s.get(p) != Some(&b'*') {
+        let end = s[p..].iter().position(|&c| c == b'\t').map(|x| p + x).ok_or(())?;
+        let n_cigar = s[p..end].iter().filter(|c| !c.is_ascii_digit()).count();
+        if n_cigar == 0 {
+            hts_err!("[E::parse_cigar] No CIGAR operations");
+            return Err(());
+        }
+        let mut rlen: i64 = 0;
+        for _ in 0..n_cigar {
+            let st = p;
+            let len = str2uint(s, &mut p, 28, &mut ov) as u32;
+            if p == st || ov {
+                hts_err!("[E::parse_cigar] CIGAR length invalid");
+                return Err(());
+            }
+            let op = CIGAR_OPS.iter().position(|&c| c == s[p]).ok_or_else(|| hts_err!("[E::parse_cigar] Unrecognized CIGAR operator"))? as u32;
+            p += 1;
+            if (0x3C1A7u32 >> (op << 1)) & 2 != 0 {
+                rlen += len as i64;
+            }
+            data.extend_from_slice(&((len << 4) | op).to_le_bytes());
+        }
+        b.n_cigar = n_cigar as u32;
+        if s.get(p) != Some(&b'\t') {
+            return Err(());
+        }
+        p += 1;
+        let r = if b.flag & 4 == 0 { rlen } else { 1 };
+        cigreflen = if r == 0 { 1 } else { r };
+    } else {
+        if b.flag & 4 == 0 {
+            hts_warn!("[W::sam_parse1] mapped query must have a CIGAR; treated as unmapped");
+        }
+        b.flag |= 4;
+        token(s, &mut p).ok_or(())?;
+        cigreflen = 1;
+    }
+    if (1i64 << 62) - 1 - cigreflen <= b.pos {
+        err("read ends beyond highest supported position");
+        return Err(());
+    }
+    b.bin = reg2bin(b.pos, b.pos + cigreflen, 14, 5) as u16;
+    let rnext = token(s, &mut p).ok_or(())?;
+    if rnext == b"=" {
+        b.mtid = b.tid;
+    } else if rnext == b"*" {
+        b.mtid = -1;
+    } else {
+        b.mtid = h.names.iter().position(|n| n.as_slice() == rnext).map_or(-1, |x| x as i32);
+        if b.mtid < 0 {
+            hts_warn!("[W::sam_parse1] unrecognized mate reference name \"{}\"; treated as unmapped", String::from_utf8_lossy(rnext));
+        }
+    }
+    b.mpos = str2uint(s, &mut p, 62, &mut ov) as i64 - 1;
+    if s.get(p) != Some(&b'\t') {
+        return Err(());
+    }
+    p += 1;
+    if b.mpos < 0 && b.mtid >= 0 {
+        hts_warn!("[W::sam_parse1] mapped mate cannot have zero coordinate; treated as unmapped");
+        b.mtid = -1;
+    }
+    b.isize = str2int(s, &mut p, 63, &mut ov);
+    if s.get(p) != Some(&b'\t') {
+        return Err(());
+    }
+    p += 1;
+    if ov {
+        err("number outside allowed range");
+        return Err(());
+    }
+    let seq = token(s, &mut p).ok_or(())?;
+    if seq != b"*" {
+        b.l_qseq = seq.len() as i32;
+        let mut i = 0;
+        while i + 1 < seq.len() {
+            data.push((NT16[seq[i] as usize] << 4) | NT16[seq[i + 1] as usize]);
+            i += 2;
+        }
+        if i < seq.len() {
+            data.push(NT16[seq[i] as usize] << 4);
+        }
+    } else {
+        b.l_qseq = 0;
+    }
+    let lq = b.l_qseq as usize;
+    if s.get(p) == Some(&b'*') && matches!(s.get(p + 1), Some(&b'\t') | None) {
+        data.extend(std::iter::repeat_n(0xffu8, lq));
+        p += 2;
+    } else {
+        if s.len() - p < lq || !matches!(s.get(p + lq), Some(&b'\t') | None) {
+            err("SEQ and QUAL are of different length");
+            return Err(());
+        }
+        let mut uflow = 0u8;
+        for &c in &s[p..p + lq] {
+            let v = c.wrapping_sub(33);
+            uflow |= v;
+            data.push(v);
+        }
+        if uflow & 0x80 != 0 {
+            err("invalid QUAL character");
+            return Err(());
+        }
+        p += lq + 1;
+    }
+    let p = p.min(s.len());
+    b.data = data;
+    aux_parse(&s[p..], b, false, None).map_err(|_| ())?;
+    let t2c = b.tag2cigar_pub();
+    if t2c == 0 {
+        if b.l_qseq != 0 && b.n_cigar != 0 {
+            let ql: i64 = (0..b.n_cigar as usize).filter(|&i| (0x3C1A7u32 >> ((b.cigar(i) & 0xf) << 1)) & 1 != 0).map(|i| (b.cigar(i) >> 4) as i64).sum();
+            if ql != b.l_qseq as i64 {
+                err("CIGAR and query sequence are of different length");
+                return Err(());
+            }
+        }
+    } else if t2c < 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// aux_parse: SAM-text aux fields ("XX:T:value", tab separated) appended to b. `lenient` skips fields it cannot
+/// read (FASTQ comments); `whitelist` keeps only those tags.
+pub fn aux_parse(s: &[u8], b: &mut Record, lenient: bool, whitelist: Option<&std::collections::HashSet<u16>>) -> Result<(), ()> {
+    let mut q = 0usize;
+    let p = s.len();
+    let mut overflow = false;
+    let isspace = |c: u8| c == b' ' || (b'\t'..=b'\r').contains(&c);
+    let at = |i: usize| -> u8 { s.get(i).copied().unwrap_or(0) };
+    'outer: while q < p {
+        let checkpoint = b.data.len();
+        macro_rules! perr {
+            ($cond:expr, $msg:expr) => {
+                if $cond {
+                    if lenient {
+                        while q < p && !isspace(s[q]) {
+                            q += 1;
+                        }
+                        while q < p && isspace(s[q]) {
+                            q += 1;
+                        }
+                        b.data.truncate(checkpoint);
+                        continue 'outer;
+                    } else {
+                        hts_err!("[E::aux_parse] {}", $msg);
+                        return Err(());
+                    }
+                }
+            };
+        }
+        if p - q < 5 {
+            if lenient {
+                break;
+            }
+            hts_err!("[E::aux_parse] Incomplete aux field");
+            return Err(());
+        }
+        perr!(s[q] < b'!' || s[q + 1] < b'!', "invalid aux tag id");
+        if lenient && (s[q + 2] | s[q + 4]) != b':' {
+            while q < p && !isspace(s[q]) {
+                q += 1;
+            }
+            while q < p && isspace(s[q]) {
+                q += 1;
+            }
+            continue;
+        }
+        if let Some(w) = whitelist {
+            let tt = (s[q] as u16) * 256 + s[q + 1] as u16;
+            if !w.contains(&tt) {
+                while q < p && s[q] != b'\t' {
+                    q += 1;
+                }
+                continue;
+            }
+        }
+        b.data.extend_from_slice(&s[q..q + 2]);
+        q += 3;
+        let ty = s[q];
+        q += 2;
+        if ty != b'Z' && ty != b'H' {
+            perr!(at(q) <= b'\t', "incomplete aux field");
+        }
+        match ty {
+            b'A' | b'a' | b'c' | b'C' => {
+                b.data.push(b'A');
+                b.data.push(at(q));
+                q += 1;
+            }
+            b'i' | b'I' => {
+                if at(q) == b'-' {
+                    let x = str2int(s, &mut q, 32, &mut overflow) as i32;
+                    if x >= i8::MIN as i32 {
+                        b.data.push(b'c');
+                        b.data.push(x as i8 as u8);
+                    } else if x >= i16::MIN as i32 {
+                        b.data.push(b's');
+                        b.data.extend_from_slice(&(x as i16).to_le_bytes());
+                    } else {
+                        b.data.push(b'i');
+                        b.data.extend_from_slice(&x.to_le_bytes());
+                    }
+                } else {
+                    let x = str2uint(s, &mut q, 32, &mut overflow) as u32;
+                    if x <= u8::MAX as u32 {
+                        b.data.push(b'C');
+                        b.data.push(x as u8);
+                    } else if x <= u16::MAX as u32 {
+                        b.data.push(b'S');
+                        b.data.extend_from_slice(&(x as u16).to_le_bytes());
+                    } else {
+                        b.data.push(b'I');
+                        b.data.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+            b'f' | b'd' => {
+                let (v, n) = crate::numfmt::c_strtod(&s[q.min(p)..]);
+                q += n;
+                if ty == b'f' {
+                    b.data.push(b'f');
+                    b.data.extend_from_slice(&(v as f32).to_le_bytes());
+                } else {
+                    b.data.push(b'd');
+                    b.data.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            b'Z' | b'H' => {
+                let st = q.min(p);
+                // strchr(q, '\t') / strlen(q): a NUL ends the value too.
+                let end = s[st..].iter().position(|&c| c == b'\t' || c == 0).map_or(p, |x| st + x);
+                perr!(ty == b'H' && (end - st) & 1 != 0, "hex field does not have an even number of digits");
+                b.data.push(ty);
+                b.data.extend_from_slice(&s[st..end]);
+                b.data.push(0);
+                q = end;
+            }
+            b'B' => {
+                let sub = at(q);
+                q += 1;
+                perr!(at(q) != 0 && at(q) != b',' && at(q) != b'\t', "B aux field type not followed by ','");
+                parse_b_vals(sub, s, &mut q, b, &mut overflow)?;
+            }
+            _ => {
+                perr!(true, format!("unrecognized type '{}'", ty as char));
+            }
+        }
+        while q < p && s[q] > b'\t' {
+            q += 1;
+        }
+        q += 1;
+    }
+    if !lenient && overflow {
+        hts_err!("[E::aux_parse] numeric value out of allowed range");
+        return Err(());
+    }
+    Ok(())
+}
+
+/// sam_parse_B_vals: q points at the ',' after the subtype (or the end).
+fn parse_b_vals(ty: u8, s: &[u8], q: &mut usize, b: &mut Record, overflow: &mut bool) -> Result<(), ()> {
+    let size = match ty {
+        b'c' | b'C' => 1,
+        b's' | b'S' => 2,
+        b'i' | b'I' | b'f' => 4,
+        _ => {
+            hts_err!("[E::sam_parse_B_vals] unrecognized type B:{}", ty as char);
+            return Err(());
+        }
+    };
+    let end = s[*q..].iter().position(|&c| c == b'\t').map_or(s.len(), |x| *q + x);
+    let n = s[*q..end].iter().filter(|&&c| c == b',').count();
+    b.data.push(b'B');
+    b.data.push(ty);
+    b.data.extend_from_slice(&(n as u32).to_le_bytes());
+    let _ = size;
+    let mut p = *q;
+    for _ in 0..n {
+        p += 1; // the ','
+        match ty {
+            b'c' => {
+                let v = str2int(s, &mut p, 8, overflow);
+                b.data.push(v as i8 as u8);
+            }
+            b'C' => {
+                let v = str2uint(s, &mut p, 8, overflow);
+                b.data.push(v as u8);
+            }
+            b's' => {
+                let v = str2int(s, &mut p, 16, overflow);
+                b.data.extend_from_slice(&(v as i16).to_le_bytes());
+            }
+            b'S' => {
+                let v = str2uint(s, &mut p, 16, overflow);
+                b.data.extend_from_slice(&(v as u16).to_le_bytes());
+            }
+            b'i' => {
+                let v = str2int(s, &mut p, 32, overflow);
+                b.data.extend_from_slice(&(v as i32).to_le_bytes());
+            }
+            b'I' => {
+                let v = str2uint(s, &mut p, 32, overflow);
+                b.data.extend_from_slice(&(v as u32).to_le_bytes());
+            }
+            _ => {
+                let (v, k) = crate::numfmt::c_strtod(&s[p..]);
+                p += k;
+                b.data.extend_from_slice(&(v as f32).to_le_bytes());
+            }
+        }
+        // Skip anything else up to the next ',' or the end of the field.
+        while p < end && s[p] != b',' {
+            p += 1;
+        }
+    }
+    *q = p;
+    Ok(())
+}

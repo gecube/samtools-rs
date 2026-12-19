@@ -6,7 +6,6 @@ use std::io::{Read, Write};
 
 use crate::bam::Header;
 use crate::getopt::{getopt_long, lo, HasArg::*};
-use crate::hrecs::Hrecs;
 use crate::hts::{BGZF_EOF, Bgzf, Format, Src, detect_path, open_src};
 use crate::out::open_out;
 
@@ -55,60 +54,6 @@ pub fn read_header_file(path: &str) -> Result<Header, HdrFileErr> {
     }
 }
 
-/// sam_hdr_build_from_sam_file (no reference fai).
-pub fn sam_text_header(data: &[u8]) -> Result<Header, ()> {
-    let mut hr = Hrecs::new();
-    let mut text = Vec::new();
-    let mut lines = Vec::new();
-    let mut pos = 0;
-    while pos < data.len() {
-        let e = data[pos..].iter().position(|&c| c == b'\n').map(|x| pos + x).unwrap_or(data.len());
-        let mut line = data[pos..e].to_vec();
-        pos = e + 1;
-        if line.len() > 1 && line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        lines.push(line);
-    }
-    let (mut first, mut last) = (None, None);
-    for (lno, mut line) in lines.into_iter().enumerate() {
-        let lno = lno + 1;
-        if line.first() != Some(&b'@') {
-            break;
-        }
-        if line.len() < 3 || !line[1].is_ascii_alphabetic() || !line[2].is_ascii_alphabetic() {
-            return crate::hrecs::hrecs_error("Header line does not have a two character key", &line, lno).map(|_| Header::empty());
-        }
-        if line.len() == 3 && &line[..3] == b"@CO" {
-            line.push(b'\t');
-        }
-        // valid_sam_header_type: a tab after the type, except for @CO.
-        let valid = &line[1..3] == b"CO"
-            || (line.len() >= 4 && line[3] == b'\t' && matches!(&line[1..3], b"HD" | b"SQ" | b"RG" | b"PG"));
-        if !valid {
-            crate::hrecs::log_error_bytes(
-                "sam_hdr_build_from_sam_file",
-                b"Invalid header line: must start with @HD/@SQ/@RG/@PG/@CO",
-            );
-            crate::hrecs::warn_if_known_stderr(&line);
-            return Err(());
-        }
-        // Each line is parsed on its own (a NUL ends its parse, the next line still starts on the next
-        // newline), the hashes are updated once all are in.
-        let (hl, _) = hr.parse_single_line(&line, lno)?;
-        hr.note_parsed(hl, &mut first, &mut last);
-        text.extend_from_slice(&line);
-        text.push(b'\n');
-    }
-    hr.update_hashes_span(first, last)?;
-    let mut h = Header::empty();
-    h.text = text;
-    h.hrecs = Some(hr);
-    let hr = h.hrecs.as_mut().unwrap();
-    hr.refs_changed = if hr.nref() > 0 { 0 } else { -1 };
-    h.rebuild_target_arrays();
-    Ok(h)
-}
 
 /// The format of a cat input; "-" (stdin) is detected from its first bytes, read into the source kept in `stdin`
 /// for the read that follows (once: a second "-" reads what is left).

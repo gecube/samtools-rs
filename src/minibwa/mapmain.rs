@@ -3,7 +3,10 @@
 //! batch); within a batch the work is spread over threads, which does not change any read's result.
 
 use crate::bwt::{Bwt, Sai, SA_KNOWN};
-use crate::format::{escape, fmt_sam, sam_hdr};
+use crate::bamout::{BamOpt, BamSink};
+use crate::bam::Record;
+use crate::bamrec::{BamCtx, BamRecs};
+use crate::format::{RecOut, SamLine, escape, fmt_rec, sam_hdr};
 use crate::hit::{map_sai, Hit, MapBuf};
 use crate::ketopt::{ketopt, Ketopt, LongOpt, NO_ARG, OPT_ARG, REQ_ARG};
 use crate::kseq::{bseq_open, bseq_read, bseq_read_frag, qname_same, BSeq, BSeqFile, GzFile, KStream, SEP_LINE};
@@ -219,7 +222,7 @@ fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf]) {
 
 /// The SAM lines of fragments (start, count) of seqs/hits, appended to out (the output loop of worker_pipeline's
 /// step 2). As the C, each fragment's reads and hits are freed once its lines are made.
-fn fmt_frags(opt: &Opt, idx: &Idx, seqs: &mut [BSeq], all_hits: &mut [Vec<Hit>], frags: impl Iterator<Item = (usize, usize)>, rg_id: &[u8], out: &mut Vec<u8>) {
+fn fmt_frags<W: RecOut>(opt: &Opt, idx: &Idx, seqs: &mut [BSeq], all_hits: &mut [Vec<Hit>], frags: impl Iterator<Item = (usize, usize)>, rg_id: &[u8], out: &mut W) {
     for (seg_st, cnt) in frags {
         let seg_en = seg_st + cnt;
         let hits = &all_hits[seg_st..seg_en];
@@ -250,12 +253,12 @@ fn fmt_frags(opt: &Opt, idx: &Idx, seqs: &mut [BSeq], all_hits: &mut [Vec<Hit>],
                                 }
                             }
                         }
-                        fmt_sam(out, &idx.l2b, t, hits, j as i32, opt, i - seg_st, mate_qlen, rg_id);
+                        fmt_rec(out, &idx.l2b, t, hits, j as i32, opt, i - seg_st, mate_qlen, rg_id);
                         n_sec += (h.parent != h.id) as i32;
                     }
                 }
             } else if opt.flag & F_NO_UNMAP == 0 {
-                fmt_sam(out, &idx.l2b, t, hits, -1, opt, i - seg_st, mate_qlen, rg_id);
+                fmt_rec(out, &idx.l2b, t, hits, -1, opt, i - seg_st, mate_qlen, rg_id);
             }
         }
         for i in seg_st..seg_en {
@@ -293,7 +296,7 @@ impl<T: Default> Pool<T> {
 /// number, bytes) as soon as it is done: the writer puts them back in order. Each chunk's reads and hits are freed
 /// once formatted. The C formats and writes on one thread.
 #[allow(clippy::too_many_arguments)]
-fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBuf], frags_per: usize, pool: &Pool<Vec<u8>>, tx: &crate::conc::sync::mpsc::Sender<WMsg>) {
+fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBuf], frags_per: usize, pool: &Pool<Vec<u8>>, bam: Option<&BamCtx>, tx: &crate::conc::sync::mpsc::Sender<WMsg>) {
     let n_frag = s.seg_off.len();
     let n_chunk = n_frag.div_ceil(frags_per);
     let _ = tx.send(WMsg::Begin);
@@ -307,10 +310,20 @@ fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBu
         let r1 = seg_off[f1 - 1] as usize + seg_cnt[f1 - 1] as usize;
         // SAFETY: the reads r0..r1 (fragments f0..f1) are touched by this item only.
         let (sq, ht) = unsafe { (seqs.slice(r0, r1 - r0), hits.slice(r0, r1 - r0)) };
+        let frags = (f0..f1).map(|f| (seg_off[f] as usize - r0, seg_cnt[f] as usize));
+        if let Some(ctx) = bam {
+            // --rs-output-fmt bam: the records themselves, made here on the mapping threads
+            let mut recs = Vec::with_capacity(sq.len() + sq.len() / 8);
+            let mut w = BamRecs::new(&mut recs, ctx, &idx.l2b);
+            fmt_frags(opt, idx, sq, ht, frags, rg_id, &mut w);
+            let n = w.n;
+            recs.truncate(n);
+            let _ = tx.lock().unwrap().send(WMsg::Recs(c, recs));
+            return;
+        }
         let mut out = pool.get();
         out.reserve(sq.iter().map(|t| t.name.len() + 2 * t.seq.len() + 160).sum());
-        let frags = (f0..f1).map(|f| (seg_off[f] as usize - r0, seg_cnt[f] as usize));
-        fmt_frags(opt, idx, sq, ht, frags, rg_id, &mut out);
+        fmt_frags(opt, idx, sq, ht, frags, rg_id, &mut SamLine { s: &mut out, l2b: &idx.l2b });
         let _ = tx.lock().unwrap().send(WMsg::Chunk(c, out));
     });
 }
@@ -320,7 +333,44 @@ fn fmt_step(opt: &Opt, idx: &Idx, s: &mut Step, rg_id: &[u8], bufs: &mut [WorkBu
 enum WMsg {
     Begin,
     Chunk(usize, Vec<u8>),
+    /// --rs-output-fmt bam: a chunk's BAM records
+    Recs(usize, Vec<Record>),
     End(Step),
+}
+
+/// A formatted chunk waiting for its turn: SAM text, or BAM records.
+enum Done {
+    Sam(Vec<u8>),
+    Recs(Vec<Record>),
+}
+
+/// map's output: SAM as the C writes it, or BAM (--rs-output-fmt bam), finished when it is dropped.
+enum Output {
+    Sam(Box<dyn Write + Send>),
+    Bam(BamSink),
+}
+
+impl Write for Output {
+    #[inline]
+    fn write(&mut self, d: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Output::Sam(w) => w.write(d),
+            Output::Bam(b) => b.write(d),
+        }
+    }
+    #[inline]
+    fn write_all(&mut self, d: &[u8]) -> std::io::Result<()> {
+        match self {
+            Output::Sam(w) => w.write_all(d),
+            Output::Bam(b) => b.write_all(d),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Output::Sam(w) => w.flush(),
+            Output::Bam(b) => b.flush(),
+        }
+    }
 }
 
 /// worker_pipeline step 0: a batch, with fragments and sub-batches as the C sets them.
@@ -390,11 +440,11 @@ fn read_step(opt: &Opt, fps: &mut [BSeqFile], vecs: &Pool<StepVecs>) -> Option<S
 }
 
 /// mb_map_file
-fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<&[u8]>, rg_id: &[u8]) -> i32 {
+fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<&[u8]>, rg_id: &[u8], bam: Option<&BamOpt>) -> i32 {
     if files.is_empty() {
         return -1;
     }
-    let mut out: Box<dyn Write + Send> = match fn_out {
+    let raw: Box<dyn Write + Send> = match fn_out {
         None => Box::new(std::io::stdout()),
         Some(f) if f == b"-" => Box::new(std::io::stdout()),
         Some(f) => match std::fs::File::create(crate::util::os(f)) {
@@ -402,9 +452,23 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
             Err(_) => return -1,
         },
     };
-    let _ = out.write_all(hdr);
-    let mut fps: Vec<BSeqFile> = Vec::new();
     let nt = opt.n_thread.max(1) as usize;
+    // SAM as the C writes it, or (--rs-output-fmt bam) the same lines written as BAM; the BAM is finished (its last
+    // records and EOF block) when `out` is dropped at the end
+    let mut out = match bam {
+        None => {
+            let mut raw = raw;
+            let _ = raw.write_all(hdr);
+            Output::Sam(raw)
+        }
+        Some(o) => Output::Bam(BamSink::new(hdr, raw, o, if nt >= 4 { 2 } else { 0 })),
+    };
+    let bam_ctx = match &out {
+        Output::Bam(b) => Some(BamCtx::new(&idx.l2b, b.header())),
+        Output::Sam(_) => None,
+    };
+    let bam_ctx = bam_ctx.as_ref();
+    let mut fps: Vec<BSeqFile> = Vec::new();
     let (with_qual, with_comment) = (opt.flag & F_PAF == 0, opt.flag & F_COPY_COMMENT != 0);
     for f in files {
         // with -t 2 or more (and --read-ahead) each file is decompressed and parsed by threads of its own, ahead of
@@ -444,7 +508,7 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
         s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
         s.n_seq = s.seqs.len();
         for f in 0..s.seg_off.len() {
-            fmt_frags(opt, idx, &mut s.seqs, &mut s.hits, std::iter::once((s.seg_off[f] as usize, s.seg_cnt[f] as usize)), rg_id, buf);
+            fmt_frags(opt, idx, &mut s.seqs, &mut s.hits, std::iter::once((s.seg_off[f] as usize, s.seg_cnt[f] as usize)), rg_id, &mut SamLine { s: buf, l2b: &idx.l2b });
             if buf.len() >= mem.out_buf {
                 let _ = out.write_all(buf);
                 buf.clear();
@@ -462,7 +526,7 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
     if depth == 1 {
         while let Some(mut s) = read_step(opt, &mut fps, vecs) {
             map_step(opt, idx, &mut s, &mut bufs);
-            write(s, &mut buf, &mut *out);
+            write(s, &mut buf, &mut out);
         }
         let _ = out.flush();
         return 0;
@@ -479,7 +543,7 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
         if depth == 2 {
             for mut s in rx_r {
                 map_step(opt, idx, &mut s, &mut bufs);
-                write(s, &mut buf, &mut *out);
+                write(s, &mut buf, &mut out);
             }
             let _ = out.flush();
             return;
@@ -493,25 +557,40 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
             let out = &mut out;
             let done = &done;
             let writer = sc.spawn(move || {
-                let mut pending: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
+                let mut pending: std::collections::HashMap<usize, Done> = std::collections::HashMap::new();
                 let mut next = 0usize;
                 for m in rx_w {
-                    match m {
-                        WMsg::Begin => next = 0,
-                        WMsg::Chunk(c, b) => {
-                            pending.insert(c, b);
-                            while let Some(mut b) = pending.remove(&next) {
-                                let _ = out.write_all(&b);
-                                b.clear();
-                                pool.put(b);
-                                next += 1;
-                            }
+                    let (c, d) = match m {
+                        WMsg::Begin => {
+                            next = 0;
+                            continue;
                         }
+                        WMsg::Chunk(c, b) => (c, Done::Sam(b)),
+                        WMsg::Recs(c, r) => (c, Done::Recs(r)),
                         WMsg::End(s) => {
                             debug_assert!(pending.is_empty());
                             done(s);
                             let _ = tx_done.send(());
+                            continue;
                         }
+                    };
+                    pending.insert(c, d);
+                    while let Some(d) = pending.remove(&next) {
+                        match d {
+                            Done::Sam(mut b) => {
+                                let _ = out.write_all(&b);
+                                b.clear();
+                                pool.put(b);
+                            }
+                            Done::Recs(r) => {
+                                if let Output::Bam(sink) = &mut *out {
+                                    for b in r {
+                                        sink.put(b);
+                                    }
+                                }
+                            }
+                        }
+                        next += 1;
                     }
                 }
                 let _ = out.flush();
@@ -524,7 +603,7 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
                 }
                 s.n_seq = s.seqs.len();
                 s.tot_len = s.seqs.iter().map(|t| t.seq.len() as i64).sum();
-                fmt_step(opt, idx, &mut s, rg_id, &mut bufs, fmt_chunk, pool, &tx_w);
+                fmt_step(opt, idx, &mut s, rg_id, &mut bufs, fmt_chunk, pool, bam_ctx, &tx_w);
                 if tx_w.send(WMsg::End(s)).is_err() {
                     break;
                 }
@@ -539,7 +618,7 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
         let write = &write;
         let writer = sc.spawn(move || {
             for s in rx_w {
-                write(s, &mut buf, &mut **out);
+                write(s, &mut buf, &mut *out);
             }
             let _ = out.flush();
         });
@@ -619,6 +698,9 @@ fn long_options() -> Vec<LongOpt> {
         (b"fmt-chunk", REQ_ARG, 705),
         (b"read-ahead", REQ_ARG, 706),
         (b"out-buf", REQ_ARG, 707),
+        // the port's BAM output (bamout.rs): rs- names, which the C refuses as unknown options
+        (b"rs-fixmate", NO_ARG, 708),
+        (b"rs-output-fmt", REQ_ARG, 709),
         (b"version", NO_ARG, 901),
         (b"help", NO_ARG, 902),
     ];
@@ -737,6 +819,10 @@ fn usage_map(to_stdout: bool, o: &Opt, level: Option<i32>, profile: Option<usize
     s += &format!("    --inflight=INT   batches in memory at once, 1 to 3 [{}]\n", m.inflight);
     s += &format!("    --out-buf=NUM    bytes of SAM gathered before each write [{}]\n", fmt_bytes(m.out_buf));
     s += "    (spelled out in full; each of the last five overrides --mem and --profile)\n";
+    // not in minibwa r429 either: BAM out of the same process (bamout.rs), rs- options the C refuses
+    s += "  Output (this port only; the C refuses these):\n";
+    s += "    --rs-output-fmt=STR  sam, or bam[,level=INT]: the BAM `samtools view -O bam,level=INT` makes of the SAM [sam]\n";
+    s += "    --rs-fixmate     with bam: `samtools fixmate -m` first; the BAM of `fixmate -m -u - - | view -O bam,...`\n";
     if to_stdout {
         print!("{s}");
         0
@@ -826,6 +912,7 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
     let mut hdr_ins: Vec<u8> = Vec::new();
     let (mut mem_level, mut profile): (Option<i32>, Option<usize>) = (None, None);
     let mut knobs = MemKnobs::default();
+    let (mut rs_fixmate, mut rs_fmt): (bool, Option<Option<u8>>) = (false, None);
     loop {
         let c = ketopt(&mut o, &mut argv, true, OPT_STR, &lo);
         if c < 0 {
@@ -886,6 +973,14 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
             (313, _) => {} // --mmap: the index is read into memory either way; the output is the same
             (314, _) | (315, _) => mo.out_s = c_atof(&arg) as f32,
             (601..=606, _) => {}
+            (708, _) => rs_fixmate = true,
+            (709, _) => match crate::bamout::parse_fmt(&arg) {
+                Ok(f) => rs_fmt = f,
+                Err(()) => {
+                    eprintln!("[ERROR] --rs-output-fmt takes sam, bam or bam,level=N (N from 0 to 9)");
+                    return 1;
+                }
+            },
             (701..=707, _) => {
                 let bad = |what: &str| {
                     eprintln!("[ERROR] {what}");
@@ -960,6 +1055,11 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
     if mo.flag & F_NO_ALN != 0 {
         mo.flag |= F_NO_PAIRING | F_PAF;
     }
+    if rs_fixmate && rs_fmt.is_none() {
+        eprintln!("[ERROR] --rs-fixmate writes BAM: it needs --rs-output-fmt bam (or bam,level=N)");
+        return 1;
+    }
+    let bam = rs_fmt.map(|level| BamOpt { level, fixmate: rs_fixmate });
     if argv.len() - o.ind < 2 {
         return usage_map(false, &mo, mem_level, profile, &mem_settings(mem_level, profile, &knobs));
     }
@@ -988,7 +1088,7 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
         hdr.extend_from_slice(crate::format::cs(&hdr_ins));
     }
     let files: Vec<Vec<u8>> = argv[o.ind + 1..].to_vec();
-    map_file(&mo, &mem, &idx, &files, &hdr, fn_out.as_deref(), &rg_id);
+    map_file(&mo, &mem, &idx, &files, &hdr, fn_out.as_deref(), &rg_id, bam.as_ref());
     0
 }
 
@@ -1063,7 +1163,8 @@ mod shuttle_tests {
             fq += &format!("@r{i}\n{}\n+\n{}\n", String::from_utf8_lossy(&r), "I".repeat(80));
         }
         std::fs::write(p("reads.fq"), fq).unwrap();
-        assert_eq!(super::super::index::main_index(vec![a("index"), a(&p("ref.fa")), a(&p("ref.fa"))]), 0);
+        assert_eq!(super::super::mbindex::main_index(vec![a("index"), a(&p("ref.fa")), a(&p("ref.fa"))]), 0);
+        let p2 = p.clone();
         let map = move |t: &str, extra: &[&str]| -> String {
             let out = p(&format!("t{t}.sam"));
             let mut argv = vec![a("map"), a("-t"), a(t), a("-Y"), a("-K"), a("2000")];
@@ -1073,15 +1174,152 @@ mod shuttle_tests {
             let s = std::fs::read_to_string(&out).unwrap();
             s.lines().filter(|l| !l.starts_with("@PG")).collect::<Vec<_>>().join("\n")
         };
+        // --rs-output-fmt bam with --rs-fixmate: the records after the header (the @PG CL names -t)
+        let bam = move |t: &str, extra: &[&str]| -> Vec<u8> {
+            use std::io::Read;
+            let out = p2(&format!("t{t}.bam"));
+            let mut argv = vec![a("map"), a("-t"), a(t), a("-Y"), a("-K"), a("2000"), a("--rs-fixmate"), a("--rs-output-fmt"), a("bam,level=0")];
+            argv.extend(extra.iter().map(|s| a(s)));
+            argv.extend([a("-o"), a(&out), a(&p2("ref.fa")), a(&p2("reads.fq"))]);
+            assert_eq!(super::main_map(argv), 0);
+            let mut d = Vec::new();
+            noodles_bgzf::io::Reader::new(std::fs::File::open(&out).unwrap()).read_to_end(&mut d).unwrap();
+            let l_text = u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize;
+            d.split_off(8 + l_text)
+        };
         shuttle::check_pct(
             move || {
                 let want = map("1", &[]);
                 assert!(want.lines().filter(|l| !l.starts_with('@')).count() == 160);
                 assert!(map("2", &[]) == want, "-t 2 differs");
                 assert!(map("3", &["--fmt-chunk=8", "--read-ahead=512"]) == want, "-t 3 differs");
+                let want = bam("1", &[]);
+                assert!(bam("3", &["--fmt-chunk=8", "--read-ahead=512"]) == want, "-t 3 BAM differs");
             },
             15,
             3,
         );
+    }
+}
+
+/// `--rs-output-fmt bam` and `--rs-fixmate`: the records made directly on the mapping threads (-t 3, SAM chunks; bamrec.rs)
+/// are byte for byte the ones samtools' own code makes from the SAM text (-t 1: each line through sam_parse1, as
+/// `samtools view` and `samtools fixmate` read it), on pairs and single reads with secondary, supplementary and
+/// unmapped records, XA and SA tags, MD, lower-case bases, N, and FASTQ comments copied as tags.
+#[cfg(all(test, not(shuttle)))]
+mod bam_tests {
+    use std::io::Read;
+
+    fn a(s: &str) -> Vec<u8> {
+        s.as_bytes().to_vec()
+    }
+
+    /// The records of a BAM file: its data after the header.
+    fn records(path: &str) -> Vec<u8> {
+        let mut d = Vec::new();
+        noodles_bgzf::io::Reader::new(std::fs::File::open(path).unwrap()).read_to_end(&mut d).unwrap();
+        assert_eq!(&d[..4], b"BAM\x01");
+        let l_text = u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize;
+        let mut p = 8 + l_text;
+        let n_ref = u32::from_le_bytes(d[p..p + 4].try_into().unwrap());
+        p += 4;
+        for _ in 0..n_ref {
+            p += 4 + u32::from_le_bytes(d[p..p + 4].try_into().unwrap()) as usize + 4;
+        }
+        d.split_off(p)
+    }
+
+    #[test]
+    fn bam_records_as_samtools_parses_the_sam() {
+        let dir = std::env::temp_dir().join(format!("mbw-bam-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Rm(std::path::PathBuf);
+        impl Drop for Rm {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _tmp = Rm(dir.clone());
+        let p = move |n: &str| dir.join(n).to_str().unwrap().to_string();
+        let mut x: u64 = 0x9E3779B97F4A7C15;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut seq = |n: usize, rnd: &mut dyn FnMut() -> u64| -> Vec<u8> { (0..n).map(|_| b"ACGT"[(rnd() % 4) as usize]).collect() };
+        // c1 holds a copy of part of c0: reads from there map twice (secondary, XA)
+        let c0 = seq(6000, &mut rnd);
+        let mut c1 = seq(2000, &mut rnd);
+        c1.extend_from_slice(&c0[1000..2600]);
+        c1.extend(seq(1500, &mut rnd));
+        let c2 = seq(5000, &mut rnd);
+        let ctg = [c0, c1, c2];
+        let fa: String = ctg.iter().enumerate().map(|(i, s)| format!(">c{i}\n{}\n", String::from_utf8_lossy(s))).collect();
+        std::fs::write(p("ref.fa"), fa).unwrap();
+        let rc = |s: &[u8]| -> Vec<u8> {
+            s.iter().rev().map(|&c| match c { b'A' => b'T', b'C' => b'G', b'G' => b'C', b'T' => b'A', c => c }).collect()
+        };
+        let (mut f1, mut f2) = (String::new(), String::new());
+        for i in 0..400 {
+            let c = &ctg[i % 3];
+            let ins = 250 + (rnd() % 120) as usize;
+            let at = (rnd() % (c.len() - ins) as u64) as usize;
+            let mut r1 = c[at..at + 100].to_vec();
+            let mut r2 = rc(&c[at + ins - 100..at + ins]);
+            match i % 20 {
+                0 | 1 => r1 = seq(100, &mut rnd),                   // unmapped
+                2 => r2 = seq(100, &mut rnd),                       // mate unmapped
+                3 | 4 => r1[60..].copy_from_slice(&ctg[2][(at % 4000)..(at % 4000) + 40]), // chimeric: supplementary
+                5 => r1.iter_mut().take(30).for_each(|c| *c = c.to_ascii_lowercase()),
+                6 => r2[40..44].copy_from_slice(b"NNNN"),
+                _ => {}
+            }
+            for r in [&mut r1, &mut r2] {
+                let m = (rnd() % 100) as usize;
+                r[m] = if r[m] == b'A' { b'C' } else { b'A' };
+            }
+            let q: String = (0..100).map(|_| (b'#' + (rnd() % 40) as u8) as char).collect();
+            f1 += &format!("@p{i} BC:Z:AC{}\n{}\n+\n{q}\n", i % 7, String::from_utf8_lossy(&r1));
+            f2 += &format!("@p{i} BC:Z:AC{}\n{}\n+\n{q}\n", i % 7, String::from_utf8_lossy(&r2));
+        }
+        std::fs::write(p("r1.fq"), f1).unwrap();
+        std::fs::write(p("r2.fq"), f2).unwrap();
+        assert_eq!(super::super::mbindex::main_index(vec![a("index"), a(&p("ref.fa")), a(&p("ref.fa"))]), 0);
+        let map = |t: &str, extra: &[&str], fq: &[&str], out: &str| {
+            let mut argv = vec![a("map"), a("-t"), a(t), a("-K"), a("3000"), a("-R"), a("@RG\\tID:g\\tSM:s")];
+            argv.extend(extra.iter().map(|s| a(s)));
+            argv.extend([a("-o"), a(&p(out)), a(&p("ref.fa"))]);
+            argv.extend(fq.iter().map(|f| a(&p(f))));
+            assert_eq!(super::main_map(argv), 0);
+            records(&p(out))
+        };
+        // the reads make every kind of record the test is about
+        let mut argv = vec![a("map"), a("-t"), a("1"), a("--outn=5"), a("--xa=10"), a("-o"), a(&p("all.sam")), a(&p("ref.fa"))];
+        argv.extend([a(&p("r1.fq")), a(&p("r2.fq"))]);
+        assert_eq!(super::main_map(argv), 0);
+        let sam = std::fs::read_to_string(p("all.sam")).unwrap();
+        let recs: Vec<Vec<&str>> = sam.lines().filter(|l| !l.starts_with('@')).map(|l| l.split('\t').collect()).collect();
+        let has_flag = |f: u32| recs.iter().any(|r| r[1].parse::<u32>().unwrap() & f != 0);
+        assert!(has_flag(0x100) && has_flag(0x800) && has_flag(0x4) && has_flag(0x8) && has_flag(0x10), "the reads lack a kind of record");
+        assert!(sam.contains("\tXA:Z:") && sam.contains("\tSA:Z:") && sam.contains("\tn2:i:"), "no XA or SA tags");
+        assert!(recs.iter().any(|r| r[5].contains('H')), "no hard clips (supplementary records without -Y)");
+        let mut n_cases = 0;
+        for opts in [&[][..], &["-Y"], &["-Y", "-y"], &["-Y", "--outn=5", "--xa=10"], &["-b", "MD"]] {
+            for fq in [&["r1.fq", "r2.fq"][..], &["r1.fq"]] {
+                for fix in [&["--rs-output-fmt", "bam,level=0"][..], &["--rs-fixmate", "--rs-output-fmt", "bam,level=0"]] {
+                    let o: Vec<&str> = opts.iter().chain(fix.iter()).copied().collect();
+                    let via_text = map("1", &o, fq, "text.bam");
+                    let mut o3 = o.clone();
+                    o3.push("--fmt-chunk=16");
+                    let direct = map("3", &o3, fq, "direct.bam");
+                    assert!(via_text.len() > 10000, "{o:?} {fq:?}: too few records");
+                    assert!(via_text == direct, "{o:?} {fq:?}: the direct records differ from sam_parse1's");
+                    n_cases += 1;
+                }
+            }
+        }
+        assert_eq!(n_cases, 20);
     }
 }

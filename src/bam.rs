@@ -5,7 +5,6 @@
 use crate::hrecs::Hrecs;
 use std::io::{self, Write};
 
-use crate::hts::Bgzf;
 
 pub const BAM_FPAIRED: u16 = 1;
 pub const BAM_FPROPER_PAIR: u16 = 2;
@@ -28,6 +27,14 @@ pub fn cigar_type(op: u32) -> u32 {
     (0x3C1A7u32 >> (op << 1)) & 3
 }
 
+/// What reading BAM takes from its input (hts::Bgzf): reads that fill the buffer unless the data ends
+/// (bgzf_read), and bgzf_check_EOF's answer. A trait so that this file needs nothing of the input plumbing:
+/// minibwa's `--rs-fixmate` builds BAM with it.
+pub trait BamRead {
+    fn read_full(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+    fn check_eof(&mut self) -> Result<i32, i32>;
+}
+
 pub struct Header {
     /// h->text after sanitising; exactly l_text bytes (may hold NUL padding).
     pub text: Vec<u8>,
@@ -46,7 +53,7 @@ pub enum HdrErr {
 
 /// bam_hdr_read's reads after the magic: a short one is "Truncated BAM header", a failed one "Error reading BGZF
 /// stream".
-fn read_exact_or(r: &mut Bgzf, buf: &mut [u8]) -> Result<(), HdrErr> {
+fn read_exact_or(r: &mut impl BamRead, buf: &mut [u8]) -> Result<(), HdrErr> {
     match r.read_full(buf) {
         Ok(n) if n == buf.len() => Ok(()),
         Ok(_) => {
@@ -67,17 +74,17 @@ fn invalid_binary_header() -> Result<Header, HdrErr> {
 
 impl Header {
     /// bam_hdr_read + sam_hdr_sanitise.
-    pub fn read(r: &mut Bgzf) -> Result<Header, HdrErr> {
+    pub fn read(r: &mut impl BamRead) -> Result<Header, HdrErr> {
         Self::read_checked(r, true)
     }
 
     /// As `read`, for a file whose header was read (and checked) before: bgzf_check_EOF still decides whether the end
     /// of the data reports a missing EOF block, but nothing is printed now.
-    pub fn read_again(r: &mut Bgzf) -> Result<Header, HdrErr> {
+    pub fn read_again(r: &mut impl BamRead) -> Result<Header, HdrErr> {
         Self::read_checked(r, false)
     }
 
-    fn read_checked(r: &mut Bgzf, warn: bool) -> Result<Header, HdrErr> {
+    fn read_checked(r: &mut impl BamRead, warn: bool) -> Result<Header, HdrErr> {
         // bam_hdr_read starts with bgzf_check_EOF: a seekable file without the EOF block is reported here; a pipe
         // (2) is not, and gets bgzf_read_block's warning if its data ends without one. htslib only gets here for
         // what hts_open took for BAM; the port's callers send anything, so the report waits for the magic.
@@ -88,8 +95,8 @@ impl Header {
             _ => return Err(HdrErr::Invalid),
         }
         match has_eof {
-            Err(errno) if warn => crate::hts::perror("[W::bam_hdr_read] bgzf_check_EOF", errno),
-            Ok(0) if warn => crate::hts::hts_log_warning("bam_hdr_read", "EOF marker is absent. The input is probably truncated"),
+            Err(errno) if warn => crate::htslog::perror("[W::bam_hdr_read] bgzf_check_EOF", errno),
+            Ok(0) if warn => crate::htslog::hts_log_warning("bam_hdr_read", "EOF marker is absent. The input is probably truncated"),
             _ => {}
         }
         let mut b4 = [0u8; 4];
@@ -165,11 +172,11 @@ impl Header {
             i += 1;
         }
         if warn && self.text[i..].iter().any(|&c| c != 0) {
-            crate::hts::hts_log_warning("sam_hdr_sanitise", "Unexpected NUL character in header. Possibly truncated");
+            crate::htslog::hts_log_warning("sam_hdr_sanitise", "Unexpected NUL character in header. Possibly truncated");
         }
         if last != b'\n' {
             if warn {
-                crate::hts::hts_log_warning("sam_hdr_sanitise", "Missing trailing newline on SAM header. Possibly truncated");
+                crate::htslog::hts_log_warning("sam_hdr_sanitise", "Missing trailing newline on SAM header. Possibly truncated");
             }
             if i < l_text {
                 self.text[i] = b'\n';
@@ -416,7 +423,7 @@ impl Record {
     }
 
     /// bam_read1: Ok(false) at a clean EOF.
-    pub fn read(&mut self, r: &mut Bgzf) -> Result<bool, ReadErr> {
+    pub fn read(&mut self, r: &mut impl BamRead) -> Result<bool, ReadErr> {
         let mut b4 = [0u8; 4];
         match r.read_full(&mut b4) {
             Ok(0) => return Ok(false),

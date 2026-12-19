@@ -16,7 +16,7 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 | 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter` | 34,365 / 34,371 (6 known: [bcftools#2629](https://github.com/samtools/bcftools/issues/2629), [#2630](https://github.com/samtools/bcftools/issues/2630)) |
 | 5 | bcftools `mpileup`, `call` (GenACGT's arguments: gVCF, ploidy, `-R` panels, `-V indels`), and `mpileup-call` (both in one process); samtools `mpileup` (the text pileup) | 820 / 820 |
 | 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `sort`, `collate` \| `fastq`, `fixmate`, `markdup`, bcftools `mpileup` \| `call`, samtools `mpileup` | 5,534 / 5,534 |
-| 7 | minibwa r429 (`0.7-r429-dirty`, GenACGT's aligner): `index` (default, `-l`, `-b`), `map` (GenACGT's arguments: `-t`, `-Y`, `-R`, `-H`, `-K`; paired files, one file, stdin) | 75 / 75 |
+| 7 | minibwa r429 (`0.7-r429-dirty`, GenACGT's aligner): `index` (default, `-l`, `-b`), `map` (GenACGT's arguments: `-t`, `-Y`, `-R`, `-H`, `-K`; paired files, one file, stdin), and its own BAM output (`--rs-fixmate`, `--rs-output-fmt`) against `minibwa | samtools fixmate | samtools view` | 106 / 106 |
 | 8 | `coverage` (GenACGT's arguments: `-r` per contig, `--reference` for CRAM, `view -u \| coverage -`; the table, the histogram `-m`/`-A`/`-D`/`-w`, `-q`, `-Q`, `-l`, `-d`, `--min-depth`, `--ff`/`--rf`, `-H`, `-o`, `-b`, several inputs) | 7,220 / 7,220 |
 
 The build gives three binaries: `samtools` and `bcftools` (one program under two names), and `minibwa`, a port of the
@@ -53,6 +53,9 @@ T2T-CHM13 (chm13v2.0), the more promising reference: complete, without GRCh38's 
 The latest changes were measured on both. NOTES.md and docs/GENACGT.md have the numbers. `minibwa index` builds the C's
 index with libsais (ported) by default, and with `-l` by a low-memory builder of its own (the C's is GPL'd), faster
 than the C's `-l`.
+With `--rs-fixmate --rs-output-fmt bam,level=1 -o x.bam`, options of its own that the C refuses, it also does what
+`| samtools fixmate -m -u - - | samtools view -b -1 -o x.bam -` would, in the same process: the file is that chain's
+byte for byte but for the header's @PG lines (docs/GENACGT.md).
 
 CRAM output (`view -O cram`/`-C`/a `.cram` name, `import -O cram`, `markdup -O cram` or a `.cram` name, `--write-index`
 with a .crai) is samtools' byte for
