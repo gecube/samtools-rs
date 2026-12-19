@@ -11,8 +11,9 @@ pub enum AlnOut {
     Sam(TextOut),
     /// BGZF-compressed SAM: the header then a flush, each line a unit (sam_write1's bgzf_flush_try).
     SamGz(BgzfOut, Vec<u8>),
-    /// CRAM, with the reference for the header's M5/UR and the records (None: from the @SQ M5/UR, or unmapped).
-    Cram(Box<crate::cram::writer::CramWriter>, Option<String>),
+    /// CRAM, with the reference for the header's M5/UR and the records (None: from the @SQ M5/UR, or unmapped), and the
+    /// .crai to write at close (--write-index: cram_index).
+    Cram(Box<crate::cram::writer::CramWriter>, Option<String>, Option<String>),
 }
 
 /// What sam_open_mode makes of a file name's extension: Some(true) BAM, Some(false) SAM, None unknown.
@@ -34,6 +35,25 @@ pub fn ext_is_bam(path: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// hts_open_format's failure for an output: its log line, and the text for the command's own message.
+pub fn open_error(path: &str, e: &io::Error) -> String {
+    let m = crate::cram::writer::strerror(e);
+    hts_err!("[E::hts_open_format] Failed to open file \"{path}\" : {m}");
+    m
+}
+
+/// sam_open_mode's CRAM by extension: the file's (before any ##idx##) ends in .cram, either case.
+pub fn ext_is_cram(path: &str) -> bool {
+    let base = path.find("##idx##").map_or(path, |p| &path[..p]);
+    let name = base.rsplit('/').next().unwrap_or(base);
+    name.rfind('.').is_some_and(|d| name[d + 1..].eq_ignore_ascii_case("cram"))
+}
+
+/// -O's format name, the part before any comma.
+pub fn fmt_name(a: &[u8]) -> &[u8] {
+    a.split(|&c| c == b',').next().unwrap_or(a)
 }
 
 /// Splits "out.bam##idx##out.bam.bai" into the file and its index.
@@ -236,7 +256,11 @@ impl AlnOut {
     pub fn open_cram(path: &str, level: Option<u8>, threads: usize, oo: &OutOpts, reference: Option<String>) -> Result<AlnOut, String> {
         let (co, r) = crate::cram::writer::CramOpts::from_options(&oo.list, level.map(|l| l as i32))?;
         let (file, _) = split_idx(path);
-        let w = open_out(Some(file)).map_err(|e| e.to_string())?;
+        let w = open_out(Some(file)).map_err(|e| {
+            let m = crate::cram::writer::strerror(&e);
+            hts_err!("[E::hts_open_format] Failed to open file \"{path}\" : {m}");
+            m
+        })?;
         if let Some(rf) = r.as_ref().or(reference.as_ref())
             && crate::cram::writer::CramWriter::check_reference(rf).is_err()
         {
@@ -245,7 +269,7 @@ impl AlnOut {
         }
         let mut cw = crate::cram::writer::CramWriter::new(w, file, co);
         cw.set_threads(threads);
-        Ok(AlnOut::Cram(Box::new(cw), r.or(reference)))
+        Ok(AlnOut::Cram(Box::new(cw), r.or(reference), None))
     }
 
     /// BAM or BGZF SAM: an output htslib can index.
@@ -262,12 +286,41 @@ impl AlnOut {
         }
     }
 
+    /// auto_index for a CRAM output, after its header: NAME.crai, or the ##idx## name (the suffix decides nothing for
+    /// CRAM), opened now as sam_idx_init opens it; the writer keeps the index and close writes it. None for an output
+    /// that is not CRAM; Some(Err) after auto_index's message (standard output: none, as samtools).
+    pub fn cram_auto_index(&mut self, fn_out: &str) -> Option<Result<(), ()>> {
+        let AlnOut::Cram(w, _, idx) = self else { return None };
+        if fn_out.is_empty() || fn_out == "-" {
+            return Some(Err(()));
+        }
+        let name = match split_idx(fn_out) {
+            (_, Some(i)) => i.to_string(),
+            (f, None) => format!("{f}.crai"),
+        };
+        Some(match std::fs::File::create(&name) {
+            Ok(_) if w.enable_index().is_ok() => {
+                *idx = Some(name);
+                Ok(())
+            }
+            Ok(_) => Err(()),
+            Err(e) => {
+                eprintln!("samtools auto_index: failed to open index \"{name}\" for writing: {}", crate::cram::writer::strerror(&e));
+                Err(())
+            }
+        })
+    }
+
     /// close, then the on-the-fly index saved: Ok(true) when it was, Ok(false) when it is still to be built.
     pub fn close_index(self) -> Result<bool, ()> {
         match self {
             AlnOut::Bam(mut w, buf) => {
                 w.write_bam_records(&buf).map_err(|_| ())?;
                 w.finish_index().map_err(|_| ())
+            }
+            AlnOut::Cram(w, r, idx) => {
+                let built = idx.is_some();
+                AlnOut::Cram(w, r, idx).close().map(|_| built)
             }
             o => o.close().map(|_| false),
         }
@@ -293,7 +346,7 @@ impl AlnOut {
                 h.write_sam(&mut t.buf);
                 t.maybe_flush().map_err(|_| ())
             }
-            AlnOut::Cram(w, r) => w.write_header(h, r.as_deref()),
+            AlnOut::Cram(w, r, _) => w.write_header(h, r.as_deref()),
         }
     }
 
@@ -323,7 +376,7 @@ impl AlnOut {
                 line.push(b'\n');
                 w.write_unit(line).map_err(|_| ())
             }
-            AlnOut::Cram(w, _) => w.put(b),
+            AlnOut::Cram(w, _, _) => w.put(b),
         }
     }
 
@@ -335,7 +388,16 @@ impl AlnOut {
             }
             AlnOut::Sam(mut t) => t.flush().map_err(|_| ()),
             AlnOut::SamGz(w, _) => w.finish().map_err(|_| ()),
-            AlnOut::Cram(mut w, _) => w.close(),
+            AlnOut::Cram(mut w, _, idx) => {
+                let r = w.close();
+                // cram_close writes the index it built as the containers went out
+                if let (Some(name), Some(bytes)) = (&idx, w.take_index())
+                    && std::fs::write(name, bytes).is_err()
+                {
+                    return Err(());
+                }
+                r
+            }
         }
     }
 }
@@ -661,5 +723,169 @@ impl RecQueue {
         }
         self.cur.clear();
         r
+    }
+}
+
+/// `--rs-also-output FILE` (this port only, AGENTS.md rule 2): a second output with the command's header and records,
+/// written as the command would write them with `-O FMT -o FILE` (FMT from `--rs-also-output-fmt`, else FILE's
+/// extension: .cram CRAM, .sam SAM, else BAM), `--write-index` and `--reference` applying to it as to the first. With
+/// `--rs-also-output-optional` a failure of this one is a warning: its partial file goes and the command goes on.
+pub struct AlsoOut {
+    out: Option<AlnOut>,
+    /// Not failed yet.
+    open: bool,
+    /// The name as given (FILE##idx##INDEX allowed).
+    pub path: String,
+    optional: bool,
+    write_index: bool,
+    /// A BAM's index when not built on the fly (auto_index's name and min_shift).
+    idx: Option<(String, i32)>,
+    threads: usize,
+    cmd: &'static str,
+}
+
+/// --rs-also-output's options as a command collects them.
+#[derive(Default, Clone)]
+pub struct AlsoOpts {
+    pub path: Option<String>,
+    pub fmt: Option<Vec<u8>>,
+    pub optional: bool,
+    /// --rs-also-output given twice: one second output only, for now.
+    pub repeated: bool,
+}
+
+impl AlsoOpts {
+    /// The long options, values 3001-3003.
+    pub fn longs() -> [crate::getopt::LongOpt; 3] {
+        use crate::getopt::HasArg::*;
+        use crate::getopt::lo;
+        [lo("rs-also-output", Required, 3001), lo("rs-also-output-fmt", Required, 3002), lo("rs-also-output-optional", No, 3003)]
+    }
+
+    /// Takes option `c` (with its value) when it is one of these.
+    pub fn take(&mut self, c: i32, a: &[u8]) -> bool {
+        match c {
+            3001 => {
+                self.repeated |= self.path.is_some();
+                self.path = Some(String::from_utf8_lossy(a).into_owned());
+            }
+            3002 => self.fmt = Some(a.to_vec()),
+            3003 => self.optional = true,
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl AlsoOut {
+    /// Opens the second output. Err after a message naming `cmd`.
+    pub fn open(cmd: &'static str, o: &AlsoOpts, threads: usize, reference: Option<String>, write_index: bool) -> Result<Option<AlsoOut>, ()> {
+        let Some(path) = o.path.clone() else {
+            if o.fmt.is_some() || o.optional {
+                eprintln!("samtools {cmd}: --rs-also-output-fmt and --rs-also-output-optional need --rs-also-output");
+                return Err(());
+            }
+            return Ok(None);
+        };
+        if o.repeated {
+            eprintln!("samtools {cmd}: --rs-also-output takes one file");
+            return Err(());
+        }
+        let mut oo = OutOpts::default();
+        if let Some(f) = &o.fmt
+            && oo.output_fmt(f).is_err()
+        {
+            eprintln!("samtools {cmd}: --rs-also-output-fmt: unknown format \"{}\"", String::from_utf8_lossy(f));
+            return Err(());
+        }
+        let kind = match oo.fmt.as_deref() {
+            Some(f) => f.to_vec(),
+            None if ext_is_cram(&path) => b"cram".to_vec(),
+            None if ext_is_bam(&path) == Some(false) => b"sam".to_vec(),
+            None => b"bam".to_vec(),
+        };
+        let opened = match kind.as_slice() {
+            b"cram" => AlnOut::open_cram(&path, oo.level(None), threads, &oo, reference),
+            b"bam" => AlnOut::open_opts(&path, true, None, threads, &oo).map_err(|e| open_error(&path, &e)),
+            b"sam" | b"sam.gz" => AlnOut::open_opts(&path, false, None, threads, &oo).map_err(|e| open_error(&path, &e)),
+            _ => {
+                eprintln!("samtools {cmd}: --rs-also-output-fmt: not an alignment format");
+                return Err(());
+            }
+        };
+        match opened {
+            Ok(out) => Ok(Some(AlsoOut { out: Some(out), open: true, path, optional: o.optional, write_index, idx: None, threads, cmd })),
+            Err(e) if o.optional => {
+                eprintln!("[W::{cmd}] --rs-also-output \"{path}\": failed to open: {e}; left out");
+                Ok(None)
+            }
+            Err(e) => {
+                eprintln!("samtools {cmd}: error, failed to open \"{path}\" for output: {e}");
+                Err(())
+            }
+        }
+    }
+
+    /// The second output failed: Err for the command, or with --rs-also-output-optional a warning, the file removed.
+    fn fail(&mut self, what: &str) -> Result<(), ()> {
+        if !self.open {
+            return Ok(());
+        }
+        self.open = false;
+        self.out = None;
+        let (file, idx) = split_idx(&self.path);
+        if self.optional {
+            eprintln!("[W::{}] --rs-also-output \"{}\": {what}; left out", self.cmd, self.path);
+            let _ = std::fs::remove_file(file);
+            let _ = std::fs::remove_file(idx.map(String::from).unwrap_or_else(|| format!("{file}.crai")));
+            return Ok(());
+        }
+        eprintln!("samtools {}: error, {what} \"{}\"", self.cmd, self.path);
+        Err(())
+    }
+
+    /// The header, after the first output's, with the index set up as `--write-index` sets up the first one's.
+    pub fn header(&mut self, h: &Header) -> Result<(), ()> {
+        let Some(out) = self.out.as_mut() else { return Ok(()) };
+        if self.write_index {
+            out.index_on_the_fly(&self.path, h.names.len());
+        }
+        if out.header(h).is_err() {
+            return self.fail("failed writing the header to");
+        }
+        if self.write_index {
+            let ok = match out.cram_auto_index(&self.path) {
+                Some(r) => r.is_ok(),
+                None => {
+                    self.idx = auto_index(&self.path, out.is_bgzf(), true);
+                    self.idx.is_some()
+                }
+            };
+            if !ok {
+                return self.fail("failed to index");
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn write(&mut self, h: &Header, b: &Record) -> Result<(), ()> {
+        let failed = self.out.as_mut().is_some_and(|out| out.write(h, b).is_err());
+        if failed { self.fail("failed writing to") } else { Ok(()) }
+    }
+
+    /// Closes it, and writes its index when --write-index asked for one.
+    pub fn close(mut self, msg: &str) -> Result<(), ()> {
+        let Some(out) = self.out.take() else { return Ok(()) };
+        let indexed = match out.close_index() {
+            Ok(i) => i,
+            Err(()) => return self.fail("failed closing"),
+        };
+        if let Some(idx) = self.idx.as_ref().filter(|_| !indexed)
+            && save_index(msg, &self.path, idx, self.threads).is_err()
+        {
+            return self.fail("failed writing the index of");
+        }
+        Ok(())
     }
 }

@@ -1165,6 +1165,7 @@ fn usage() -> i32 {
 
 pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     let mut longs = global_longs(b'@' as i32, b'O' as i32);
+    longs.extend(crate::alnout::AlsoOpts::longs());
     longs.extend([
         lo("include-fails", No, 1001),
         lo("no-PG", No, 1002),
@@ -1223,9 +1224,14 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     let mut regex_order: Vec<u8> = b"txy".to_vec();
     let mut bc_name = false;
     let mut out_fmt: Option<bool> = None;
+    // -O cram, and whether -O was given (it overrides the file name's extension, as sam_open_format's format does)
+    let (mut out_cram, mut o_given) = (false, false);
     let mut oo = OutOpts::default();
     let mut nthreads = 0usize;
     let mut reference: Option<String> = None;
+    // --reference is also an output option (sam_opts.c adds reference= to ga.out): a CRAM output's reference
+    let mut out_ref: Option<String> = None;
+    let mut also_opts = crate::alnout::AlsoOpts::default();
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         match c {
@@ -1280,8 +1286,11 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
                 if oo.output_fmt(&a).is_err() {
                     return usage();
                 }
+                o_given = true;
+                out_cram = crate::alnout::fmt_name(&a).eq_ignore_ascii_case(b"cram");
                 match parse_out_fmt(&a) {
                     Some(f) => out_fmt = Some(f),
+                    None if out_cram => out_fmt = None,
                     None => {
                         eprintln!("samtools markdup: output format not supported by this port");
                         return 1;
@@ -1293,8 +1302,14 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
                 if let Some(r) = crate::alnout::in_reference(c, &a) {
                     reference = Some(r);
                 }
+                if c == 2005 {
+                    out_ref = Some(s(&a));
+                }
             }
             2008 if !crate::hts::parse_verbosity(&a) => return usage(),
+            3001..=3003 => {
+                also_opts.take(c, &a);
+            }
             2001 | 2004 | 2008 => {}
             _ => return usage(),
         }
@@ -1369,7 +1384,14 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     let ext = crate::alnout::ext_is_bam(&fn_out);
     let bam = out_fmt.unwrap_or(ext != Some(false));
     let level = if uncompressed { Some(0) } else { None };
-    let mut out = match AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo) {
+    // CRAM: -O cram, or with no -O a .cram name (sam_open_mode's extension)
+    let cram = out_cram || (!o_given && crate::alnout::ext_is_cram(&fn_out));
+    let opened = if cram {
+        AlnOut::open_cram(&fn_out, level, nthreads, &oo, out_ref.clone())
+    } else {
+        AlnOut::open_opts(&fn_out, bam, level, nthreads, &oo).map_err(|e| crate::alnout::open_error(&fn_out, &e))
+    };
+    let mut out = match opened {
         Ok(o) => o,
         Err(e) => {
             eprintln!("samtools markdup: error, failed to open \"{fn_out}\" for output: {e}");
@@ -1386,8 +1408,13 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     tmpprefix.push_str(&format!("samtools.{}.{}.tmp", std::process::id(), t));
     param.prefix = tmpprefix;
     param.out_fn = fn_out.clone();
+    // --rs-also-output: the same header and records into a second file (this port only)
+    let mut also = match crate::alnout::AlsoOut::open("markdup", &also_opts, nthreads, out_ref.clone(), param.write_index) {
+        Ok(a) => a,
+        Err(()) => return 1,
+    };
     let mut q = crate::alnout::RecQueue::new(&out, nthreads);
-    let mut ret = mark_duplicates(&mut param, &mut rd, &mut out, &mut q);
+    let mut ret = mark_duplicates(&mut param, &mut rd, &mut out, &mut q, &mut also);
     // The records still queued, as close would write them.
     let flushed = q.flush(&mut out);
     let closed = if flushed.is_err() {
@@ -1414,6 +1441,12 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
                 return 1;
             }
         }
+    }
+    // the second output (--rs-also-output) closed after the first, its index written as the first one's
+    if let Some(a) = also.take()
+        && a.close("markdup: error, writing index failed").is_err()
+    {
+        ret = 1;
     }
     ret
 }
@@ -1563,7 +1596,7 @@ fn move_umi_to_tag(p: &Param, b: &mut Record) -> Result<(), ()> {
     Ok(())
 }
 
-fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut crate::alnout::RecQueue) -> i32 {
+fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut crate::alnout::RecQueue, also: &mut Option<crate::alnout::AlsoOut>) -> i32 {
     let mut h: Header = match rd.read_header() {
         Ok(h) => h,
         Err(()) => {
@@ -1586,7 +1619,17 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         eprintln!("samtools markdup: error writing header.\n");
         return 1;
     }
-    if param.write_index && crate::alnout::auto_index(&param.out_fn, out.is_bgzf(), true).is_none() {
+    if param.write_index {
+        match out.cram_auto_index(&param.out_fn) {
+            Some(Ok(())) => {}
+            Some(Err(())) => return 1,
+            None if crate::alnout::auto_index(&param.out_fn, out.is_bgzf(), true).is_none() => return 1,
+            None => {}
+        }
+    }
+    if let Some(a) = also.as_mut()
+        && a.header(&h).is_err()
+    {
         return 1;
     }
     // Read groups: RG IDs in header order, numbered from 1.
@@ -1673,7 +1716,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         }
         1
     };
-    let write_rec = |st: &mut State, node: usize, tmp: &mut Option<Tmp>, out: &mut AlnOut, q: &mut crate::alnout::RecQueue, h: &Header| -> Result<(), ()> {
+    let write_rec = |st: &mut State, node: usize, tmp: &mut Option<Tmp>, out: &mut AlnOut, q: &mut crate::alnout::RecQueue, also: &mut Option<crate::alnout::AlsoOut>, h: &Header| -> Result<(), ()> {
         let p = st.p;
         let rg = st.kl.nodes[node].read_group;
         if p.dc && st.kl.nodes[node].b.flag & FDUP == 0 {
@@ -1690,7 +1733,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
                 t.buf.clear();
                 r.map_err(|_| eprintln!("samtools markdup: error, writing temp output failed on final write.\n"))?;
             }
-        } else if q.write(out, h, &mut st.kl.nodes[node].b).is_err() {
+        } else if also.as_mut().is_some_and(|a| a.write(h, &st.kl.nodes[node].b).is_err()) || q.write(out, h, &mut st.kl.nodes[node].b).is_err() {
             eprintln!("samtools markdup: error, writing output failed on final write.\n");
             return Err(());
         }
@@ -1775,7 +1818,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
             if st_chain(&mut st, rq, &mut dup_list).is_err() {
                 return fail(&tmp);
             }
-            if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, &h).is_err() {
+            if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, also, &h).is_err() {
                 return fail(&tmp);
             }
             if st.kl.nodes[rq].pair_key.single == 0 {
@@ -1801,7 +1844,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
             if st_chain(&mut st, rq, &mut dup_list).is_err() {
                 return fail(&tmp);
             }
-            if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, &h).is_err() {
+            if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, also, &h).is_err() {
                 return fail(&tmp);
             }
         }
@@ -1857,7 +1900,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
                 {
                     b.aux_del(s);
                 }
-                if q.write(out, &h, &mut b).is_err() {
+                if also.as_mut().is_some_and(|a| a.write(&h, &b).is_err()) || q.write(out, &h, &mut b).is_err() {
                     eprintln!("samtools markdup: error, writing final output failed.\n");
                     return 1;
                 }
