@@ -165,8 +165,18 @@ That genome is small. On GRCh38 the gain is much smaller: measured by GenACGT's 
 | samtools-rs 0.1.5, default | 33.5 s | 254 s | 6.6 GB |
 | samtools-rs 0.1.5, `--mem=0` to `--mem=3`, `--profile=auto` | 33.7-34.5 s | 254-257 s | 6.4-6.6 GB |
 
-The SAM was the C's every time. The memory saved is the packed suffix array (below). Why the speedups give so much
-less on a human genome is not known yet: it has not been measured where the time goes on an index of that size.
+The SAM was the C's every time. The memory saved is the packed suffix array (below). The speedups give less on a human
+genome because its time goes elsewhere: in a `sample` profile of `map -t 14` on GRCh38 (9.5M HG002 pairs, an M4 Pro)
+the seed extension (`ksw_extd2`) takes 32% of the busy CPU, mate rescue's local alignment 17%, the FM-index search and
+SA lookups 24% (16% on a chr20-only index: an index of 6 GB misses the caches far more), the radix sorts 6%. Against
+the small genome a read also has more candidate loci to extend. Four changes since aim at that (NOTES.md: faster
+extension maxima, radix sort, reference unpacking, `ungap`); on those 9.5M pairs, two runs each in turn on a Mac in
+use by other work, the SAM the same:
+
+| `map -t 14 -Y -K 50m`, 9.5M pairs | instructions | cycles | wall |
+|---|---|---|---|
+| GRCh38 no-ALT | -9.5%, -8.8% | -10.9%, -5.0% | 83.7 -> 73.6 s, 97.1 -> 99.7 s |
+| T2T-CHM13 | -9.5%, -8.9% | -12.5%, -8.1% | 76.7 -> 63.5 s, 73.9 -> 71.4 s |
 
 ### Memory and speed settings
 

@@ -424,9 +424,19 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   integers, eight matching bases at once (9a9d154). Each was checked against r429's SAM (minus @PG) on 1M pairs of
   the 150 Mb perf genome at `-t` 1, 4 and 12, 2M pairs without `-K`, the corpus mb inputs at `-t` 1, 4 and 12, and
   hts-conformance slice 7.
+- Four changes of the port's own after a profile on GRCh38 (busy CPU: `extd2` 32%, mate rescue's `ll_u8_core` 17%, the
+  FM-index search and SA lookups 24%, the radix sorts 6%), each leaving the SAM byte for byte: the exact maximum of each
+  anti-diagonal in `extz2`/`extd2` (a third of `extd2`'s time on reads' small DPs) taken 16 cells a load on NEON, in
+  four accumulators per lane merged to the position the C's one stops at (`V::exact_max`; the scalar lanes keep the
+  C's loop, which `scalar_matches_neon` checks NEON against, and 300,000 real `extd2` calls from GRCh38 give the same
+  results: the ignored test `extd2_corpus_bench`); the radix sort skipping the levels whose digit every key shares,
+  which move nothing (a test checks the C's order, equal keys included); the reference unpacked a 2-bit word at a time
+  with NEON table lookups; and `ungap`'s k-mer table (32 kB at k = 7) kept per thread and cleared entry by entry
+  instead of allocated and zeroed per rescue window (a test checks it against fresh tables). Checked on 9.5M HG002
+  pairs on the GRCh38 and T2T-CHM13 indexes and hts-conformance slice 7.
 - The SMEM search (`mb_bwt_smem_batch`), the batched suffix-array lookup and the FM-index rank keep the C's prefetches
-  (`prfm` on aarch64, `_mm_prefetch` on x86-64). The radix sorts are ksort.h's, as is (they are not stable, and equal
-  keys end in their order).
+  (`prfm` on aarch64, `_mm_prefetch` on x86-64). The radix sorts are ksort.h's (they are not stable, and equal keys
+  end in their order), but for the skipped levels above.
 - Threads: with `-t` 2 or more each read file is decompressed on a thread of its own, which makes the gzread calls
   the C's kstream makes, in the same sizes (16 kB) and order, so zlib returns the same bytes and stops at the same
   place on a damaged stream, and parsed (kseq_read, kseq2bseq) on another, ahead of the batches; kseq2bseq's warning
