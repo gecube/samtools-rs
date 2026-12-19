@@ -48,8 +48,11 @@ real pairs with GenACGT's arguments at `-t 8`, an M1 Pro with 16 GB) it takes ab
 wall time than r429, and 1.1 GB less memory (6.6 GB against 7.7 GB). On a 150 Mb synthetic genome it takes under half
 the C's CPU time and about half its wall time at `-t 8` and 12, but a genome that small does not stand for a human
 one. Its `--mem`/`--profile` settings trade memory for speed on the small genome; on GRCh38 they changed almost
-nothing. NOTES.md and docs/GENACGT.md have the numbers. `minibwa index` builds the C's index with libsais (ported) by
-default, and with `-l` by a low-memory builder of its own (the C's is GPL'd), faster than the C's `-l`.
+nothing. GRCh38 is measured and made faster because most labs still deliver kits on it, but the main focus is
+T2T-CHM13 (chm13v2.0), the more promising reference: complete, without GRCh38's gaps and falsely duplicated regions.
+The latest changes were measured on both. NOTES.md and docs/GENACGT.md have the numbers. `minibwa index` builds the C's
+index with libsais (ported) by default, and with `-l` by a low-memory builder of its own (the C's is GPL'd), faster
+than the C's `-l`.
 
 CRAM output (`view -O cram`/`-C`/a `.cram` name, `import -O cram`, `--write-index` with a .crai) is samtools' byte for
 byte: CRAM 3.0 and 3.1, the htscodecs encoders (rANS 4x8 and Nx16, the name tokeniser) and htslib's compression trials

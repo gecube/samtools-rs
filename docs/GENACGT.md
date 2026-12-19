@@ -178,6 +178,10 @@ use by other work, the SAM the same:
 | GRCh38 no-ALT | -9.5%, -8.8% | -10.9%, -5.0% | 83.7 -> 73.6 s, 97.1 -> 99.7 s |
 | T2T-CHM13 | -9.5%, -8.9% | -12.5%, -8.1% | 76.7 -> 63.5 s, 73.9 -> 71.4 s |
 
+GRCh38 is measured first because most labs still deliver kits on it, and the port is made faster there too. The main
+focus, though, is T2T-CHM13: the more promising reference, complete and without GRCh38's gaps and falsely duplicated
+regions. The four changes above were measured on both.
+
 ### Memory and speed settings
 
 None of these changes the SAM: every level, profile and value gives r429's output byte for byte (checked on the
