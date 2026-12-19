@@ -2,13 +2,13 @@
 
 /// hts_log_error / hts_log_warning / hts_log_info: eprintln! when hts_verbose lets the severity through.
 macro_rules! hts_err {
-    ($($t:tt)*) => { if crate::hts::log_enabled(1) { eprintln!($($t)*) } };
+    ($($t:tt)*) => { if crate::htslog::log_enabled(1) { eprintln!($($t)*) } };
 }
 macro_rules! hts_warn {
-    ($($t:tt)*) => { if crate::hts::log_enabled(3) { eprintln!($($t)*) } };
+    ($($t:tt)*) => { if crate::htslog::log_enabled(3) { eprintln!($($t)*) } };
 }
 macro_rules! hts_info {
-    ($($t:tt)*) => { if crate::hts::log_enabled(4) { eprintln!($($t)*) } };
+    ($($t:tt)*) => { if crate::htslog::log_enabled(4) { eprintln!($($t)*) } };
 }
 
 mod accel;
@@ -25,9 +25,11 @@ mod expr;
 mod faidx;
 mod fastq;
 mod fixmate;
+mod fixmate_core;
 mod getopt;
 mod hrecs;
 mod hts;
+mod htslog;
 mod import;
 mod index;
 mod khash;
@@ -40,6 +42,7 @@ mod posixre;
 mod region;
 mod samfmt;
 mod samin;
+mod samparse;
 mod sort;
 mod textin;
 mod tpool;

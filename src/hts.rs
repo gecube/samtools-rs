@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::num::NonZero;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use noodles_bgzf as bgzf;
 
@@ -15,24 +15,7 @@ pub const BGZF_EOF: [u8; 28] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// htslib's hts_verbose: 3 (HTS_LOG_WARNING) by default, set by `--verbosity` (sam_global_opt) and by quickcheck (0).
-static HTS_VERBOSE: AtomicI32 = AtomicI32::new(3);
-
-pub fn set_log_level(level: i32) {
-    HTS_VERBOSE.store(level, Ordering::Relaxed);
-}
-
-/// hts_log's `severity <= hts_verbose`, and `hts_get_log_level() >= n`: the level is an enum (unsigned), so a
-/// negative `--verbosity` lets everything through. 1 error, 2 samtools' notes, 3 warning, 4 info.
-pub fn log_enabled(severity: i32) -> bool {
-    let v = HTS_VERBOSE.load(Ordering::Relaxed);
-    v < 0 || severity <= v
-}
-
-/// hts_log_warning: "[W::FUNC] MSG" on stderr, at the default log level.
-pub fn hts_log_warning(func: &str, msg: &str) {
-    hts_warn!("[W::{func}] {msg}");
-}
+pub use crate::htslog::{hts_log_warning, log_enabled, perror, set_log_level};
 
 /// parse_sam_global_opt's `--verbosity` (parse_int_value into hts_verbose): false, after "Invalid verbosity value.",
 /// for anything but a whole int (strtol: leading space and a sign allowed, nothing after).
@@ -81,12 +64,6 @@ pub fn refuse_unknown_format(path: &str) -> String {
     strerror_text(ENOEXEC)
 }
 
-/// perror(prefix) for a given errno, as the platform's libc words it.
-pub fn perror(prefix: &str, errno: i32) {
-    // SAFETY: strerror returns a NUL-terminated string that stays valid until the next call; it is copied at once.
-    let msg = unsafe { std::ffi::CStr::from_ptr(strerror(errno)) }.to_string_lossy().into_owned();
-    eprintln!("{prefix}: {msg}");
-}
 
 /// bgzf_check_EOF_common on an open file: Ok(1) the file ends with the EOF block, Ok(0) it does not (or is shorter
 /// than one: htslib takes EINVAL from the seek as that), Ok(2) it cannot seek (a pipe: ESPIPE), Err(errno) a failure.
@@ -333,6 +310,16 @@ pub struct Bgzf {
 const ERR_ZLIB: i32 = 1;
 const ERR_HEADER: i32 = 2;
 const ERR_IO: i32 = 4;
+
+impl crate::bam::BamRead for Bgzf {
+    #[inline]
+    fn read_full(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        Bgzf::read_full(self, buf)
+    }
+    fn check_eof(&mut self) -> Result<i32, i32> {
+        Bgzf::check_eof(self)
+    }
+}
 
 impl Bgzf {
     /// `threads` as samtools' -@ (extra threads); 0 means single-threaded.

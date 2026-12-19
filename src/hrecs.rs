@@ -61,7 +61,7 @@ pub fn log_error_bytes(func: &str, msg: &[u8]) {
 
 /// hts_log at `severity` (1 error, 3 warning) with raw message bytes (a name from the data printed as it is).
 pub fn log_bytes(severity: i32, c: u8, func: &str, msg: &[u8]) {
-    if !crate::hts::log_enabled(severity) {
+    if !crate::htslog::log_enabled(severity) {
         return;
     }
     let mut out = Vec::with_capacity(msg.len() + func.len() + 8);
@@ -112,8 +112,8 @@ pub fn warn_if_known_stderr(line: &[u8]) {
     } else {
         return;
     };
-    crate::hts::hts_log_warning("known_stderr", &format!("SAM file corrupted by embedded {tool} error/log message"));
-    crate::hts::hts_log_warning("known_stderr", hint);
+    crate::htslog::hts_log_warning("known_stderr", &format!("SAM file corrupted by embedded {tool} error/log message"));
+    crate::htslog::hts_log_warning("known_stderr", hint);
 }
 
 fn uh_warn(msg: &[u8]) {
@@ -799,4 +799,59 @@ impl Hrecs {
         }
         Ok(())
     }
+}
+
+/// sam_hdr_build_from_sam_file (no reference fai).
+pub fn sam_text_header(data: &[u8]) -> Result<crate::bam::Header, ()> {
+    let mut hr = Hrecs::new();
+    let mut text = Vec::new();
+    let mut lines = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let e = data[pos..].iter().position(|&c| c == b'\n').map(|x| pos + x).unwrap_or(data.len());
+        let mut line = data[pos..e].to_vec();
+        pos = e + 1;
+        if line.len() > 1 && line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        lines.push(line);
+    }
+    let (mut first, mut last) = (None, None);
+    for (lno, mut line) in lines.into_iter().enumerate() {
+        let lno = lno + 1;
+        if line.first() != Some(&b'@') {
+            break;
+        }
+        if line.len() < 3 || !line[1].is_ascii_alphabetic() || !line[2].is_ascii_alphabetic() {
+            return hrecs_error("Header line does not have a two character key", &line, lno).map(|_| crate::bam::Header::empty());
+        }
+        if line.len() == 3 && &line[..3] == b"@CO" {
+            line.push(b'\t');
+        }
+        // valid_sam_header_type: a tab after the type, except for @CO.
+        let valid = &line[1..3] == b"CO"
+            || (line.len() >= 4 && line[3] == b'\t' && matches!(&line[1..3], b"HD" | b"SQ" | b"RG" | b"PG"));
+        if !valid {
+            log_error_bytes(
+                "sam_hdr_build_from_sam_file",
+                b"Invalid header line: must start with @HD/@SQ/@RG/@PG/@CO",
+            );
+            warn_if_known_stderr(&line);
+            return Err(());
+        }
+        // Each line is parsed on its own (a NUL ends its parse, the next line still starts on the next
+        // newline), the hashes are updated once all are in.
+        let (hl, _) = hr.parse_single_line(&line, lno)?;
+        hr.note_parsed(hl, &mut first, &mut last);
+        text.extend_from_slice(&line);
+        text.push(b'\n');
+    }
+    hr.update_hashes_span(first, last)?;
+    let mut h = crate::bam::Header::empty();
+    h.text = text;
+    h.hrecs = Some(hr);
+    let hr = h.hrecs.as_mut().unwrap();
+    hr.refs_changed = if hr.nref() > 0 { 0 } else { -1 };
+    h.rebuild_target_arrays();
+    Ok(h)
 }

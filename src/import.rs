@@ -590,7 +590,7 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
         co.push(b'\n');
         text = co;
     }
-    let mut h = match crate::catrh::sam_text_header(&text) {
+    let mut h = match crate::hrecs::sam_text_header(&text) {
         Ok(h) => h,
         Err(()) => return 1,
     };
@@ -763,7 +763,7 @@ fn add_header_lines(h: &mut Header, line: &[u8]) -> Result<(), ()> {
     let hr = h.hrecs_mut()?;
     let mut text = hr.rebuild_text();
     text.extend_from_slice(line);
-    let mut nh = crate::catrh::sam_text_header(&text)?;
+    let mut nh = crate::hrecs::sam_text_header(&text)?;
     std::mem::swap(h, &mut nh);
     Ok(())
 }
