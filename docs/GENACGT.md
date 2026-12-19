@@ -47,7 +47,7 @@ index's bytes and the SAM's are compared (the @PG line included); `[M::...]` pro
 |---|---|
 | samtools `view`, `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import`, `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit; since 0.1.4, BAQ since 0.1.5), `coverage` (since 0.1.4) | |
 | bcftools `view`, `query`, `index`, `sort`, `concat` (with `--naive`), `filter`, `mpileup`, `call`, `convert --gvcf2vcf` (since 0.1.4) | bcftools `consensus`, the other `convert` modes |
-| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup; written by `view` and `import` since 0.1.5, and by `markdup`: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of other commands (sort, merge), and its `small`/`archive` profiles; CRAM into merge, cat, reheader |
+| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, and by `sort`: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of merge and the others, and the `small`/`archive` profiles; CRAM into merge, cat, reheader |
 | minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
@@ -74,7 +74,8 @@ a reference that does not load) a warning: its partial file is removed and markd
 it the failure fails markdup, as an output failure does. `--write-index` and `--reference` apply to both outputs;
 `--rs-also-output-fmt` takes -O's format and options (default: from the name, .cram, .sam, else BAM). One second
 output for now; samtools refuses the options (`unrecognized option`, exit 1), and `samtools --version` lists them
-(`Extensions: markdup --rs-also-output`) for GenACGT to check first.
+(`Extensions: markdup sort --rs-also-output`) for GenACGT to check first. A build that marks no duplicates ends in
+`samtools sort ... -o x.bam##idx##x.bam.bai`, which takes the same options.
 
 What it saves is Make CRAM's reading of the finished BAM: on a 30x genome about 60-80 GB of BAM read and inflated
 again, one to two minutes from an internal SSD, five or so from an external disk. The CRAM's own encoding is the same
@@ -341,7 +342,7 @@ the index files can be compared the same way.
 - macOS on Apple silicon only. (minibwa's x86-64 SSE4.1 code compiles but has not been run.)
 - minibwa `index -l` on a genome of under 8 bases or of exactly 9 fails as the C's does (exit 1 or a crash), after
   writing the .l2b.
-- CRAM is written by `view`, `import` and `markdup` only, and merge, cat and reheader take BAM only. The reference is never fetched over the network:
+- CRAM is written by `view`, `import`, `markdup` and `sort` only, and merge, cat and reheader take BAM only. The reference is never fetched over the network:
   `-T`/`-f`, then REF_CACHE and local REF_PATH directories by the @SQ M5, then the @SQ UR file.
 - bcftools itself computes BAQ differently on x86-64 and on arm64 (a read with zero alignment likelihood gets BAQ on
   arm64 and not on x86-64); the port follows the CPU it is built for, so this macOS build matches bcftools on
