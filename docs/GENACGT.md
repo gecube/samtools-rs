@@ -47,12 +47,38 @@ index's bytes and the SAM's are compared (the @PG line included); `[M::...]` pro
 |---|---|
 | samtools `view`, `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import` | samtools `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit), samtools `coverage` |
 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter`, `mpileup`, `call` | bcftools `consensus`, `convert` |
-| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup), SAM, FASTQ, FASTA, VCF, BCF | CRAM output; CRAM into merge, cat, reheader |
+| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup; written: view, import, markdup), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of other commands (sort, merge); CRAM into merge, cat, reheader |
 | minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
 guess. So it does not replace the stock tools: use it where it is checked and where it pays, and keep samtools and
 bcftools for the rest.
+
+## The BAM and its CRAM archive in one pass
+
+GenACGT's build ends in `samtools markdup ... - x.bam##idx##x.bam.bai`, and its Make CRAM reads that BAM again:
+`samtools view -@ 1 -O cram,version=3.1 -T REF --output-fmt-option embed_ref=1 -o x.cram x.bam`. The port's markdup
+writes both at once:
+
+```
+samtools markdup -@ N --write-index -f stats.txt -T tmp --reference REF \
+    --rs-also-output x.cram --rs-also-output-fmt cram,version=3.1,embed_ref=1 --rs-also-output-optional \
+    - x.bam##idx##x.bam.bai
+```
+
+The BAM and its index are the ones markdup writes without the option. The CRAM and its .crai are the ones
+`samtools markdup ... -O cram,version=3.1,embed_ref=1 - x.cram` would write, but for the @PG line's CL, which shows
+the command that ran (hts-conformance's `also_*` cases compare every file, with --no-PG, against two runs of
+samtools: byte for byte). A CRAM made from the finished BAM instead has one more @PG line, `samtools view`'s. `--rs-also-output-optional` makes a failure of the CRAM (a full disk,
+a reference that does not load) a warning: its partial file is removed and markdup ends as it would have. Without
+it the failure fails markdup, as an output failure does. `--write-index` and `--reference` apply to both outputs;
+`--rs-also-output-fmt` takes -O's format and options (default: from the name, .cram, .sam, else BAM). One second
+output for now; samtools refuses the options (`unrecognized option`, exit 1), and `samtools --version` lists them
+(`Extensions: markdup --rs-also-output`) for GenACGT to check first.
+
+What it saves is Make CRAM's reading of the finished BAM: on a 30x genome about 60-80 GB of BAM read and inflated
+again, one to two minutes from an internal SSD, five or so from an external disk. The CRAM's own encoding is the same
+work either way, now beside markdup on the same threads.
 
 ## The first use: the whole-genome gVCF pieces
 
