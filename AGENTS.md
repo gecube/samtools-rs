@@ -52,9 +52,14 @@ break the second.
    and hurt the other.
 4. A change that has to cost speed (to make the output match the C tools) says what it costs, on what, and why
    nothing cheaper works; it is merged only when the owner agrees. Bytes come before speed.
-5. Memory counts as much as time: GenACGT runs on Macs with 16 GB. (The GPU mate rescue of branch `gpu-rescue` gives
+5. Nightly speed runs: [samtools-rs-nightly](https://github.com/gecube/samtools-rs-nightly) measures every night main
+   against the night before and every open PR against its merge base, on Linux arm64 (minibwa on GRCh38 and
+   T2T-CHM13, cycles from perf), Linux x64 and macOS (the samtools commands); a slowdown, a differing SAM or exit
+   status, or a PR that does not build opens an issue labelled `regression` there. It does not replace the PR's own
+   measurement on a Mac; a run by hand (Actions › Nightly, base and head) compares any two commits.
+6. Memory counts as much as time: GenACGT runs on Macs with 16 GB. (The GPU mate rescue of branch `gpu-rescue` gives
    the same bytes and is not merged: on a busy 24 GB Mac it held 0.6 GB more and lost time on GRCh38.)
-6. How to measure:
+7. How to measure:
    - runs interleaved (base, PR; PR, base; ...), at least 3 of each, 5 when the change is under 3%; the same input
      files, index and threads; one warm-up run of each not counted;
    - on macOS `/usr/bin/time -l`: cycles and instructions retired are steadier than wall time on a busy machine;
@@ -102,7 +107,5 @@ GenACGT runs these binaries as samtools, bcftools and minibwa. Besides the files
   `view -b -1` left to hold a faster Mac back.
 - **`--rs-also-output FILE`** on the commands that write alignments, and CRAM output in `markdup` and `sort`: one pass
   writes the BAM and its CRAM archive.
-- **Nightly speed runs** on GitHub's runners, in a repository of their own: main against the night before, and every
-  open PR against its base, with many more runs than one Mac can give.
 - Measured and not worth doing: one process for fixmate, sort and markdup to save the pipes between them (the pipes
   cost under 1% of a build), and a faster codec for sort's temporary files (about 0.3% of a build).
