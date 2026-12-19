@@ -78,12 +78,13 @@ bytes the contract compares is ported from the C.
 Where the port prints what samtools would print with a fix proposed upstream, rather than samtools 1.25's output.
 hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIES.md).
 
-- `markdup --rs-also-output FILE`, `--rs-also-output-fmt FMT[,OPT...]`, `--rs-also-output-optional` (alnout.rs
-  `AlsoOut`, AGENTS.md rule 2): not in samtools, which refuses them (`unrecognized option`, exit 1). A second output
-  with the header and records markdup writes, as `markdup -O FMT` would write it into FILE; `--write-index` and
+- `markdup` and `sort`: `--rs-also-output FILE`, `--rs-also-output-fmt FMT[,OPT...]`, `--rs-also-output-optional`
+  (alnout.rs `AlsoOut`, AGENTS.md rule 2): not in samtools, which refuses them (`unrecognized option`, exit 1). A second
+  output with the header and records the command writes, as it would write them with `-O FMT` into FILE (sort gives
+  each record to it with the index checks, after the first output has it); `--write-index` and
   `--reference` apply to it. With `-optional` its failure is a warning (`[W::markdup] --rs-also-output "FILE": ...;
   left out`, the partial file removed). One second output only (a repeat is an error), so that more can come
-  without changing what one means. `samtools --version` ends with `Extensions: markdup --rs-also-output`.
+  without changing what one means. `samtools --version` ends with `Extensions: markdup sort --rs-also-output`.
   hts-conformance's `also_*` cases compare every file with two samtools runs.
 
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file

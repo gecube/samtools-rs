@@ -57,8 +57,8 @@ With `--rs-fixmate --rs-output-fmt bam,level=1 -o x.bam`, options of its own tha
 `| samtools fixmate -m -u - - | samtools view -b -1 -o x.bam -` would, in the same process: the file is that chain's
 byte for byte but for the header's @PG lines (docs/GENACGT.md).
 
-CRAM output (`view -O cram`/`-C`/a `.cram` name, `import -O cram`, `markdup -O cram` or a `.cram` name, `--write-index`
-with a .crai) is samtools' byte for
+CRAM output (`view -O cram`/`-C`/a `.cram` name, `import -O cram`, `markdup` and `sort` with `-O cram` or a `.cram`
+name, `--write-index` with a .crai) is samtools' byte for
 byte: CRAM 3.0 and 3.1, the htscodecs encoders (rANS 4x8 and Nx16, the name tokeniser) and htslib's compression trials
 ported, with `embed_ref`, `no_ref`, the slicing options, `multi_seq_per_slice`, `level`, `fast`/`normal`, `use_tok` and
 `use_rans`. With `-@` containers are encoded on threads and their blocks compressed in parallel, and the bytes stay
@@ -67,14 +67,14 @@ reads, which samtools also falls back to when the reference lacks a sequence) is
 bzip2/lzma/fqzcomp/arithmetic codecs and CRAM 2.x output; each fails with "not supported by this port".
 
 Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge, cat and reheader), SAM text or FASTQ/FASTA, CRAM
-output only from `view`, `import` and `markdup`, and BAM indexes are BAI only (no CSI). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
+output only from `view`, `import`, `markdup` and `sort`, and BAM indexes are BAI only (no CSI). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
 besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
 (`STATUS.md` in hts-conformance).
 
-`markdup --rs-also-output FILE [--rs-also-output-fmt FMT] [--rs-also-output-optional]`, an option of the port's that
-samtools refuses, writes a second output in the same run: the file `markdup -O FMT` would write (FMT by default from
-FILE's extension), `--write-index` and `--reference` applying to it too. For GenACGT's last step that is the BAM and
-its CRAM archive in one pass (docs/GENACGT.md).
+`markdup` and `sort` take `--rs-also-output FILE [--rs-also-output-fmt FMT] [--rs-also-output-optional]`, options of
+the port's that samtools refuses: a second output in the same run, the file the command would write with `-O FMT`
+(FMT by default from FILE's extension), `--write-index` and `--reference` applying to it too. For GenACGT's last step
+that is the BAM and its CRAM archive in one pass (docs/GENACGT.md).
 
 ## Build
 
