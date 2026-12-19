@@ -47,7 +47,7 @@ index's bytes and the SAM's are compared (the @PG line included); `[M::...]` pro
 |---|---|
 | samtools `view`, `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import` | samtools `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit), samtools `coverage` |
 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter`, `mpileup`, `call` | bcftools `consensus`, `convert` |
-| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup; written: view, import, markdup), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of other commands (sort, merge); CRAM into merge, cat, reheader |
+| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup; written: view, import, markdup, sort), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of merge and the others; CRAM into merge, cat, reheader |
 | minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
@@ -74,7 +74,8 @@ a reference that does not load) a warning: its partial file is removed and markd
 it the failure fails markdup, as an output failure does. `--write-index` and `--reference` apply to both outputs;
 `--rs-also-output-fmt` takes -O's format and options (default: from the name, .cram, .sam, else BAM). One second
 output for now; samtools refuses the options (`unrecognized option`, exit 1), and `samtools --version` lists them
-(`Extensions: markdup --rs-also-output`) for GenACGT to check first.
+(`Extensions: markdup sort --rs-also-output`) for GenACGT to check first. A build that marks no duplicates ends in
+`samtools sort ... -o x.bam##idx##x.bam.bai`, which takes the same options.
 
 What it saves is Make CRAM's reading of the finished BAM: on a 30x genome about 60-80 GB of BAM read and inflated
 again, one to two minutes from an internal SSD, five or so from an external disk. The CRAM's own encoding is the same

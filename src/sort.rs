@@ -839,6 +839,8 @@ enum Sink {
     Sam(crate::out::TextOut),
     /// BGZF-compressed SAM: the header then a flush, each record a unit (sam_write1's bgzf_flush_try).
     SamGz(BgzfOut, Vec<u8>),
+    /// CRAM (-O cram or a .cram name): alnout's writer, records one by one.
+    Cram(crate::alnout::AlnOut),
 }
 
 #[inline]
@@ -855,11 +857,18 @@ enum OutFmt {
     Bam,
     Sam,
     SamGz,
+    Cram,
 }
 
 impl Sink {
     /// `sam_bgzf`: SAM output is BGZF SAM (ga->out.compression, see alnout::OutOpts).
-    fn open(fnout: &str, fmt: OutFmt, level: Option<u8>, threads: usize, sam_bgzf: bool) -> Result<Sink, String> {
+    fn open(fnout: &str, fmt: OutFmt, level: Option<u8>, threads: usize, sam_bgzf: bool, cram: Option<(&crate::alnout::OutOpts, Option<String>)>) -> Result<Sink, String> {
+        // CRAM by -O, or with no -O by the name (sam_open_mode); its options and the reference from `cram`
+        if let Some((oo, r)) = cram
+            && (fmt == OutFmt::Cram || (fmt == OutFmt::Auto && crate::alnout::ext_is_cram(fnout)))
+        {
+            return crate::alnout::AlnOut::open_cram(fnout, level, threads, oo, r).map(Sink::Cram);
+        }
         // hts_open: "out.bam##idx##out.bam.bai" opens out.bam; the extension is the file's.
         let (fnout, _) = crate::alnout::split_idx(fnout);
         let w = open_out(Some(fnout)).map_err(|e| e.to_string())?;
@@ -886,7 +895,7 @@ impl Sink {
 
     /// BAM or BGZF SAM: an output htslib can index.
     fn is_bgzf(&self) -> bool {
-        !matches!(self, Sink::Sam(_))
+        !matches!(self, Sink::Sam(_) | Sink::Cram(_))
     }
 
     fn header(&mut self, h: &Header) -> Result<(), ()> {
@@ -909,6 +918,7 @@ impl Sink {
                 w.write_all(&b).map_err(|_| ())?;
                 w.flush_block().map_err(|_| ())
             }
+            Sink::Cram(o) => o.header(h),
         }
     }
 
@@ -933,6 +943,14 @@ impl Sink {
         Err(())
     }
 
+    /// auto_index for a CRAM output (NAME.crai or the ##idx## name), after the header; None for the others.
+    fn cram_auto_index(&mut self, fn_out: &str) -> Option<Result<(), ()>> {
+        match self {
+            Sink::Cram(o) => o.cram_auto_index(fn_out),
+            _ => None,
+        }
+    }
+
     /// For --write-index to a BAI of a BAM: the index built as the records are written (before the header).
     fn index_on_the_fly(&mut self, fn_out: &str, n_ref: usize) {
         if let Sink::Bam(w, _) = self {
@@ -947,6 +965,7 @@ impl Sink {
                 w.write_bam_records(&buf).map_err(|_| ())?;
                 w.finish_index().map_err(|_| ())
             }
+            Sink::Cram(o) => o.close_index(),
             s => s.close().map(|_| false),
         }
     }
@@ -975,6 +994,7 @@ impl Sink {
                 line.push(b'\n');
                 w.write_unit(line).map_err(|_| ())
             }
+            Sink::Cram(o) => o.write(h, b),
         }
     }
 
@@ -986,6 +1006,7 @@ impl Sink {
             }
             Sink::Sam(mut t) => t.flush().map_err(|_| ()),
             Sink::SamGz(w, _) => w.finish().map_err(|_| ()),
+            Sink::Cram(o) => o.close(),
         }
     }
 }
@@ -1003,6 +1024,11 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         lo("verbosity", Required, 1003),
         lo("output-fmt-option", Required, 1004),
     ];
+    // --rs-also-output and its two companions (this port only)
+    let longs: Vec<_> = longs.into_iter().chain(crate::alnout::AlsoOpts::longs()).collect();
+    let mut also_opts = crate::alnout::AlsoOpts::default();
+    // --reference is an output option too (sam_opts.c adds it to ga.out): a CRAM output's reference
+    let mut out_ref: Option<String> = None;
     let usage = || eprint!("{}", crate::usage::sort());
     let mut oo = crate::alnout::OutOpts::default();
     let p = match getopt_long(args, "l:m:nNo:O:T:@:t:MI:K:uRw:H", &longs) {
@@ -1109,6 +1135,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                     b"bam" => OutFmt::Bam,
                     b"sam" => OutFmt::Sam,
                     b"sam.gz" => OutFmt::SamGz,
+                    b"cram" => OutFmt::Cram,
                     _ => {
                         let name = l.split(|&c| c == b',').next().unwrap_or(&[]);
                         let known = [&b"sam"[..], b"sam.gz", b"bam", b"cram", b"vcf", b"bcf", b"fastq", b"fq", b"fastq.gz", b"fq.gz", b"fasta", b"fa", b"fasta.gz", b"fa.gz"];
@@ -1121,7 +1148,13 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                     }
                 };
             }
-            1001 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
+            1001 => {
+                reference = Some(String::from_utf8_lossy(&a).into_owned());
+                out_ref = reference.clone();
+            }
+            3001..=3003 => {
+                also_opts.take(c, &a);
+            }
             // --input-fmt is declared with '-' in SAM_OPT_GLOBAL_OPTIONS: getopt_long returns '?' for it.
             1000 => {
                 usage();
@@ -1331,12 +1364,17 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             eprintln!("[bam_sort_core] merging from {} files and {} in-memory blocks...", tmp.files.len(), num_in_mem);
         }
     }
-    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads_io, oo.sam_bgzf) {
+    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads_io, oo.sam_bgzf, Some((&oo, out_ref.clone()))) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("samtools sort: failed to create \"{fnout}\": {e}");
             return fail(&tmp);
         }
+    };
+    // --rs-also-output: the same header and records into a second file (this port only)
+    let mut also = match crate::alnout::AlsoOut::open("sort", &also_opts, threads_io, out_ref.clone(), write_index) {
+        Ok(a) => a,
+        Err(()) => return fail(&tmp),
     };
     if !no_pg && h.add_pg_line(Some(&crate::arg_list())).is_err() {
         eprintln!("samtools sort: failed to add PG line to the header");
@@ -1349,6 +1387,11 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         eprintln!("samtools sort: failed to write header to \"{fnout}\"");
         return fail(&tmp);
     }
+    if let Some(a) = also.as_mut()
+        && a.header(&h).is_err()
+    {
+        return fail(&tmp);
+    }
     // write_buffer (one block in memory) fails to bam_sort_core_ext's "failed to create", with the errno suffix
     // when errno is still ENOENT (`enoent`); bam_merge_simple fails without a message.
     let single_failed = |single: bool| {
@@ -1358,7 +1401,17 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             eprintln!("samtools sort: failed to create \"{fnout}\"");
         }
     };
-    let idx = if write_index {
+    let idx = if !write_index {
+        None
+    } else if let Some(r) = sink.cram_auto_index(&fnout) {
+        // a CRAM's .crai: kept by the writer and written at close
+        if r.is_err() {
+            let _ = sink.close();
+            single_failed(single);
+            return fail(&tmp);
+        }
+        None
+    } else {
         match crate::alnout::auto_index(&fnout, sink.is_bgzf(), enoent) {
             Some(i) => Some(i),
             None => {
@@ -1367,37 +1420,33 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 return fail(&tmp);
             }
         }
-    } else {
-        None
     };
     let mut check = idx.as_ref().map(|i| crate::alnout::IdxCheck::new(&h, i.1, matches!(sink, Sink::Bam(..))));
-    let has_check = check.is_some();
+    // each record after it is written: the index checks, and the second output
+    let has_check = check.is_some() || also.is_some();
+    let mut each = |hh: &Header, b: &Record| -> Result<(), ()> {
+        if let Some(c) = check.as_mut() {
+            c.push(hh, b)?;
+        }
+        if let Some(a) = also.as_mut() {
+            a.write(hh, b)?;
+        }
+        Ok(())
+    };
     let r = if single {
         // write_buffer: a single block in memory.
         let ord = runs.first().map(|v| v.as_slice()).unwrap_or(&[]);
-        write_ordered(&h, &chunk, ord, n_threads, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
-            Some(c) => c.push(hh, b),
-            None => Ok(()),
-        })
+        write_ordered(&h, &chunk, ord, n_threads, &mut sink, has_check, &mut each)
     } else if tmp.files.is_empty() && order == Order::Coordinate && n_threads > 1 {
-        write_ordered(&h, &chunk, &runs[0], n_threads, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
-            Some(c) => c.push(hh, b),
-            None => Ok(()),
-        })
+        write_ordered(&h, &chunk, &runs[0], n_threads, &mut sink, has_check, &mut each)
     } else if threads_io > 0 {
         let srcs = tmp.files.clone();
-        merge_sources_mt(order, &h, &srcs, &chunk, &runs, &nkeys, nskip, threads_io, &mut sink, has_check, &mut |hh, b| match check.as_mut() {
-            Some(c) => c.push(hh, b),
-            None => Ok(()),
-        })
+        merge_sources_mt(order, &h, &srcs, &chunk, &runs, &nkeys, nskip, threads_io, &mut sink, has_check, &mut each)
     } else {
         let srcs = tmp.files.clone();
         merge_sources(order, &h, &srcs, &chunk, &runs, threads_io, &mut |hh, b| {
             sink.write(hh, b)?;
-            match check.as_mut() {
-                Some(c) => c.push(hh, b),
-                None => Ok(()),
-            }
+            each(hh, b)
         })
     };
     tmp.remove_all();
@@ -1418,6 +1467,12 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         && crate::alnout::save_index("merge: writing index failed", &fnout, idx, if n_threads > 1 { n_threads } else { 0 }).is_err()
     {
         single_failed(single);
+        return 1;
+    }
+    // the second output (--rs-also-output) closed after the first, its index written as the first one's
+    if let Some(a) = also.take()
+        && a.close("merge: writing index failed").is_err()
+    {
         return 1;
     }
     // The records are no longer needed; skip freeing them one by one.
@@ -2369,7 +2424,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     }
     let lvl = oo.level(if level >= 0 { Some(level.min(9) as u8) } else { None });
     let threads = if uncomp { 0 } else { nthreads };
-    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads, oo.sam_bgzf) {
+    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads, oo.sam_bgzf, None) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("samtools merge: failed to create \"{fnout}\": {e}");
