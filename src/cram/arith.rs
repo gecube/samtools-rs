@@ -275,10 +275,9 @@ pub fn arith_decode(inp: &[u8], known: Option<usize>) -> Option<Vec<u8>> {
         Vec::new()
     };
     match pack {
-        Some((nsym, map)) => {
-            let unpacked = if nsym == 1 { tmp1.len() } else { osz };
-            unpack(&tmp1, unpacked, nsym, &map)
-        }
+        // one symbol a byte: the bytes as they are (hts_unpack's memcpy), without a copy
+        Some((1, _)) => Some(tmp1),
+        Some((nsym, map)) => unpack(&tmp1, osz, nsym, &map),
         None => Some(tmp1),
     }
 }

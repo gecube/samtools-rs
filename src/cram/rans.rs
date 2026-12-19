@@ -940,29 +940,41 @@ pub fn unpack_meta(b: &[u8]) -> Option<(usize, u32, [u8; 16])> {
     Some((j, nsym, map))
 }
 
-/// hts_unpack: nsym symbols per byte, low bits first, through the map.
+/// hts_unpack: nsym symbols per byte, low bits first, through the map. As htscodecs does it: a table gives each input
+/// byte's nsym output bytes at once, and a last byte that is not full gives the symbols left one at a time.
 pub fn unpack(data: &[u8], out_len: usize, nsym: u32, p: &[u8; 16]) -> Option<Vec<u8>> {
-    let mut out = vec![0u8; out_len];
     match nsym {
-        1 => return Some(data.to_vec()),
-        8 | 4 | 2 => {
-            let per = nsym as usize;
-            let bits = 8 / per;
-            if out_len.div_ceil(per) > data.len() {
-                return None;
-            }
-            let m = (1u8 << bits) - 1;
-            for (i, o) in out.iter_mut().enumerate() {
-                let c = data[i / per] >> ((i % per) * bits);
-                *o = p[(c & m) as usize];
-            }
+        1 => Some(data.to_vec()),
+        8 => unpack_k::<8>(data, out_len, p),
+        4 => unpack_k::<4>(data, out_len, p),
+        2 => unpack_k::<2>(data, out_len, p),
+        0 => Some(vec![p[0]; out_len]),
+        _ => None,
+    }
+}
+
+/// unpack for PER symbols a byte (8, 4 or 2).
+fn unpack_k<const PER: usize>(data: &[u8], out_len: usize, p: &[u8; 16]) -> Option<Vec<u8>> {
+    if out_len.div_ceil(PER) > data.len() {
+        return None;
+    }
+    let bits = 8 / PER;
+    let m = (1usize << bits) - 1;
+    let mut map = [[0u8; PER]; 256];
+    for (x, e) in map.iter_mut().enumerate() {
+        for (k, o) in e.iter_mut().enumerate() {
+            *o = p[(x >> (k * bits)) & m];
         }
-        0 => {
-            for o in out.iter_mut() {
-                *o = p[0];
-            }
-        }
-        _ => return None,
+    }
+    let mut out = vec![0u8; out_len];
+    let full = out_len / PER;
+    for (o, &c) in out.chunks_exact_mut(PER).zip(&data[..full]) {
+        o.copy_from_slice(&map[c as usize]);
+    }
+    let mut c = if full * PER < out_len { data[full] as usize } else { 0 };
+    for o in &mut out[full * PER..] {
+        *o = p[c & m];
+        c >>= bits;
     }
     Some(out)
 }
@@ -1163,10 +1175,9 @@ pub fn nx16_decode(inp: &[u8], known: Option<usize>) -> Option<Vec<u8>> {
         None => tmp1,
     };
     match pack {
-        Some((nsym, map)) => {
-            let unpacked = if nsym == 1 { tmp2.len() } else { osz };
-            unpack(&tmp2, unpacked, nsym, &map)
-        }
+        // one symbol a byte: the bytes as they are (hts_unpack's memcpy), without a copy
+        Some((1, _)) => Some(tmp2),
+        Some((nsym, map)) => unpack(&tmp2, osz, nsym, &map),
         None => Some(tmp2),
     }
 }
@@ -1192,5 +1203,29 @@ mod tests {
         };
         // 8 symbols per byte, low bit first
         assert_eq!(unpack(&[0b0000_0110], 3, 8, &map).unwrap(), b"ACC");
+    }
+
+    /// The table unpack gives what hts_unpack's definition gives, symbol by symbol, for 8, 4 and 2 symbols a byte, every
+    /// output length up to a few bytes past whole bytes, and too little input.
+    #[test]
+    fn unpack_table_as_definition() {
+        let mut map = [0u8; 16];
+        for (i, m) in map.iter_mut().enumerate() {
+            *m = b'a' + i as u8 * 3;
+        }
+        let data: Vec<u8> = (0..40u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        for nsym in [8u32, 4, 2] {
+            let per = nsym as usize;
+            let bits = 8 / per;
+            for n in 0..data.len() {
+                for out_len in 0..=(n * per + per) {
+                    let want = (out_len.div_ceil(per) <= n).then(|| {
+                        (0..out_len).map(|i| map[((data[i / per] >> ((i % per) * bits)) & ((1 << bits) - 1)) as usize]).collect::<Vec<u8>>()
+                    });
+                    assert_eq!(unpack(&data[..n], out_len, nsym, &map), want, "nsym {nsym} n {n} out_len {out_len}");
+                }
+            }
+        }
+        assert_eq!(unpack(&[], 5, 0, &map).unwrap(), b"aaaaa");
     }
 }
