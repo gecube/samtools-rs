@@ -96,10 +96,10 @@ GenACGT runs these binaries as samtools, bcftools and minibwa. Besides the files
 ## 6. Work in progress
 
 - **minibwa and fixmate in one process**: `minibwa map ... --rs-fixmate --rs-output-fmt bam,level=1 -o x.bam`, equal
-  to `minibwa map ... | samtools fixmate -m -u - - | samtools view -b -1 -o x.bam -` but for the @PG lines. On 1M real
-  pairs on GRCh38 (14 threads, M4 Pro) minibwa took 102 CPU seconds, fixmate 1.8 and `view -b -1` 3.0: the fused run
-  saves about 2% of the alignment's CPU, about 12 CPU minutes on a 30x genome, and drops the one-thread `view -b -1`,
-  which has only about 4 times the aligner's pace in hand.
+  to `minibwa map ... | samtools fixmate -m -u - - | samtools view -b -1 -o x.bam -` but for the @PG lines. Measured
+  on 1M real pairs (GRCh38 and T2T-CHM13, 14 threads, M4 Pro): about 1% less CPU and 2-5% less wall time than the
+  chain (the SAM text and its parsing cost less than estimated; the compression stays), and no one-thread
+  `view -b -1` left to hold a faster Mac back.
 - **`--rs-also-output FILE`** on the commands that write alignments, and CRAM output in `markdup` and `sort`: one pass
   writes the BAM and its CRAM archive.
 - **Nightly speed runs** on GitHub's runners, in a repository of their own: main against the night before, and every
