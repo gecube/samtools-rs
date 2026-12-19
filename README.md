@@ -59,9 +59,9 @@ with a .crai) is samtools' byte for
 byte: CRAM 3.0 and 3.1, the htscodecs encoders (rANS 4x8 and Nx16, the name tokeniser) and htslib's compression trials
 ported, with `embed_ref`, `no_ref`, the slicing options, `multi_seq_per_slice`, `level`, `fast`/`normal`, `use_tok` and
 `use_rans`. With `-@` containers are encoded on threads and their blocks compressed in parallel, and the bytes stay
-those written without threads (samtools' own change from run to run at `-@ 2` and above). Not ported: `small`,
-`archive`, `embed_ref=2` (a reference built from the reads, which samtools also falls back to when the reference lacks
-a sequence), bzip2/lzma/fqzcomp/arithmetic codecs and CRAM 2.x output; each fails with "not supported by this port".
+those written without threads (samtools' own change from run to run at `-@ 2` and above). `embed_ref=2` (a reference built from the
+reads, which samtools also falls back to when the reference lacks a sequence) is ported. Not ported: `small`, `archive`,
+bzip2/lzma/fqzcomp/arithmetic codecs and CRAM 2.x output; each fails with "not supported by this port".
 
 Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge, cat and reheader), SAM text or FASTQ/FASTA, CRAM
 output only from `view`, `import` and `markdup`, and BAM indexes are BAI only (no CSI). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
