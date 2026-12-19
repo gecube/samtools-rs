@@ -25,7 +25,10 @@ bytes the contract compares is ported from the C.
 | `catrh.rs` | bam_cat.c `bam_cat`, `cat_check_merge_hdr`; bam_reheader.c `bam_reheader`, `main_reheader`; header.c `sam_hdr_build_from_sam_file` |
 | `faidx.rs` | samtools faidx.c `faidx_core`, `write_output`, reverse complement; htslib faidx.c `fai_build_core`, `fai_insert_index`, `fai_save`, `fai_read`, `fai_get_val`, `fai_retrieve`; bgzf.c `bgzf_index_dump` (.gzi) |
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
-| `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell`, `hts_log_warning` (hts_verbose) |
+| `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell` |
+| `htslog.rs` | hts_log's level (`hts_verbose`), `hts_log_warning`, `perror`: apart from hts.rs so that minibwa's BAM output can take bam.rs and hrecs.rs without the input plumbing (bam.rs reads through a `BamRead` trait, hts.rs's `Bgzf` its implementation) |
+| `samparse.rs` | sam.c `sam_parse1`, `aux_parse`, `sam_parse_B_vals`, `seq_nt16_table`; hts.c `hts_str2uint`/`hts_str2int` (from samin.rs, for the same reason) |
+| `fixmate_core.rs` | bam_mate.c's record work (`sync_mate`, `sync_mq_mc`, `add_mate_score`, `template_coordinate`'s ct, the sanitizer `bam_sanitize`, a template's fixing) and `Mating`, bam_mating_core's grouping for records handed over one by one (fixmate.rs keeps the command) |
 | `out.rs` | bgzf.c writing: `bgzf_write` (BGZF_BLOCK_SIZE blocks), `bgzf_flush_try` (a record starts a new block when it does not fit), `bgzf_compress` (libdeflate at htslib's level map), `bgzf_close` (EOF block); with threads `bgzf_mt` / `bgzf_thread_pool` (blocks deflated on a pool, written in order; several files on one pool) |
 | `tpool.rs` | thread_pool.c, a pool with one process queue: `hts_tpool_init`, `hts_tpool_process_init`, `hts_tpool_dispatch2`, `hts_tpool_next_result_wait` (results in dispatch order), the `n_input` / `n_processing` / `n_output` counters (`hts_tpool_process_len`, `_sz`, `_empty`) |
 | `getopt.rs` | getopt_long with permutation and the platform libc's error messages (opterr, `report_libc`: BSD on macOS, glibc elsewhere), getopt (quickcheck), `strtol`, `parse_int_value` |
@@ -66,7 +69,8 @@ bytes the contract compares is ported from the C.
 | `minibwa/align.rs` | align.c: `mb_align_skeleton`, `mb_align1`, `mb_align1_inv`, `mb_align_pair`, `mm_test_zdrop`, `mb_fix_cigar`, `mm_update_cigar_eqx`, `mb_update_extra`, `mb_append_cigar`, `mm_fix_bad_ends`, `mm_filter_bad_seeds(_alt)`, `mb_max_stretch`, `mb_update_dp_max` |
 | `minibwa/ksw2.rs`, `minibwa/simd.rs` | ksw2_extz2_sse.c, ksw2_extd2_sse.c, ksw2_ll_sse.c and ksw2.h (`ksw_backtrack`, `ksw_apply_zdrop`, `ksw_gen_nt4_mat`); s2n-lite.h, the C's mapping of the SSE intrinsics to NEON |
 | `minibwa/pe.rs` | pe.c: `mb_pestat`, `mb_pair_hits`, `mb_pair_score`, `mb_matesw`, `mb_matesw_core`, `mb_matesw_align`, `mb_ungap`, `mb_hit_sum_score`, `mb_pair` |
-| `minibwa/format.rs`, `minibwa/cs.rs` | format.c (`mb_fmt_sam_hdr`, `sam_write_rg_line`, `mb_escape`, `mb_fmt_sam`, `write_sam_cigar`); cs.c (`-b cs/ds/MD`) |
+| `minibwa/format.rs`, `minibwa/cs.rs` | format.c (`mb_fmt_sam_hdr`, `sam_write_rg_line`, `mb_escape`, `mb_fmt_sam` as `fmt_rec` over a field writer: `SamLine` writes the C's line, `write_sam_cigar`); cs.c (`-b cs/ds/MD`) |
+| `minibwa/bamout.rs`, `minibwa/bamrec.rs` | not in the C: `map --rs-output-fmt bam[,level=N]` and `--rs-fixmate` (Deliberate differences from minibwa r429). bamrec.rs makes fmt_rec's fields a BAM record as sam_parse1 makes one from the line; bamout.rs parses the SAM text where the records are not made directly (-t 1 or 2, `--fmt-chunk=0`), runs fixmate_core's sanitizer and `Mating`, and writes through out.rs |
 | `minibwa/radix.rs`, `minibwa/util.rs` | ksort.h `KRADIX_SORT_INIT` (not stable: ported as is, since equal keys end in its order); kommon.c tables and `kom_parse_num`, mbpriv.h `mb_log2` and the hashes |
 
 ## Deliberate differences from samtools 1.25
@@ -142,6 +146,16 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   minibwa, memory settings). `minibwa` alone, `minibwa --help` and `map -h` (not an option of r429's map) are r429's.
   hts-conformance appends the same lines to the oracle's usage (`expect_mb_map_usage`); a change to them is a change
   there too.
+- `map --rs-output-fmt bam[,level=N]` writes BAM, and with `--rs-fixmate` after `samtools fixmate -m`, in the one
+  process: the bytes of `minibwa map ... [| samtools fixmate -m -u - -] | samtools view -O bam,level=N -o OUT -` (the
+  C tools) after the header block, and the header's but for @PG: the chain adds a line per samtools program, the port
+  keeps minibwa's only, whose CL shows the options (no line for a program that did not run). r429 refuses both as
+  unknown options (exit 1), so a command line written for the port fails loudly on the C; like the memory settings they
+  match only when spelled out (ketopt's `PORT_ONLY`). `--rs-fixmate` alone, a format other than sam or bam, or a level
+  outside 0-9 is an error. The usage lists them in a section of their own, and `minibwa version` and `map --version`
+  add a line `Extensions: rs-fixmate rs-output-fmt` after the version, for a caller to check before using them.
+  hts-conformance holds them to the C chain in the `fuse_mb_*` cases (decoded, @PG aside); `bam_tests` in mapmain.rs
+  holds the records made directly to the ones samtools' sam_parse1 makes of the SAM line.
 
 ## Decisions
 - bcftools is the same program: Cargo.toml builds `src/main.rs` twice, as `samtools` and as `bcftools`, and
@@ -410,9 +424,20 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
 
 ### minibwa (slice 7)
 
-- A third binary, `minibwa` (src/minibwa/main.rs), with its own module tree: it shares no code with samtools/bcftools.
+- A third binary, `minibwa` (src/minibwa/main.rs), with its own module tree. It shares with samtools only what its BAM
+  output needs (bam.rs, hrecs.rs, htslog.rs, samparse.rs, fixmate_core.rs, out.rs, tpool.rs, index.rs, khash.rs,
+  getopt.rs, numfmt.rs, conc.rs, through `#[path]`); its own index module is `mbindex`, as `index` is samtools' BAI.
   It is minibwa r429 (lh3/minibwa 18bd00a), the build GenACGT ships (`make omp=0`, mimalloc, so no kalloc). `minibwa
-  version` and `map --version` print `0.7-r429-dirty (samtools-rs <version>)`; @PG VN stays `0.7-r429-dirty`.
+  version` and `map --version` print `0.7-r429-dirty (samtools-rs <version>)` and a line `Extensions: rs-fixmate
+  rs-output-fmt`; @PG VN stays `0.7-r429-dirty`.
+- `--rs-output-fmt bam` / `--rs-fixmate` (bamout.rs, bamrec.rs; GenACGT's three-program aligning step in one): the
+  C's `mb_fmt_sam` is `fmt_rec` over a field writer, `SamLine` printing r429's line as before (the SAM is unchanged and
+  as fast, measured) and `BamRecs` making the BAM record sam_parse1 would make of that line, on the mapping threads,
+  without the text. The writer thread runs fixmate_core's sanitizer and `Mating` on them in order (a template can
+  span two chunks: a name equal to the one before joins its template, as in fixmate's loop) and out.rs compresses on
+  two threads. With -t 1 or 2 or `--fmt-chunk=0` the SAM text is made as before and parsed by samparse.rs on the
+  writer. Writing BAM here, rather than reading SAM in samtools, was chosen because the chain's cost sat in the SAM
+  text and in `view -b -1`'s single thread; measured, the CPU gain is about 1% and the wall gain 1.5-5% (docs/GENACGT.md).
 - Floating point is the C's bit for bit: Apple clang fused some multiply-adds into FMAs on arm64 (in mb_log2, the
   chaining gap cost, `mb_opt_adap`, the mapping qualities, the pair score, the insert-size statistics, the long-read
   DP rescoring; found in the oracle's disassembly), and the aarch64 build of the port fuses exactly those (`fmadd`,
