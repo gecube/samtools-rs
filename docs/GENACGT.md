@@ -23,8 +23,8 @@ The program links only macOS's own libraries (`/usr/lib/libz.1.dylib`, `/usr/lib
 is built in), its minimum macOS is 26.0, and it is arm64. The release workflow checks all three before it publishes.
 `samtools --version` and `bcftools --version` name the port and its version on the first line
 (`bcftools 1.25 (samtools-rs VERSION)`), so GenACGT's Tools window can tell it from the stock tools; `minibwa version`
-prints `0.7-r429-dirty (samtools-rs VERSION)` (the stock one prints `0.7-r429-dirty`), while the SAM's @PG keeps
-`VN:0.7-r429-dirty`.
+prints `0.7-r429-dirty (samtools-rs VERSION)` (the stock one prints `0.7-r429-dirty`) and a second line,
+`Extensions: rs-fixmate rs-output-fmt`, while the SAM's @PG keeps `VN:0.7-r429-dirty`.
 
 ## How it is checked
 
@@ -207,6 +207,54 @@ use by other work, the SAM the same:
 GRCh38 is measured first because most labs still deliver kits on it, and the port is made faster there too. The main
 focus, though, is T2T-CHM13: the more promising reference, complete and without GRCh38's gaps and falsely duplicated
 regions. The four changes above were measured on both.
+
+### minibwa, fixmate and view in one process
+
+GenACGT's aligning step is three programs joined by pipes, the SAM text between the first two:
+
+```
+minibwa map -t N -Y -K 50m -R '@RG...' [-H kitcard.txt] REF R1 R2 | samtools fixmate -m -u - - | samtools view -b -1 -o unsorted.bam -
+```
+
+samtools-rs's minibwa does all three itself, and writes the same file:
+
+```
+minibwa map -t N -Y -K 50m -R '@RG...' [-H kitcard.txt] --rs-fixmate --rs-output-fmt bam,level=1 -o unsorted.bam REF R1 R2
+```
+
+`--rs-output-fmt bam,level=N` writes BAM at that level (alone: `minibwa map | samtools view -O bam,level=N`);
+`--rs-fixmate` adds `samtools fixmate -m`. Without `-o` the BAM goes to stdout: `bam,level=0` is what `fixmate -m -u
+- -` writes into a pipe, for the YFull mode's `| samtools sort`. On the mapping threads the records are made BAM
+directly, as samtools reads the SAM line (bamrec.rs); fixmate's own code then fixes each template, and the BGZF
+blocks are compressed on two threads of their own.
+
+The file is the chain's byte for byte after its header block (the C chain's, stock samtools 1.25; checked on 1M real
+pairs on GRCh38 and T2T-CHM13, and on chr20 at `-t 1, 2, 3, 14` with `--outn`, `--xa`, `-b MD`, `-H`, single-end and
+`--fmt-chunk` set either way). The header differs in its @PG lines only: the chain has minibwa's, then one for
+`samtools fixmate` and one for `samtools view`; the one process has minibwa's only, its CL showing `--rs-fixmate
+--rs-output-fmt ...`. **GenACGT reads those lines**: `LabProvenance.isAppBuild` (GenACGTKit/LabProvenance.swift) takes
+a file for the app's own build when it has the @PG of a `samtools fixmate` run from the app bundle, or an aligner given
+a header from a run's folder. A build in one process without a kit header has neither, and would be taken for the
+lab's file (the mistake fixed there on 6 December 2026). Before GenACGT runs `--rs-fixmate`, isAppBuild has to know
+the bundled minibwa's @PG line with `--rs-fixmate` in its CL as well.
+
+The stock minibwa refuses both options (`[ERROR] unknown option`, exit 1). GenACGT can tell the binaries apart by the
+second line of `minibwa version`, `Extensions: rs-fixmate rs-output-fmt`, and keep the chain for the stock one.
+
+Speed, on 1M real pairs (GenACGT's `map -t 14 -Y -K 50m -R`), an M4 Pro in use by other work (load 11 to 21), the two
+in turn, 5 runs each, medians; wall / CPU of all the processes / peak memory:
+
+| | the chain | one process | |
+|---|---|---|---|
+| GRCh38 no-ALT | 8.50 s / 93.0 s / 6.69 GB | 8.37 s / 92.2 s / 6.71 GB | wall -1.5% (inside the chain's spread), CPU -0.9% |
+| T2T-CHM13 | 8.31 s / 78.6 s / 6.84 GB | 7.92 s / 78.4 s / 6.92 GB | wall -4.7%, CPU -0.3% |
+
+In the chain fixmate took 1.8 and `view -b -1` 3.0 of the CPU seconds. The one process saves the pipes, the SAM
+text's printing and parsing and the second decoding, but these cost less than they seemed (about 1.5 s); the level 1
+compression, 2.3 s, is the same work in both. The gain is mostly in wall time: the compression runs on two threads
+of its own where `view` had one, and no stage waits on a pipe. Memory: the records of up to a batch wait for the
+writer as BAM records, 20 to 80 MB more. The SAM mode is as fast as before (5 runs each against the previous build:
+cycles +0.1% on both genomes, the SAM the same).
 
 ### Memory and speed settings
 
