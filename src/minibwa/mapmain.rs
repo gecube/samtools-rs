@@ -7,12 +7,13 @@ use crate::bamout::{BamOpt, BamSink};
 use crate::bam::Record;
 use crate::bamrec::{BamCtx, BamRecs};
 use crate::format::{RecOut, SamLine, escape, fmt_rec, sam_hdr};
-use crate::hit::{map_sai, Hit, MapBuf};
+use crate::hit::{map_sai, map_sai_post, map_sai_pre, Hit, MapBuf, ReadState};
 use crate::ketopt::{ketopt, Ketopt, LongOpt, NO_ARG, OPT_ARG, REQ_ARG};
 use crate::kseq::{bseq_open, bseq_read, bseq_read_frag, qname_same, BSeq, BSeqFile, GzFile, KStream, SEP_LINE};
 use crate::l2b::L2b;
 use crate::opt::*;
-use crate::gpu::{Arena, Gpu, Job};
+use crate::align::{D2Batch, D2Mode};
+use crate::gpu::{Arena, D2Gpu, D2Job, D2Task, Gpu, Job};
 use crate::pe::{matesw_scoring, pair, pestat, FillRef, PairBuf, PeStat, RescueMode};
 use crate::util::{c_atof, c_atoi, c_strtod, c_strtol, die_abort, parse_num, percent_cpu, realtime, NT4};
 use std::io::Write;
@@ -83,6 +84,7 @@ impl<T> Slots<T> {
 /// Per-thread scratch for the mapping step.
 #[derive(Default)]
 struct WorkBuf {
+    tid: usize,
     mb: MapBuf,
     pb: PairBuf,
     nt4: Vec<u8>,
@@ -121,17 +123,35 @@ fn kt_for<F: Fn(usize, &mut WorkBuf) + Sync>(bufs: &mut [WorkBuf], n: usize, f: 
     });
 }
 
-/// SAMTOOLS_RS_ACCEL=gpu: the GPU, and the buffers of the batches it is not aligning (two at most are in use).
+/// SAMTOOLS_RS_ACCEL=gpu: the GPU for mate rescue and for the extension DP, and the rescue buffers of the batches
+/// it is not aligning (two at most are in use).
 struct Accel<'a> {
-    gpu: &'a Gpu,
+    gpu: Option<&'a Gpu>,
+    d2: Option<&'a D2Gpu>,
     free: Vec<Arena>,
     // the most bytes and tasks a batch has wanted, which the arenas make room for
     want_seq: usize,
     want_task: usize,
 }
 
+/// A batch left for map_finish: its extension DP on the GPU (mapping and pairing still to do), or its mate rescue.
+enum Pending {
+    Map(D2Pending),
+    Rescue(RescuePending),
+}
+
+/// A batch's extension-DP calls on the GPU, and its reads between map_sai_pre and map_sai_post.
+struct D2Pending {
+    states: Vec<ReadState>,
+    tasks: Vec<D2Task>,
+    seq: Vec<u8>,
+    base: Vec<usize>, // per thread, its first call in tasks
+    job: Option<D2Job>,
+    submitted: bool,
+}
+
 /// A batch's mate rescue on the GPU: its calls being aligned (or, Err, left to the CPU), and pairing still to do.
-struct Pending {
+struct RescuePending {
     job: Result<Job, Arena>,
     keys: Vec<i32>,
     tix: Vec<u32>,
@@ -140,7 +160,9 @@ struct Pending {
 
 /// map_start and, if it left pairing for the GPU, map_finish at once.
 fn map_step(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut acc: Option<&mut Accel>) {
-    if let Some(p) = map_start(opt, idx, s, bufs, acc.as_deref_mut()) {
+    let mut p = map_start(opt, idx, s, bufs, acc.as_deref_mut());
+    d2_submit(&mut p, acc.as_deref());
+    if let Some(p) = p {
         map_finish(opt, idx, s, bufs, p, acc);
     }
 }
@@ -176,7 +198,7 @@ fn pair_all(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], prep: &(dy
 
 /// The collect pass, and the GPU started on the batch's rescue calls (pe.rs RescueCtx): the threads write the calls
 /// into an arena, and the replay finds a fragment's answers through keys and tix.
-fn collect_rescue(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: &mut Accel) -> Pending {
+fn collect_rescue(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: &mut Accel, gpu: &Gpu) -> RescuePending {
     let mut arena = acc.free.pop().unwrap_or_else(Arena::new);
     // room for the largest batch so far and a quarter more; the first batch guesses from its bases (about 1.5 bytes
     // and 1/800 call per base on GRCh38)
@@ -186,7 +208,7 @@ fn collect_rescue(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc:
         let bp: usize = s.seqs.iter().map(|t| t.seq.len()).sum();
         (bp / 200 + 1024, bp * 2 + (1 << 16))
     };
-    let fill = arena.fill(acc.gpu, cap_task, cap_seq);
+    let fill = arena.fill(gpu, cap_task, cap_seq);
     let fp = FillRef(&fill);
     pair_all(opt, idx, s, bufs, &|i, pb| {
         pb.rc.mode = RescueMode::Collect;
@@ -221,12 +243,28 @@ fn collect_rescue(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc:
         b.pb.rc.fill = FillRef::default();
     }
     arena.set_tasks(n);
-    let job = if n > 0 { acc.gpu.submit(arena) } else { Err(arena) };
-    Pending { job, keys, tix, start }
+    let job = if n > 0 { gpu.submit(arena) } else { Err(arena) };
+    RescuePending { job, keys, tix, start }
+}
+
+/// map_start's work left for later: the batch's mapping and pairing after its extension DP, or its rescue.
+fn map_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], p: Pending, mut acc: Option<&mut Accel>) {
+    match p {
+        Pending::Rescue(r) => rescue_finish(opt, idx, s, bufs, r, acc),
+        Pending::Map(d) => {
+            let mut p = Some(Pending::Map(d));
+            d2_submit(&mut p, acc.as_deref()); // if it was not started yet
+            let Some(Pending::Map(d)) = p else { unreachable!() };
+            d2_finish(opt, idx, s, bufs, d);
+            if let Some(Pending::Rescue(r)) = pair_start(opt, idx, s, bufs, acc.as_deref_mut()) {
+                rescue_finish(opt, idx, s, bufs, r, acc);
+            }
+        }
+    }
 }
 
 /// The replay pass with the GPU's answers (or the CPU's, if it gave none); the arena back to acc.
-fn map_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], p: Pending, acc: Option<&mut Accel>) {
+fn rescue_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], p: RescuePending, acc: Option<&mut Accel>) {
     let (arena, ok) = match p.job {
         Ok(j) => j.wait(),
         Err(a) => (a, false),
@@ -243,63 +281,74 @@ fn map_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], p: Pendi
     }
 }
 
-/// worker_pipeline step 1: the batch mapped and paired; with a GPU, pairing waits for map_finish.
+/// The reads of sub-batch i (worker_for_se_batch): their seeds looked up, into b.sai, b.rows and b.row_off; ids
+/// gets the reads.
+fn seed_sb(opt: &Opt, idx: &Idx, s: &Step, i: usize, b: &mut WorkBuf, ids: &mut Vec<usize>) {
+    let seqs = &s.seqs;
+    let f0 = s.sb_off[i] as usize;
+    let nf = s.sb_cnt[i] as usize;
+    ids.clear();
+    for k in 0..nf {
+        let off = s.seg_off[f0 + k] as usize;
+        for j in 0..s.seg_cnt[f0 + k] as usize {
+            ids.push(off + j);
+        }
+    }
+    let n = ids.len();
+    b.nt4.clear();
+    let mut starts = Vec::with_capacity(n + 1);
+    for &r in ids.iter() {
+        starts.push(b.nt4.len());
+        b.nt4.extend(seqs[r].seq.iter().map(|&c| NT4[c as usize]));
+    }
+    starts.push(b.nt4.len());
+    let qs: Vec<&[u8]> = (0..n).map(|k| &b.nt4[starts[k]..starts[k + 1]]).collect();
+    if b.sai.len() < n {
+        b.sai.resize_with(n, Vec::new);
+    }
+    crate::seed::seed_intv_batch(&idx.bwt, idx.text(), &qs, opt.min_len, opt.max_sub_occ, &mut b.sai[..n], &mut b.smem);
+    drop(qs);
+    // the SA rows of all reads looked up at once (apple-speed 03ac5f6)
+    b.rows.clear();
+    b.row_off.clear();
+    for (k, &r) in ids.iter().enumerate() {
+        let oa = opt.adap(seqs[r].seq.len() as i32);
+        b.row_off.push(b.rows.len());
+        crate::seed::anchor_rows(&mut b.sai[k], oa.max_occ, &mut b.rows);
+    }
+    b.row_off.push(b.rows.len());
+    // only the rows whose SA value the SMEM search has not found (apple-speed 5f9eaa5)
+    b.unknown.clear();
+    b.unknown.extend(b.rows.iter().filter(|&&r| r & SA_KNOWN == 0));
+    idx.bwt.sa_batch(&mut b.unknown, &mut b.z);
+    let mut m = 0;
+    for r in b.rows.iter_mut() {
+        if *r & SA_KNOWN != 0 {
+            *r ^= SA_KNOWN;
+        } else {
+            *r = b.unknown[m];
+            m += 1;
+        }
+    }
+}
+
+/// worker_pipeline step 1: the batch mapped and paired. With the extension DP on the GPU, the batch is mapped up to
+/// the base alignment and its calls sent to the GPU, and map_finish does the rest; with mate rescue on the GPU,
+/// pairing waits for map_finish.
 fn map_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: Option<&mut Accel>) -> Option<Pending> {
     let n_seq = s.seqs.len();
     s.hits.clear();
     s.hits.resize_with(n_seq, Vec::new);
+    if let Some(d2) = acc.as_ref().and_then(|a| a.d2) {
+        return Some(Pending::Map(d2_start(opt, idx, s, bufs, d2)));
+    }
     let hits = Slots(s.hits.as_mut_ptr(), n_seq);
-    let seqs = &s.seqs;
-    let (seg_off, seg_cnt, sb_off, sb_cnt) = (&s.seg_off, &s.seg_cnt, &s.sb_off, &s.sb_cnt);
-    kt_for(bufs, sb_cnt.len(), |i, b| {
-        // worker_for_se_batch
-        let f0 = sb_off[i] as usize;
-        let nf = sb_cnt[i] as usize;
-        let mut ids: Vec<usize> = Vec::new();
-        for k in 0..nf {
-            let off = seg_off[f0 + k] as usize;
-            for j in 0..seg_cnt[f0 + k] as usize {
-                ids.push(off + j);
-            }
-        }
-        let n = ids.len();
-        b.nt4.clear();
-        let mut starts = Vec::with_capacity(n + 1);
-        for &r in &ids {
-            starts.push(b.nt4.len());
-            b.nt4.extend(seqs[r].seq.iter().map(|&c| NT4[c as usize]));
-        }
-        starts.push(b.nt4.len());
-        let qs: Vec<&[u8]> = (0..n).map(|k| &b.nt4[starts[k]..starts[k + 1]]).collect();
-        if b.sai.len() < n {
-            b.sai.resize_with(n, Vec::new);
-        }
-        crate::seed::seed_intv_batch(&idx.bwt, idx.text(), &qs, opt.min_len, opt.max_sub_occ, &mut b.sai[..n], &mut b.smem);
-        drop(qs);
-        // the SA rows of all reads looked up at once (apple-speed 03ac5f6)
-        b.rows.clear();
-        b.row_off.clear();
+    let ss = &*s;
+    kt_for(bufs, ss.sb_cnt.len(), |i, b| {
+        let mut ids = Vec::new();
+        seed_sb(opt, idx, ss, i, b, &mut ids);
         for (k, &r) in ids.iter().enumerate() {
-            let oa = opt.adap(seqs[r].seq.len() as i32);
-            b.row_off.push(b.rows.len());
-            crate::seed::anchor_rows(&mut b.sai[k], oa.max_occ, &mut b.rows);
-        }
-        b.row_off.push(b.rows.len());
-        // only the rows whose SA value the SMEM search has not found (apple-speed 5f9eaa5)
-        b.unknown.clear();
-        b.unknown.extend(b.rows.iter().filter(|&&r| r & SA_KNOWN == 0));
-        idx.bwt.sa_batch(&mut b.unknown, &mut b.z);
-        let mut m = 0;
-        for r in b.rows.iter_mut() {
-            if *r & SA_KNOWN != 0 {
-                *r ^= SA_KNOWN;
-            } else {
-                *r = b.unknown[m];
-                m += 1;
-            }
-        }
-        for (k, &r) in ids.iter().enumerate() {
-            let t = &seqs[r];
+            let t = &ss.seqs[r];
             let oa = opt.adap(t.seq.len() as i32);
             let mut u = std::mem::take(&mut b.sai[k]);
             let sa = &b.rows[b.row_off[k]..b.row_off[k + 1]];
@@ -312,6 +361,108 @@ fn map_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: Opti
             }
         }
     });
+    pair_start(opt, idx, s, bufs, acc)
+}
+
+/// The collect pass of the extension DP on the GPU: every read mapped up to the base alignment (map_sai_pre), whose
+/// ksw2::extd2 calls each thread records (align.rs D2Mode::Collect); the GPU started on them as one job.
+fn d2_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], gpu: &D2Gpu) -> D2Pending {
+    let n_seq = s.seqs.len();
+    let mut states: Vec<ReadState> = Vec::new();
+    states.resize_with(n_seq, ReadState::default);
+    let st = Slots(states.as_mut_ptr(), n_seq);
+    let ss = &*s;
+    kt_for(bufs, ss.sb_cnt.len(), |i, b| {
+        let mut ids = Vec::new();
+        seed_sb(opt, idx, ss, i, b, &mut ids);
+        b.mb.al.d2.mode = D2Mode::Collect;
+        for (k, &r) in ids.iter().enumerate() {
+            let t = &ss.seqs[r];
+            let oa = opt.adap(t.seq.len() as i32);
+            let mut u = std::mem::take(&mut b.sai[k]);
+            let sa = &b.rows[b.row_off[k]..b.row_off[k + 1]];
+            // SAFETY: read r belongs to this sub-batch only.
+            let rs = unsafe { st.get(r) };
+            let t0 = b.mb.al.d2.tasks.len();
+            map_sai_pre(&oa, &idx.l2b, &idx.bwt, t.seq.len() as i64, &t.seq, &mut u, Some(sa), &mut b.mb, &t.name, rs);
+            (rs.d2_st, rs.d2_en, rs.d2_tid) = (t0 as u32, b.mb.al.d2.tasks.len() as u32, b.tid as u32);
+            u.clear();
+            b.sai[k] = u;
+        }
+        b.mb.al.d2.mode = D2Mode::Off;
+    });
+    // the threads' calls one after the other, with their bytes
+    let n: usize = bufs.iter().map(|b| b.mb.al.d2.tasks.len()).sum();
+    let l: usize = bufs.iter().map(|b| b.mb.al.d2.seq.len()).sum();
+    let mut tasks = Vec::with_capacity(n);
+    let mut seq = Vec::with_capacity(l);
+    let mut base = vec![0usize; bufs.len()];
+    for b in bufs.iter_mut() {
+        let d = &mut b.mb.al.d2;
+        base[b.tid] = tasks.len();
+        let off = seq.len() as u32;
+        tasks.extend(d.tasks.iter().map(|t| D2Task { q_off: t.q_off + off, t_off: t.t_off + off, ..*t }));
+        seq.extend_from_slice(&d.seq);
+        d.tasks.clear();
+        d.seq.clear();
+    }
+    let _ = gpu;
+    D2Pending { states, tasks, seq, base, job: None, submitted: false }
+}
+
+/// Starts the GPU on a collected batch's calls (after the batch before it has paired, so that a rescue job of that
+/// batch does not wait behind this one).
+fn d2_submit(p: &mut Option<Pending>, acc: Option<&Accel>) {
+    if let (Some(Pending::Map(d)), Some(gpu)) = (p.as_mut(), acc.and_then(|a| a.d2)) {
+        if !d.submitted {
+            d.job = gpu.submit(&d.tasks, &d.seq);
+            d.submitted = true;
+        }
+    }
+}
+
+/// The replay pass of the extension DP: every read's mapping finished (map_sai_post), its ksw2::extd2 calls taking
+/// the GPU's answers (or computed on the CPU, if it gave none).
+fn d2_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut d: D2Pending) {
+    let out = d.job.as_ref().and_then(|j| j.wait());
+    let batch = D2Batch {
+        task: d.tasks.as_ptr(),
+        n_task: d.tasks.len(),
+        seq: d.seq.as_ptr(),
+        n_seq: d.seq.len(),
+        out: match out {
+            Some(o) if o.len() == d.tasks.len() * crate::gpu::D2_OUT_N => o.as_ptr(),
+            _ => std::ptr::null(),
+        },
+    };
+    let n_seq = s.seqs.len();
+    let hits = Slots(s.hits.as_mut_ptr(), n_seq);
+    let st = Slots(d.states.as_mut_ptr(), n_seq);
+    let (seqs, base) = (&s.seqs, &d.base);
+    kt_for(bufs, n_seq, |r, b| {
+        // SAFETY: read r is taken by this item only.
+        let (rs, h) = unsafe { (st.get(r), hits.get(r)) };
+        let t = &seqs[r];
+        let oa = opt.adap(t.seq.len() as i32);
+        let d2 = &mut b.mb.al.d2;
+        d2.mode = D2Mode::Replay;
+        d2.batch = batch;
+        d2.rpos = base[rs.d2_tid as usize] + rs.d2_st as usize;
+        d2.rend = base[rs.d2_tid as usize] + rs.d2_en as usize;
+        *h = map_sai_post(&oa, &idx.l2b, t.seq.len() as i64, rs, &mut b.mb);
+        let d2 = &mut b.mb.al.d2;
+        d2.mode = D2Mode::Off;
+        d2.batch = D2Batch::default();
+        *rs = ReadState::default();
+    });
+    drop(d.job.take());
+}
+
+/// Pairing of a mapped batch (the rest of step 1): with mate rescue on the GPU, the collect pass, the rest left for
+/// map_finish.
+fn pair_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: Option<&mut Accel>) -> Option<Pending> {
+    let n_seq = s.seqs.len();
+    let (seg_off, seg_cnt) = (&s.seg_off, &s.seg_cnt);
     let n_frag = seg_off.len();
     if opt.flag & F_PE != 0 && n_frag < n_seq && opt.flag & (F_NO_PAIRING | F_NO_ALN) == 0 {
         if opt.flag & F_PE_PREDEF != 0 || s.n_pe < 20 {
@@ -324,7 +475,9 @@ fn map_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: Opti
             s.pes = pestat(opt, seg_off, seg_cnt, &s.hits);
         }
         if let Some(acc) = acc {
-            return Some(collect_rescue(opt, idx, s, bufs, acc));
+            if let Some(gpu) = acc.gpu {
+                return Some(Pending::Rescue(collect_rescue(opt, idx, s, bufs, acc, gpu)));
+            }
         }
         pair_all(opt, idx, s, bufs, &|_, _| {});
     }
@@ -550,6 +703,13 @@ fn read_step(opt: &Opt, fps: &mut [BSeqFile], vecs: &Pool<StepVecs>) -> Option<S
     Some(s)
 }
 
+/// The scoring align1 gives ksw2::extd2 (no methylation), which the GPU is set up with.
+fn d2_scoring(opt: &Opt) -> ([i8; 25], [i8; 4]) {
+    let mut mat = [0i8; 25];
+    crate::ksw2::gen_nt4_mat(&mut mat, opt.a as i8, opt.b as i8, opt.b_ts as i8, opt.b_ambi as i8, 0);
+    (mat, [opt.q as i8, opt.e as i8, opt.q2 as i8, opt.e2 as i8])
+}
+
 /// mb_map_file
 fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], fn_out: Option<&[u8]>, rg_id: &[u8], bam: Option<&BamOpt>) -> i32 {
     if files.is_empty() {
@@ -594,15 +754,29 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
             }
         }
     }
-    let mut bufs: Vec<WorkBuf> = (0..nt).map(|_| WorkBuf::default()).collect();
-    // SAMTOOLS_RS_ACCEL=gpu: mate rescue on the GPU (paired reads), the same output
+    let mut bufs: Vec<WorkBuf> = (0..nt).map(|t| WorkBuf { tid: t, ..WorkBuf::default() }).collect();
+    // SAMTOOLS_RS_ACCEL=gpu: mate rescue (paired reads) and the extension DP on the GPU, the same output
     let gpu = if crate::gpu::wanted() && opt.flag & F_PE != 0 && opt.flag & (F_NO_PAIRING | F_NO_ALN) == 0 && opt.max_rescue > 0 {
         let (mat, gapo, gape) = matesw_scoring(opt);
         Gpu::new(&mat, gapo, gape)
     } else {
         None
     };
-    let mut acc = gpu.as_ref().map(|gpu| Accel { gpu, free: Vec::new(), want_seq: 0, want_task: 0 });
+    let d2_scoring = d2_scoring(opt);
+    let d2gpu = if crate::gpu::wanted_extd2() && opt.flag & (F_NO_ALN | F_METH) == 0 {
+        let (mat, gap) = d2_scoring;
+        D2Gpu::new(&mat, gap[0] as i32, gap[1] as i32, gap[2] as i32, gap[3] as i32)
+    } else {
+        None
+    };
+    for b in bufs.iter_mut() {
+        (b.mb.al.d2.mat, b.mb.al.d2.gap) = d2_scoring;
+    }
+    let mut acc = if gpu.is_some() || d2gpu.is_some() {
+        Some(Accel { gpu: gpu.as_ref(), d2: d2gpu.as_ref(), free: Vec::new(), want_seq: 0, want_task: 0 })
+    } else {
+        None
+    };
     // the mapping threads format only with a writer thread of its own (three batches in flight)
     let fmt_chunk = if nt.min(3).min(mem.inflight.max(1)) == 3 { mem.fmt_chunk } else { 0 };
     // SAM chunks of a batch and a half come back to be filled again
@@ -723,9 +897,18 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
                     (s, p)
                 });
                 let ready = if acc.is_some() { std::mem::replace(&mut prev, cur) } else { cur };
-                let Some((mut s, p)) = ready else { continue };
+                let Some((mut s, p)) = ready else {
+                    if let Some((_, p)) = prev.as_mut() {
+                        d2_submit(p, acc.as_ref());
+                    }
+                    continue;
+                };
                 if let Some(p) = p {
                     map_finish(opt, idx, &mut s, &mut bufs, p, acc.as_mut());
+                }
+                // the GPU starts on the newest batch's extension DP once the batch before it has paired
+                if let Some((_, p)) = prev.as_mut() {
+                    d2_submit(p, acc.as_ref());
                 }
                 if k > 0 && rx_done.recv().is_err() {
                     break;
@@ -758,12 +941,19 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
                 (s, p)
             });
             let ready = if acc.is_some() { std::mem::replace(&mut prev, cur) } else { cur };
-            let Some((mut s, p)) = ready else { continue };
-            if let Some(p) = p {
-                map_finish(opt, idx, &mut s, &mut bufs, p, acc.as_mut());
-            }
-            if tx_w.send(s).is_err() {
-                break;
+            if let Some((mut s, p)) = ready {
+                if let Some(p) = p {
+                    map_finish(opt, idx, &mut s, &mut bufs, p, acc.as_mut());
+                }
+                // the GPU starts on the newest batch's extension DP once the batch before it has paired
+                if let Some((_, p)) = prev.as_mut() {
+                    d2_submit(p, acc.as_ref());
+                }
+                if tx_w.send(s).is_err() {
+                    break;
+                }
+            } else if let Some((_, p)) = prev.as_mut() {
+                d2_submit(p, acc.as_ref());
             }
         }
         drop(tx_w);

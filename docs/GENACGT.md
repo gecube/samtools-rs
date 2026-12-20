@@ -263,10 +263,10 @@ of its own where `view` had one, and no stage waits on a pipe. Memory: the recor
 writer as BAM records, 20 to 80 MB more. The SAM mode is as fast as before (5 runs each against the previous build:
 cycles +0.1% on both genomes, the SAM the same).
 
-### Mate rescue on the GPU (`SAMTOOLS_RS_ACCEL=gpu`)
+### Mate rescue on the GPU (`SAMTOOLS_RS_ACCEL=gpu-rescue`, or `gpu` with the seed extension below)
 
 When one read of a pair maps and its mate does not map near it, minibwa looks for the mate in the window where the
-insert size says it should be, with a local Smith-Waterman (`ksw_ll_u8_core`). With `SAMTOOLS_RS_ACCEL=gpu` on a Mac,
+insert size says it should be, with a local Smith-Waterman (`ksw_ll_u8_core`). With `SAMTOOLS_RS_ACCEL=gpu-rescue` on a Mac,
 those alignments run on the GPU (Metal), reads of up to 160 bases; longer reads, and every read elsewhere than macOS,
 align on the CPU. Pairing runs twice per batch: a first pass writes down the windows, the GPU aligns them while the next
 batch maps, and a second pass pairs with its answers, which are the CPU's byte for byte (score, end, second best).
@@ -288,6 +288,37 @@ to 7.2 GB of compressed memory), took 94.6-126.0 s against 89.8-100.2 s, the SAM
 the second pairing pass cost more than the GPU saves when memory and cores are short. With the machine quieter, an
 earlier build of this code took 69-74 s against 74 s. Mate rescue is 16-18% of minibwa's CPU time on GRCh38 (all its alignment, 47-55%; the seed extension,
 `ksw_extd2`, 28-33%).
+
+### The seed extension on the GPU (`SAMTOOLS_RS_ACCEL=gpu-extd2`, or `gpu` with mate rescue)
+
+minibwa extends each chain to the read's ends, and fills gaps between its anchors, with a banded dual-affine DP
+(`ksw_extd2`, from minimap2's ksw2), which also gives the CIGAR: 35-38% of its CPU time (HG002 chr20 reads: 32.7 M
+calls on the chr20 index, 58.9 M on GRCh38). With `SAMTOOLS_RS_ACCEL=gpu-extd2` on a Mac those calls run on the GPU
+(`src/minibwa/extd2.metal`), CIGAR included, the answers the CPU's byte for byte: the kernel keeps the SSE code's
+padding bytes (they leak into real cells) and its tie rule for each anti-diagonal's maximum, and lane 0 of each call
+walks the direction bytes back. Calls longer than 192 by 256 bases, and CIGARs of more than 32 operations, stay on the
+CPU (2,046 calls of 32.7 M on chr20).
+
+The mapping runs in two passes per batch. The first maps each read up to the base alignment and runs the alignment
+once on copies of its hits, writing down each `ksw_extd2` call instead of computing it (it stands in as "no Z-drop,
+no CIGAR", which leaves the later calls of the hit as they will be); the GPU computes the batch's calls as one job
+(small jobs use it poorly: 5,400 calls take 0.84 µs each, a million 0.45 µs) while the next batch's first pass runs;
+the second pass finishes the reads, and a call takes the GPU's answer when its inputs and both sequences are the
+recorded call's, byte for byte, and is computed on the CPU otherwise. Pairing follows the second pass. The reads wait
+between the passes, so up to two batches are held: about 2.4 GB more at `-K 50m`.
+
+Checked: a cargo test against `ksw2::extd2` on 6,700 random extension calls (Z-drop, the read's end and gaps among
+them); hts-conformance slice 7 with `gpu` and with `gpu-extd2`; 9.5 million HG002 pairs give the CPU's SAM on the chr20
+and GRCh38 indexes with `gpu`, `gpu-rescue` and `gpu-extd2`. Apple M4 Pro, chr20 index, `map -t 14 -Y -K 50m`, the
+runs in turn at load 4 to 10:
+
+| | CPU | `gpu-extd2` | `gpu-rescue` |
+|---|---|---|---|
+| wall / CPU / peak memory | 39.0 s / 480 s / 1.20 GB | 36.0 s / 374 s / 3.63 GB | 37.3 s / 433 s / 1.92 GB |
+
+On GRCh38 the machine was swapping (4 GB of swap in use, OrbStack and builds of other work running) and the times
+said nothing. The kernel alone does 15 GCUPS against 12.8 for the 14 CPU threads (the C port's notes:
+gecube/minibwa branch apple-gpu, and its experiment's README).
 
 ### Memory and speed settings
 

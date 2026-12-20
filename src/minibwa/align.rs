@@ -2,6 +2,7 @@
 //! ksw2, Z-drop and inversion tests, CIGAR fix-ups, alignment scores, and the long-read DP-score recalibration.
 
 use crate::hit::{cal_mblen, filter_hits, hit_sort, split_hit, Hit, PARENT_TMP_PRI, PARENT_UNSET};
+use crate::gpu::{D2Task, D2_OUT_N, D2_QLEN_MAX, D2_TLEN_MAX};
 use crate::ksw2::{self, Ez, KswBuf};
 use crate::l2b::L2b;
 use crate::opt::{Opt, F_EQX, F_METH, F_WRITE_CS, F_WRITE_DS, F_WRITE_MD};
@@ -21,6 +22,130 @@ pub struct AlignBuf {
     pub ez: Ez,
     tseq: Vec<u8>,
     qseq: Vec<u8>,
+    pub d2: D2Ctx,
+}
+
+/// The extension DP on the GPU (gpu.rs, mapmain.rs): what align_pair does with a ksw2::extd2 call.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum D2Mode {
+    /// Computes it.
+    #[default]
+    Off,
+    /// Records it (inputs and sequences) and stands it in as "no Z-drop, no CIGAR", which leaves the inputs of the
+    /// later calls of the hit as they will be (except after a Z-drop in gap filling).
+    Collect,
+    /// Takes the GPU's answer when the call is the read's recorded one, byte for byte; computes it otherwise.
+    Replay,
+}
+
+/// A batch's calls, their bytes and the GPU's answers, during the replay pass (owned by mapmain's batch).
+#[derive(Clone, Copy)]
+pub struct D2Batch {
+    pub task: *const D2Task,
+    pub n_task: usize,
+    pub seq: *const u8,
+    pub n_seq: usize,
+    pub out: *const i32, // D2_OUT_N per task; null: no answers
+}
+
+impl Default for D2Batch {
+    fn default() -> D2Batch {
+        D2Batch { task: std::ptr::null(), n_task: 0, seq: std::ptr::null(), n_seq: 0, out: std::ptr::null() }
+    }
+}
+
+// SAFETY: the batch outlives the replay pass, and the pass only reads it.
+unsafe impl Send for D2Batch {}
+unsafe impl Sync for D2Batch {}
+
+/// A thread's state for the extension DP on the GPU.
+#[derive(Default)]
+pub struct D2Ctx {
+    pub mode: D2Mode,
+    /// The scoring the GPU was set up with: other calls stay on the CPU.
+    pub mat: [i8; 25],
+    pub gap: [i8; 4],
+    /// Collect: the calls, and their bytes (query then target).
+    pub tasks: Vec<D2Task>,
+    pub seq: Vec<u8>,
+    /// Replay: the batch, and the read's calls in it.
+    pub batch: D2Batch,
+    pub rpos: usize,
+    pub rend: usize,
+    pub n_gpu: u64,
+    pub n_cpu: u64,
+    pub n_miss: u64,
+}
+
+/// align_pair's ksw2::extd2 call through d2 (D2Mode): true if ez holds the answer, false if the CPU is to compute it.
+#[allow(clippy::too_many_arguments)]
+fn d2_hook(d2: &mut D2Ctx, qseq: &[u8], tseq: &[u8], mat: &[i8; 25], gap: [i8; 4], w: i32, zdrop: i32, end_bonus: i32, flag: i32, ez: &mut Ez) -> bool {
+    let (qlen, tlen) = (qseq.len(), tseq.len());
+    let r16 = |x: i32| (i16::MIN as i32..=i16::MAX as i32).contains(&x);
+    if d2.mode == D2Mode::Off
+        || flag & (ksw2::EZ_SCORE_ONLY | ksw2::EZ_GENERIC_SC | ksw2::EZ_APPROX_DROP) != 0
+        || qlen == 0
+        || tlen == 0
+        || qlen > D2_QLEN_MAX as usize
+        || tlen > D2_TLEN_MAX as usize
+        || !(r16(w) && r16(zdrop) && r16(end_bonus))
+        || gap != d2.gap
+        || *mat != d2.mat
+    {
+        return false;
+    }
+    let task = D2Task { q_off: 0, t_off: 0, qlen: qlen as u16, tlen: tlen as u16, w: w as i16, zdrop: zdrop as i16, end_bonus: end_bonus as i16, flag: flag as u16 };
+    if d2.mode == D2Mode::Collect {
+        let off = d2.seq.len() as u32;
+        d2.tasks.push(D2Task { q_off: off, t_off: off + qlen as u32, ..task });
+        d2.seq.extend_from_slice(qseq);
+        d2.seq.extend_from_slice(tseq);
+        ez.reset();
+        ez.score = 0;
+        return true;
+    }
+    let b = d2.batch;
+    if b.out.is_null() || d2.rend > b.n_task {
+        d2.n_miss += 1;
+        return false;
+    }
+    // SAFETY: the batch lives through the replay pass (D2Batch).
+    let (tasks, seq) = unsafe { (std::slice::from_raw_parts(b.task, b.n_task), std::slice::from_raw_parts(b.seq, b.n_seq)) };
+    // the read's next recorded call, or one a little further if the collect pass took another path
+    let mut k = d2.rpos;
+    while k < d2.rend && k < d2.rpos + 4 {
+        let t = &tasks[k];
+        let (q0, t0) = (t.q_off as usize, t.t_off as usize);
+        if (D2Task { q_off: 0, t_off: 0, ..*t }) == task && seq.get(q0..q0 + qlen) == Some(qseq) && seq.get(t0..t0 + tlen) == Some(tseq) {
+            break;
+        }
+        k += 1;
+    }
+    if k >= d2.rend || k >= d2.rpos + 4 {
+        d2.n_miss += 1;
+        return false;
+    }
+    d2.rpos = k + 1;
+    // SAFETY: the job wrote D2_OUT_N int32 for each of its n_task calls.
+    let o = unsafe { std::slice::from_raw_parts(b.out.add(k * D2_OUT_N), D2_OUT_N) };
+    if o[10] < 0 {
+        d2.n_cpu += 1; // the CIGAR did not fit
+        return false;
+    }
+    ez.reset();
+    ez.max = o[0] as u32;
+    ez.zdropped = o[1] != 0;
+    ez.max_q = o[2];
+    ez.max_t = o[3];
+    ez.mqe = o[4];
+    ez.mqe_t = o[5];
+    ez.mte = o[6];
+    ez.mte_q = o[7];
+    ez.score = o[8];
+    ez.reach_end = o[9] != 0;
+    ez.cigar.extend(o[11..11 + o[10] as usize].iter().map(|&c| c as u32));
+    d2.n_gpu += 1;
+    true
 }
 
 #[inline(always)]
@@ -439,7 +564,7 @@ fn max_bw_from_mm(opt: &Opt, mm: i32) -> i32 {
 
 /// mb_align_pair: ungapped shortcuts, then ksw_extz2 (affine) or ksw_extd2 (dual affine).
 #[allow(clippy::too_many_arguments)]
-fn align_pair(kb: &mut KswBuf, opt: &Opt, qlen: i32, qseq: &[u8], tlen: i32, tseq: &[u8], mat: &[i8; 25], mut w: i32, end_bonus: i32, zdrop: i32, mut ksw_flag: i32, ez: &mut Ez) {
+fn align_pair(kb: &mut KswBuf, d2: &mut D2Ctx, opt: &Opt, qlen: i32, qseq: &[u8], tlen: i32, tseq: &[u8], mat: &[i8; 25], mut w: i32, end_bonus: i32, zdrop: i32, mut ksw_flag: i32, ez: &mut Ez) {
     const MAX_BW_ADJ_LEN: i32 = 100;
     let mut n_mm = -1i32;
     if (opt.b_ts != 0 && opt.b != opt.b_ts) || (opt.flag & F_METH) != 0 {
@@ -496,7 +621,10 @@ fn align_pair(kb: &mut KswBuf, opt: &Opt, qlen: i32, qseq: &[u8], tlen: i32, tse
     } else if opt.q == opt.q2 && opt.e == opt.e2 {
         ksw2::extz2(kb, qlen, qseq, tlen, tseq, 5, mat, opt.q as i8, opt.e as i8, w, zdrop * opt.a, end_bonus, ksw_flag, ez);
     } else {
-        ksw2::extd2(kb, qlen, qseq, tlen, tseq, 5, mat, opt.q as i8, opt.e as i8, opt.q2 as i8, opt.e2 as i8, w, zdrop * opt.a, end_bonus, ksw_flag, ez);
+        let gap = [opt.q as i8, opt.e as i8, opt.q2 as i8, opt.e2 as i8];
+        if !d2_hook(d2, &qseq[..qlen as usize], &tseq[..tlen as usize], mat, gap, w, zdrop * opt.a, end_bonus, ksw_flag, ez) {
+            ksw2::extd2(kb, qlen, qseq, tlen, tseq, 5, mat, opt.q as i8, opt.e as i8, opt.q2 as i8, opt.e2 as i8, w, zdrop * opt.a, end_bonus, ksw_flag, ez);
+        }
     }
 }
 
@@ -830,6 +958,7 @@ fn align1(opt: &Opt, l2b: &L2b, qlen: i32, qseq0: &mut [Vec<u8>; 2], mt0: i32, r
     }
     let ez = &mut ab.ez;
     let kb = &mut ab.ksw;
+    let d2 = &mut ab.d2;
     let (ts1, qs1): (i64, i32);
     if qs > 0 && ts > 0 {
         let ql = (qs - qs0) as usize;
@@ -842,7 +971,7 @@ fn align1(opt: &Opt, l2b: &L2b, qlen: i32, qseq0: &mut [Vec<u8>; 2], mt0: i32, r
         qseq.reverse();
         tseq[..tl].reverse();
         let zd = if r.split_inv { opt.zdrop_inv } else { opt.zdrop };
-        align_pair(kb, opt, ql as i32, qseq, tl as i32, &tseq[..tl], &mat, bw, opt.end_bonus, zd, ksw2::EZ_EXTZ_ONLY | ksw2::EZ_RIGHT | ksw2::EZ_REV_CIGAR, ez);
+        align_pair(kb, d2, opt, ql as i32, qseq, tl as i32, &tseq[..tl], &mat, bw, opt.end_bonus, zd, ksw2::EZ_EXTZ_ONLY | ksw2::EZ_RIGHT | ksw2::EZ_REV_CIGAR, ez);
         if !ez.cigar.is_empty() {
             append_cigar(r, &ez.cigar);
             let p = r.p.as_mut().unwrap();
@@ -904,11 +1033,11 @@ fn align1(opt: &Opt, l2b: &L2b, qlen: i32, qseq0: &mut [Vec<u8>; 2], mt0: i32, r
             }
             l2b.getseq(tid, ts, te, tseq);
             let qseq = &qseq0[rev][qs as usize..qs as usize + ql];
-            align_pair(kb, opt, ql as i32, qseq, tl as i32, &tseq[..tl], &mat, bw1, -1, opt.zdrop, ksw2::EZ_APPROX_MAX, ez);
+            align_pair(kb, d2, opt, ql as i32, qseq, tl as i32, &tseq[..tl], &mat, bw1, -1, opt.zdrop, ksw2::EZ_APPROX_MAX, ez);
             let zdrop_code = test_zdrop(opt, qseq, &tseq[..tl], &ez.cigar, &mat, is_sr);
             if zdrop_code != 0 {
                 let zd = if zdrop_code == 2 { opt.zdrop_inv } else { opt.zdrop };
-                align_pair(kb, opt, ql as i32, qseq, tl as i32, &tseq[..tl], &mat, bw1, -1, zd, 0, ez);
+                align_pair(kb, d2, opt, ql as i32, qseq, tl as i32, &tseq[..tl], &mat, bw1, -1, zd, 0, ez);
             }
             if !ez.cigar.is_empty() {
                 append_cigar(r, &ez.cigar);
@@ -965,13 +1094,16 @@ fn align1(opt: &Opt, l2b: &L2b, qlen: i32, qseq0: &mut [Vec<u8>; 2], mt0: i32, r
         }
         l2b.getseq(tid, te, te0, tseq);
         let qseq = &qseq0[rev][qe as usize..qe as usize + ql];
-        align_pair(kb, opt, ql as i32, qseq, tl as i32, &tseq[..tl], &mat, bw, opt.end_bonus, opt.zdrop, ksw2::EZ_EXTZ_ONLY, ez);
+        align_pair(kb, d2, opt, ql as i32, qseq, tl as i32, &tseq[..tl], &mat, bw, opt.end_bonus, opt.zdrop, ksw2::EZ_EXTZ_ONLY, ez);
         if !ez.cigar.is_empty() {
             append_cigar(r, &ez.cigar);
             r.p.as_mut().unwrap().dp_score += if ez.reach_end { ez.mqe } else { ez.max as i32 };
         }
         te1 = te + if ez.reach_end { ez.mqe_t as i64 + 1 } else { ez.max_t as i64 + 1 };
         qe1 = qe + if ez.reach_end { qe0 - qe } else { ez.max_q + 1 };
+    }
+    if d2.mode == D2Mode::Collect {
+        return; // the calls are recorded: nothing after them makes more
     }
     assert!(qe1 <= qlen);
     r.ts = ts1;
@@ -1043,7 +1175,7 @@ fn align1_inv(opt: &Opt, l2b: &L2b, qlen: i32, qseq0: &mut [Vec<u8>; 2], mt0: i3
     let q_off = ql - (q_off + 1);
     let t_off = tl - (t_off + 1);
     let ez = &mut ab.ez;
-    align_pair(&mut ab.ksw, opt, ql - q_off, &qseq[q_off as usize..], tl - t_off, &tseq[t_off as usize..], &mat, (opt.bw as f64 * 1.5) as i32, -1, opt.zdrop, ksw2::EZ_EXTZ_ONLY, ez);
+    align_pair(&mut ab.ksw, &mut ab.d2, opt, ql - q_off, &qseq[q_off as usize..], tl - t_off, &tseq[t_off as usize..], &mat, (opt.bw as f64 * 1.5) as i32, -1, opt.zdrop, ksw2::EZ_EXTZ_ONLY, ez);
     if ez.cigar.is_empty() {
         return false;
     }
@@ -1166,15 +1298,29 @@ fn update_dp_max(qlen: i32, regs: &mut [Hit], frac: f64, a: i32, b: i32) {
     }
 }
 
-/// mb_align_skeleton: every hit aligned; split parts and inversions inserted after their hit.
-pub fn align_skeleton(opt: &Opt, l2b: &L2b, qlen: i32, qseq: &[u8], regs: &mut Vec<Hit>, a: &mut [Anchor], ab: &mut AlignBuf) {
+/// D2Mode::Collect: the base alignment run on copies of the hits and anchors (squeezed already), to record its
+/// ksw2::extd2 calls; nothing else changes.
+pub fn align_skeleton_collect(opt: &Opt, l2b: &L2b, qlen: i32, qseq: &[u8], regs: &[Hit], a: &[Anchor], ab: &mut AlignBuf) {
+    if ab.d2.mode != D2Mode::Collect || regs.is_empty() {
+        return;
+    }
+    let mut r: Vec<Hit> = regs.to_vec();
+    for h in r.iter_mut() {
+        h.p = None; // not aligned yet
+    }
+    let mut a = a.to_vec(); // long reads flag anchors in align1
+    align_skeleton_sq(opt, l2b, qlen, qseq, &mut r, &mut a, ab);
+}
+
+/// mb_align_skeleton on hits whose anchors squeeze_a has packed already (hit.rs map_sai_pre): every hit aligned;
+/// split parts and inversions inserted after their hit.
+pub fn align_skeleton_sq(opt: &Opt, l2b: &L2b, qlen: i32, qseq: &[u8], regs: &mut Vec<Hit>, a: &mut [Anchor], ab: &mut AlignBuf) {
     let mt = 0i32;
     let mut q0 = std::mem::take(&mut ab.qseq);
     q0.clear();
     q0.extend_from_slice(&qseq[..qlen as usize]);
     let mut q1: Vec<u8> = q0.iter().rev().map(|&c| if c < 4 { 3 - c } else { 4 }).collect();
     let mut qseq0 = [q0, std::mem::take(&mut q1)];
-    crate::hit::squeeze_a(regs, a);
     let mut i = 0usize;
     while i < regs.len() {
         let mut r2 = Hit::default();
@@ -1200,6 +1346,9 @@ pub fn align_skeleton(opt: &Opt, l2b: &L2b, qlen: i32, qseq: &[u8], regs: &mut V
     }
     let [q0, _] = qseq0;
     ab.qseq = q0;
+    if ab.d2.mode == D2Mode::Collect {
+        return;
+    }
     filter_hits(opt, regs);
     if !opt.is_sr(qlen) {
         update_dp_max(qlen, regs, 0.9, opt.a, opt.b);

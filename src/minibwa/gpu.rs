@@ -1,4 +1,10 @@
-//! Mate rescue's local Smith-Waterman (ksw2::ll_u8_core) on the Mac's GPU, with Metal: SAMTOOLS_RS_ACCEL=gpu. The
+//! minibwa on the Mac's GPU, with Metal (SAMTOOLS_RS_ACCEL=gpu: both below; gpu-rescue or gpu-extd2: one of them).
+//!
+//! The seed extension (ksw2::extd2, D2Gpu): extd2.metal gives its answers byte for byte, CIGAR included. The mapping
+//! records each batch's calls in a first pass (align.rs D2Mode, mapmain.rs d2_start), the GPU computes them as one job
+//! while the next batch's first pass runs, and a second pass finishes the reads with the answers (docs/GENACGT.md).
+//!
+//! Mate rescue's local Smith-Waterman (ksw2::ll_u8_core) on the Mac's GPU: SAMTOOLS_RS_ACCEL=gpu-rescue. The
 //! kernel, rescue.metal, gives ll_u8_core's score, te, qe, score2 and te2 byte for byte: it keeps the striped
 //! layout's two quirks (E opens from H before the lazy F; the padded query positions enter each row's maximum).
 //!
@@ -78,10 +84,42 @@ impl Fill {
     }
 }
 
-/// SAMTOOLS_RS_ACCEL names gpu. Not `all`: the GPU costs a batch more in memory, which a Mac short of memory pays
-/// for in time. The minibwa binary reads the variable itself (src/accel.rs is the samtools binary's).
+/// SAMTOOLS_RS_ACCEL names gpu (both), gpu-rescue or gpu-extd2. Not `all`: the GPU costs a batch or two more in
+/// memory, which a Mac short of memory pays for in time.
+fn accel_named(names: &[&str]) -> bool {
+    std::env::var("SAMTOOLS_RS_ACCEL").is_ok_and(|v| v.split(',').any(|n| names.iter().any(|m| n.trim().eq_ignore_ascii_case(m))))
+}
+
+/// Mate rescue on the GPU: SAMTOOLS_RS_ACCEL names gpu or gpu-rescue.
 pub fn wanted() -> bool {
-    std::env::var("SAMTOOLS_RS_ACCEL").is_ok_and(|v| v.split(',').any(|n| n.trim().eq_ignore_ascii_case("gpu")))
+    accel_named(&["gpu", "gpu-rescue"])
+}
+
+/// The extension DP (ksw2::extd2) on the GPU: SAMTOOLS_RS_ACCEL names gpu or gpu-extd2.
+pub fn wanted_extd2() -> bool {
+    accel_named(&["gpu", "gpu-extd2"])
+}
+
+/// The extension DP's limits in extd2.metal: other calls, and answers of more CIGAR operations, stay on the CPU.
+pub const D2_QLEN_MAX: i32 = 192;
+pub const D2_TLEN_MAX: i32 = 256;
+pub const D2_CIGAR_MAX: usize = 32;
+/// Per answer: max, zdropped, max_q, max_t, mqe, mqe_t, mte, mte_q, score, reach_end, n_cigar (-1: too many), cigar.
+pub const D2_OUT_N: usize = 11 + D2_CIGAR_MAX;
+
+/// One ksw2::extd2 call; must match struct Task in extd2.metal. The sequences are at q_off and t_off in the job's
+/// bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct D2Task {
+    pub q_off: u32,
+    pub t_off: u32,
+    pub qlen: u16,
+    pub tlen: u16,
+    pub w: i16,
+    pub zdrop: i16,
+    pub end_bonus: i16,
+    pub flag: u16,
 }
 
 #[cfg(target_os = "macos")]
@@ -256,6 +294,120 @@ mod imp {
         }
     }
 
+    const D2_SRC: &str = include_str!("extd2.metal");
+    const D2_SEG: usize = 16; // lanes per call: two calls per SIMD-group
+    const D2_GROUPS: usize = 640; // threadgroups of one SIMD-group, each with two calls at a time
+    const D2_ROWS_MAX: usize = (super::D2_QLEN_MAX + super::D2_TLEN_MAX - 1) as usize;
+    const D2_SLOT: usize = (D2_ROWS_MAX * 208 + 4 * D2_ROWS_MAX).div_ceil(128) * 128; // direction bytes and row offsets
+
+    /// The extension DP on the GPU (extd2.metal): one job a batch, as smaller jobs use the GPU poorly.
+    pub struct D2Gpu {
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        scratch: Buf, // the direction bytes: the queue runs the jobs one after the other, and Metal orders their writes
+        params: [i32; 14], // struct Params
+    }
+
+    /// A batch's calls on the GPU.
+    pub struct D2Job {
+        cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        out: Buf,
+        n: usize,
+        _keep: [Buf; 4],
+    }
+
+    impl D2Gpu {
+        /// The device and the kernel for ksw2::extd2 with this scoring (q, e, q2, e2 as align_pair passes them);
+        /// None without a Metal device, or for scoring with which ksw2::extd2 returns at once.
+        pub fn new(mat: &[i8; 25], q: i32, e: i32, q2: i32, e2: i32) -> Option<D2Gpu> {
+            let (mut q, mut e, mut q2, mut e2) = (q, e, q2, e2);
+            if q2 + e2 < q + e {
+                std::mem::swap(&mut q, &mut q2);
+                std::mem::swap(&mut e, &mut e2);
+            }
+            let max_sc = *mat.iter().max()? as i32;
+            let min_sc = *mat.iter().min()? as i32;
+            if -min_sc > 2 * (q + e) {
+                return None;
+            }
+            let mut long_thres = if e != e2 { (q2 - q) / (e - e2) - 1 } else { 0 };
+            if q2 + e2 + long_thres * e2 > q + e + long_thres * e {
+                long_thres += 1;
+            }
+            let long_diff = long_thres * (e - e2) - (q2 - q) - e2;
+            let sc_n = if mat[24] == 0 { -e2 } else { mat[24] as i32 };
+            let params = [q, e, q2, e2, mat[0] as i32, mat[1] as i32, sc_n, max_sc, 5, long_thres, long_diff, 0, D2_SLOT as i32, 0];
+            let device = MTLCreateSystemDefaultDevice()?;
+            let src = NSString::from_str(&format!("#define SEG {D2_SEG}\n#define NSG 1\n#define T16_MAX {}\n{}", super::D2_TLEN_MAX, D2_SRC));
+            let lib = device.newLibraryWithSource_options_error(&src, None).ok()?;
+            let func = lib.newFunctionWithName(&NSString::from_str("extd2"))?;
+            let pipeline = device.newComputePipelineStateWithFunction_error(&func).ok()?;
+            let queue = device.newCommandQueue()?;
+            let scratch = device.newBufferWithLength_options(D2_GROUPS * (32 / D2_SEG) * D2_SLOT, MTLResourceOptions::StorageModePrivate)?;
+            Some(D2Gpu { device, queue, pipeline, scratch, params })
+        }
+
+        /// Starts the GPU on tasks (with their bytes, seq): None if it cannot.
+        pub fn submit(&self, tasks: &[super::D2Task], seq: &[u8]) -> Option<D2Job> {
+            let n = tasks.len();
+            if n == 0 || n > i32::MAX as usize / super::D2_OUT_N || seq.len() > u32::MAX as usize {
+                return None;
+            }
+            let d = &*self.device;
+            // by flag, then target and query length, all descending: calls of a SIMD-group take the same branches
+            let mut ord: Vec<u32> = (0..n as u32).collect();
+            ord.sort_by(|&a, &b| {
+                let (x, y) = (&tasks[a as usize], &tasks[b as usize]);
+                (y.flag, y.tlen, y.qlen).cmp(&(x.flag, x.tlen, x.qlen))
+            });
+            // SAFETY: each pointer is readable for its length; Metal copies the bytes before returning.
+            let (tbuf, sbuf, obuf) = unsafe {
+                (
+                    d.newBufferWithBytes_length_options(NonNull::new(tasks.as_ptr() as *mut c_void)?, n * std::mem::size_of::<super::D2Task>(), shared())?,
+                    d.newBufferWithBytes_length_options(NonNull::new(seq.as_ptr() as *mut c_void)?, seq.len().max(1), shared())?,
+                    d.newBufferWithBytes_length_options(NonNull::new(ord.as_ptr() as *mut c_void)?, n * 4, shared())?,
+                )
+            };
+            let out = d.newBufferWithLength_options(n * super::D2_OUT_N * 4, shared())?;
+            let counter = d.newBufferWithLength_options(16, shared())?;
+            // SAFETY: the buffer holds 16 bytes, and the GPU has not seen it yet.
+            unsafe { *(counter.contents().as_ptr() as *mut u32) = 0 };
+            let mut params = self.params;
+            params[11] = n as i32;
+            let groups = n.div_ceil(32 / D2_SEG).min(D2_GROUPS);
+            let cmd = self.queue.commandBuffer()?;
+            let enc = cmd.computeCommandEncoder()?;
+            enc.setComputePipelineState(&self.pipeline);
+            // SAFETY: the buffers match the kernel's arguments, and the D2Job keeps them until the GPU is done.
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(&sbuf), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(&tbuf), 0, 1);
+                enc.setBytes_length_atIndex(NonNull::new(params.as_ptr() as *mut c_void).unwrap(), 56, 2);
+                enc.setBuffer_offset_atIndex(Some(&out), 0, 3);
+                enc.setBuffer_offset_atIndex(Some(&self.scratch), 0, 4);
+                enc.setBuffer_offset_atIndex(Some(&counter), 0, 5);
+                enc.setBuffer_offset_atIndex(Some(&obuf), 0, 6);
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: groups, height: 1, depth: 1 }, MTLSize { width: 32, height: 1, depth: 1 });
+            enc.endEncoding();
+            cmd.commit();
+            Some(D2Job { cmd, out, n, _keep: [tbuf, sbuf, obuf, counter] })
+        }
+    }
+
+    impl D2Job {
+        /// Waits for the job: D2_OUT_N int32 per task, in the tasks' order, or None if the GPU failed.
+        pub fn wait(&self) -> Option<&[i32]> {
+            self.cmd.waitUntilCompleted();
+            if self.cmd.error().is_some() {
+                return None;
+            }
+            // SAFETY: the kernel wrote n answers, and the GPU is done with the buffer.
+            Some(unsafe { std::slice::from_raw_parts(self.out.contents().as_ptr() as *const i32, self.n * super::D2_OUT_N) })
+        }
+    }
+
     impl Arena {
         /// The answers of the last batch run, in the tasks' order: score, te, qe, score2, te2.
         pub fn results(&self) -> &[[i32; 5]] {
@@ -303,9 +455,27 @@ mod imp {
             (Arena, false)
         }
     }
+
+    pub struct D2Gpu;
+    pub struct D2Job;
+
+    impl D2Gpu {
+        pub fn new(_mat: &[i8; 25], _q: i32, _e: i32, _q2: i32, _e2: i32) -> Option<D2Gpu> {
+            None
+        }
+        pub fn submit(&self, _tasks: &[super::D2Task], _seq: &[u8]) -> Option<D2Job> {
+            None
+        }
+    }
+
+    impl D2Job {
+        pub fn wait(&self) -> Option<&[i32]> {
+            None
+        }
+    }
 }
 
-pub use imp::{Arena, Gpu, Job};
+pub use imp::{Arena, D2Gpu, D2Job, Gpu, Job};
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
@@ -349,6 +519,98 @@ mod tests {
             }
         }
         (q, t, (10 + rng(s) % 30) as u16)
+    }
+
+    /// An extension call as align1 makes them: a query of 1..=D2_QLEN_MAX bases and a target holding a mutated copy
+    /// of it (mismatches, indels, sometimes a stretch of junk that Z-drop cuts), at the sites' flags and options.
+    fn ext_call(s: &mut u64) -> (Vec<u8>, Vec<u8>, i32, i32, i32, i32) {
+        let edge = [1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 150, 191, 192];
+        let ql = if rng(s) % 4 == 0 { edge[(rng(s) % edge.len() as u64) as usize] } else { 1 + (rng(s) % D2_QLEN_MAX as u64) as usize };
+        let base = |s: &mut u64| if rng(s) % 80 == 0 { 4 } else { (rng(s) % 4) as u8 };
+        let q: Vec<u8> = if rng(s) % 4 == 0 {
+            let unit: Vec<u8> = (0..1 + rng(s) % 5).map(|_| (rng(s) % 4) as u8).collect();
+            (0..ql).map(|i| if rng(s) % 30 == 0 { base(s) } else { unit[i % unit.len()] }).collect()
+        } else {
+            (0..ql).map(|_| base(s)).collect()
+        };
+        let rate = 3 + rng(s) % 40;
+        let mut t = Vec::new();
+        for (i, &c) in q.iter().enumerate() {
+            if rng(s) % 23 == 0 && i > ql / 3 && rng(s) % 4 == 0 {
+                t.extend((0..ql - i).map(|_| base(s))); // junk to the end
+                break;
+            }
+            match rng(s) % (rate * 4) {
+                0 => continue,
+                1 => t.extend((0..1 + rng(s) % 8).map(|_| base(s))),
+                2 | 3 => t.push(base(s)),
+                _ => t.push(c),
+            }
+        }
+        let (flag, eb) = match rng(s) % 4 {
+            0 => (ksw2::EZ_EXTZ_ONLY | ksw2::EZ_RIGHT | ksw2::EZ_REV_CIGAR, 10),
+            1 => (ksw2::EZ_EXTZ_ONLY, 10),
+            2 => (ksw2::EZ_APPROX_MAX, -1),
+            _ => (0, -1),
+        };
+        if flag & ksw2::EZ_EXTZ_ONLY != 0 {
+            t.extend((0..rng(s) % (ql as u64 + 40)).map(|_| base(s))); // extensions look past the read's end
+        }
+        t.truncate(D2_TLEN_MAX as usize);
+        if t.is_empty() {
+            t.push(base(s));
+        }
+        let w = [-1, 4, 8, 13, 41, 81, 111, 161][(rng(s) % 8) as usize];
+        let zdrop = [160, 172, 400][(rng(s) % 3) as usize];
+        (q, t, w, zdrop, eb, flag)
+    }
+
+    /// Random extension calls: the GPU gives ksw2::extd2's answers, every field and the CIGAR, with minibwa's default
+    /// scoring.
+    #[test]
+    fn gpu_matches_extd2() {
+        let mut s = 0xd2d2_u64;
+        let mut mat = [0i8; 25];
+        ksw2::gen_nt4_mat(&mut mat, 2, 8, 0, 1, 0);
+        let (q, e, q2, e2) = (12i8, 2i8, 23i8, 1i8);
+        let Some(gpu) = D2Gpu::new(&mat, q as i32, e as i32, q2 as i32, e2 as i32) else {
+            eprintln!("no Metal device: the GPU test does nothing");
+            return;
+        };
+        let (mut kb, mut ez) = (ksw2::KswBuf::default(), ksw2::Ez::default());
+        let mut seen = [0usize; 4]; // Z-dropped, reached the end, gapped CIGAR, CIGAR too long
+        for n in [1, 700, 6000] {
+            let calls: Vec<_> = (0..n).map(|_| ext_call(&mut s)).collect();
+            let mut tasks = Vec::new();
+            let mut seq = Vec::new();
+            for (qs, ts, w, zdrop, eb, flag) in &calls {
+                let off = seq.len() as u32;
+                tasks.push(D2Task { q_off: off, t_off: off + qs.len() as u32, qlen: qs.len() as u16, tlen: ts.len() as u16, w: *w as i16, zdrop: *zdrop as i16, end_bonus: *eb as i16, flag: *flag as u16 });
+                seq.extend_from_slice(qs);
+                seq.extend_from_slice(ts);
+            }
+            let job = gpu.submit(&tasks, &seq).expect("submit");
+            let out = job.wait().expect("the GPU failed");
+            for (k, (qs, ts, w, zdrop, eb, flag)) in calls.iter().enumerate() {
+                ksw2::extd2(&mut kb, qs.len() as i32, qs, ts.len() as i32, ts, 5, &mat, q, e, q2, e2, *w, *zdrop, *eb, *flag, &mut ez);
+                let o = &out[k * D2_OUT_N..(k + 1) * D2_OUT_N];
+                let cpu = [ez.max as i32, ez.zdropped as i32, ez.max_q, ez.max_t, ez.mqe, ez.mqe_t, ez.mte, ez.mte_q, ez.score, ez.reach_end as i32];
+                let what = || format!("call {k} of {n}: qlen {}, tlen {}, w {w}, zdrop {zdrop}, flag {flag:#x}", qs.len(), ts.len());
+                assert_eq!(&o[..10], &cpu[..], "{}", what());
+                seen[0] += ez.zdropped as usize;
+                seen[1] += ez.reach_end as usize;
+                seen[2] += ez.cigar.iter().any(|&c| c & 0xf != 0) as usize;
+                seen[3] += (o[10] < 0) as usize;
+                if o[10] >= 0 {
+                    let cg: Vec<u32> = o[11..11 + o[10] as usize].iter().map(|&c| c as u32).collect();
+                    assert_eq!(cg, ez.cigar, "{}", what());
+                } else {
+                    assert!(ez.cigar.len() > D2_CIGAR_MAX, "{}", what());
+                }
+            }
+        }
+        eprintln!("Z-dropped {}, reached the end {}, gapped CIGARs {}, CIGARs too long {}", seen[0], seen[1], seen[2], seen[3]);
+        assert!(seen[0] > 100 && seen[1] > 100 && seen[2] > 100, "the calls should cover Z-drop, the end and gaps: {seen:?}");
     }
 
     /// Random rescue calls, in batches through one arena that has to grow: the GPU gives ksw2::ll_u8_core's score,
