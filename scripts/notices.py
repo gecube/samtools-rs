@@ -14,7 +14,7 @@ import sys
 PORTED = {
     "htslib 1.25": ("htslib-1.25", [
         "sam.c", "hts.c", "bgzf.c", "hfile.c", "faidx.c", "header.c", "hts_expr.c", "textutils.c", "kstring.c",
-        "htslib/khash.h", "htslib/ksort.h", "vcf.c", "vcfutils.c", "tbx.c", "synced_bcf_reader.c", "regidx.c",
+        "htslib/khash.h", "htslib/ksort.h", "vcf.c", "vcfutils.c", "tbx.c", "synced_bcf_reader.c", "bcf_sr_sort.c", "regidx.c",
         "realn.c", "probaln.c", "errmod.c", "kfunc.c", "cram/cram_io.c", "cram/cram_decode.c", "cram/cram_codecs.c",
         "cram/cram_index.c", "cram/open_trace_file.c"]),
     "htscodecs (bundled with htslib 1.25)": ("htslib-1.25/htscodecs/htscodecs", [
@@ -28,7 +28,8 @@ PORTED = {
     "bcftools 1.25": ("bcftools-1.25", [
         "vcfview.c", "vcfquery.c", "convert.c", "vcfindex.c", "vcfsort.c", "vcfconcat.c", "vcffilter.c", "filter.c",
         "version.c", "mpileup.c", "bam2bcf.c", "bam2bcf.h", "bam2bcf_indel.c", "bam_sample.c", "str_finder.c",
-        "vcfcall.c", "mcall.c", "call.h", "gvcf.c", "ploidy.c", "vcmp.c", "regidx.c"]),
+        "vcfcall.c", "mcall.c", "call.h", "gvcf.c", "ploidy.c", "vcmp.c", "regidx.c", "consensus.c", "smpl_ilist.c",
+        "rbuf.h", "bcftools.h"]),
 }
 
 

@@ -54,6 +54,7 @@ bytes the contract compares is ported from the C.
 | `cram/tok3.rs` | htscodecs tokenise_name3.c `tok3_decode_names`, `decode_name` |
 | `cram/bz2.rs`, `cram/md5.rs` | bzip2 blocks through the platform libbz2 (`BZ2_bzBuffToBuffDecompress`); MD5 for the slice reference checksums |
 | `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfsort.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
+| `vcf/consensus.rs` | bcftools consensus.c, all of it: `main_consensus` (options, usage), `init_data`, `init_region`, `next_vcf_line`, `unread_vcf_line`, `flush_fa_buffer`, `apply_absent`, `freeze_ref`, `mark_del`/`mark_ins`/`mark_snv`, `iupac_init`/`iupac_add_gt`/`iupac_set_allele`, `apply_variant`, `mask_region`, `consensus`, `init_chain`, `push_chain_gap`, `print_chain`; bcftools.h `iupac2bitmask`, `bitmask2iupac`; smpl_ilist.c `smpl_ilist_init`; regidx.c `regidx_init` (the parser its file name picks), `regidx_parse_bed`, `regidx_parse_vcf`, `regitr_overlap` (over regidx.rs); synced_bcf_reader.c with one reader and require_index: `bcf_sr_add_reader`'s checks in their order, `bcf_sr_set_regions` after the reader, `_readers_next_region`, `_reader_seek`, `reader_fill_buffer` (a position at a time, the regions overlap), `bcf_sr_next_line`, `bcf_sr_strerror`; vcf.c `bcf_set_variant_type` (with its length), `bcf_set_variant_types`, `bcf_get_variant_type`, `bcf_has_variant_types` (the types kept in the record), `bcf_update_alleles_str`; bcftools rbuf.h (`rbuf_append`, `rbuf_shift`); bcf_sr_sort.c `bcf_sr_sort_next` for one reader |
 | `minibwa/main.rs` | minibwa r429 (lh3/minibwa 18bd00a) main.c: `main`, `usage`, `version` |
 | `minibwa/mapmain.rs` | map-main.c `main_map` (both option passes), `mb_map_file`, `worker_pipeline` (batches and fragments, "/1" "/2" trimming, sub-batches, per-batch insert sizes, output loop), `worker_for_se_batch` (with apple-speed's sub-batch SA lookup), `worker_for_pe`, `mb_insert_hdr`, `set_ins_size`, `yes_or_no`, `usage_map`; map-algo.c `mb_idx_load`; kthread.c `kt_for`/`kt_pipeline` as threads and channels |
 | `minibwa/index.rs` | index.c `main_index`, `mb_bwt_libsais`, `sa_to_bwt` |
@@ -429,6 +430,45 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   indexed file that is the C's set of reads in the C's order: every read overlapping an interval lies in that
   interval's chunks, and the C's skipping of chunks for intervals already passed only saves reading. On CRAM each
   reference's intervals are read as one range, from the first start to the last end, with the same test.
+
+### bcftools consensus
+
+- Every option of consensus.c is ported (`-c`, `-a`, `-e`/`-i`, `-f`, `-H` in all its forms, `-I`, `--mark-del`,
+  `--mark-ins`, `--mark-snv`, `-m` and `--mask-with`, `-M`, `-o`, `-p`, `--regions-overlap`, `-s`, `-S`, `-v`); none
+  is refused. `-i`/`-e` take filter.rs's expressions, the subset view and filter take, with its messages (an undefined
+  tag reads "No such tag in the header" where filter.c names itself and a line number).
+- The FASTA is read a line at a time as bgzf_getline reads it (plain, gzip or BGZF, a file or `-`; with no `-f` and
+  stdin not a terminal, stdin), and every line goes through consensus.c's own buffer, its flushes (60 bases a line, only
+  up to the last frozen position until the sequence ends) and its frozen position, so the output, where it stops on an
+  error and what it has written by then are the C's. Every sequence of the reference is written, the ones without
+  records too, under its whole header line (and `-p`); a header `>chr:from-to` (samtools faidx) makes the region the
+  one VCF query.
+- The buffer is kept as the C's kstring keeps it: a deletion, a flush or an insertion moves bases and leaves the old
+  ones past the end, and "The fasta sequence does not match the REF allele" prints the buffer as a C string, up to the
+  first NUL, so those old bases show (`REF .fa : [A]...TCG`). Bytes the C never wrote (memory realloc gave it) read here
+  as NUL; there the C prints whatever the allocator left, so after an insertion in the same line the C's message can
+  end in other bytes.
+- The VCF is opened as bcf_sr_add_reader opens it with require_index: the open error, then the missing EOF block's
+  warning, then for VCF "not compressed with bgzip" and the tabix/CSI index (looked up before the header is read), for
+  BCF the header and then the CSI; `-v 4` prints hts_idx_check_local's lines at each lookup, as htslib does (twice for
+  VCF: tbx_index_load2 and vcf_hdr_read). Each FASTA sequence sets its region (bcf_sr_set_regions after the reader);
+  the records come from the sequence's first chunk of the index read on to the sequence's end or the region's, which
+  on a sorted file are the records htslib's iterator gives, filtered by `--regions-overlap` as the synced reader
+  filters them, and handed on a position at a time, so a VCF that cannot be read or parsed stops where the C stops
+  (`Error: VCF parse error`, `Error: no BGZF EOF marker; file may be truncated` once the records end).
+- htslib keeps a record's variant types in its bcf1_t (d.var, var_type) and works them out once per record read
+  into the object; consensus.c reads them after it may have rewritten the alleles (IUPAC codes), and a TYPE expression
+  in `-i`/`-e` works them out before that, so the C then uses the types of the alleles as read. For a symbolic ALT or a
+  breakend bcf_set_variant_type sets no length and the object keeps the one an earlier record left there, which decides
+  whether an `<INS...>` on the last base of the variant before it is skipped as an overlap or refused. The port keeps
+  the same state in objects (`Obj`) that move as the C's pointers move: the synced reader's buffer (8 more at a time,
+  bcf_sr_sort_next's rotation for one reader, a record read into the slot after the buffered ones) and consensus.c's
+  ring of 100 (`unread_vcf_line` swaps the record's object with the ring's next one, made on first use).
+- Where the C reads memory it never set the port picks: a length in an object the C has just allocated (malloc's
+  bytes) is 0 here; a sample named twice in `-s` makes smpl_ilist_init count it twice and read past its list (the port
+  counts it twice for the Note line and uses the samples found); a BED line with two columns makes regidx_parse_bed
+  read past the string (a parse error here). A FASTA line with a NUL is cut there (kputs) but counts whole, as in the
+  C.
 
 ### minibwa (slice 7)
 

@@ -35,10 +35,11 @@ pub fn main(args: Vec<String>) -> i32 {
         "call" => super::call::main_call(&args),
         "mpileup" => super::mpileup::main_mpileup(&args),
         "mpileup-call" => super::fuse::main_mpileup_call(&args),
+        "consensus" => super::consensus::main_consensus(&args),
         "--version" => {
             println!(
                 "bcftools 1.25 (samtools-rs {})\nA Rust port of bcftools 1.25's command-line interface (view, query, index, \
-                 sort, concat, filter, convert --gvcf2vcf, mpileup, call; mpileup-call is the port's own), its output checked against bcftools 1.25 \
+                 sort, concat, filter, convert --gvcf2vcf, mpileup, call, consensus; mpileup-call is the port's own), its output checked against bcftools 1.25 \
                  (https://github.com/gecube/hts-conformance).\nNo htslib inside.\nLicense: MIT \
                  (https://github.com/gecube/samtools-rs).",
                 env!("CARGO_PKG_VERSION")
@@ -333,7 +334,7 @@ pub struct Source {
 
 /// The span bcf_sr checks against regions or targets for an overlap mode (0 POS, 1 record, 2 variant:
 /// _set_variant_boundaries, the record without the bases every ALT shares with REF at its start).
-fn overlap_span(rec: &mut Record, mode: u8) -> (i64, i64) {
+pub fn overlap_span(rec: &mut Record, mode: u8) -> (i64, i64) {
     match mode {
         0 => (rec.pos, rec.pos),
         1 => (rec.pos, rec.pos + rec.rlen - 1),

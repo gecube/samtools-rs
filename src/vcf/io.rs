@@ -173,16 +173,22 @@ fn trim_cr(l: &mut Vec<u8>) {
 impl Reader {
     /// Opens a file ("-" = stdin) and reads the header, as hts_open + bcf_hdr_read do.
     pub fn open(name: &str) -> Result<Reader, (Option<Reader>, OpenErr)> {
-        Self::open_with(name, false)
+        Self::open_with(name, false, false)
     }
 
     /// As `open`, for the synced reader (bcf_sr_add_reader): a BGZF file is checked for its EOF block first, and one
     /// without it is reported and remembered (`no_eof`), for the error at the end.
     pub fn open_sr(name: &str) -> Result<Reader, (Option<Reader>, OpenErr)> {
-        Self::open_with(name, true)
+        Self::open_with(name, true, false)
     }
 
-    fn open_with(name: &str, sr: bool) -> Result<Reader, (Option<Reader>, OpenErr)> {
+    /// As `open_sr`, for a caller that has printed the missing EOF block's warning itself (consensus, whose index
+    /// lookup comes between that warning and the header).
+    pub fn open_sr_warned(name: &str) -> Result<Reader, (Option<Reader>, OpenErr)> {
+        Self::open_with(name, true, true)
+    }
+
+    fn open_with(name: &str, sr: bool, warned: bool) -> Result<Reader, (Option<Reader>, OpenErr)> {
         let mut src = open_src(name).map_err(|e| (None, OpenErr::Io(e)))?;
         if name != "-" {
             if let Ok(md) = std::fs::metadata(name) {
@@ -246,7 +252,9 @@ impl Reader {
             bg.no_eof_block = e == Ok(0);
             if e == Ok(0) {
                 r.no_eof = true;
-                warn(&format!("[W::bcf_sr_add_hreader] No BGZF EOF marker; file '{}' may be truncated", name));
+                if !warned {
+                    warn(&format!("[W::bcf_sr_add_hreader] No BGZF EOF marker; file '{}' may be truncated", name));
+                }
             }
         }
         let peek = r.peek(5).to_vec();
