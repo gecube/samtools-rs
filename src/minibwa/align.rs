@@ -75,6 +75,7 @@ pub struct D2Ctx {
     pub n_gpu: u64,
     pub n_cpu: u64,
     pub n_miss: u64,
+    pub n_left: u64,
 }
 
 /// align_pair's ksw2::extd2 call through d2 (D2Mode): true if ez holds the answer, false if the CPU is to compute it.
@@ -129,7 +130,11 @@ fn d2_hook(d2: &mut D2Ctx, qseq: &[u8], tseq: &[u8], mat: &[i8; 25], gap: [i8; 4
     // SAFETY: the job wrote D2_OUT_N int32 for each of its n_task calls.
     let o = unsafe { std::slice::from_raw_parts(b.out.add(k * D2_OUT_N), D2_OUT_N) };
     if o[10] < 0 {
-        d2.n_cpu += 1; // the CIGAR did not fit
+        if o[10] == crate::gpu::D2_LEFT {
+            d2.n_left += 1; // the GPU did not get to it
+        } else {
+            d2.n_cpu += 1; // the CIGAR did not fit
+        }
         return false;
     }
     ez.reset();

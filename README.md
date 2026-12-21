@@ -32,7 +32,8 @@ through the port's own reader (batches of blocks inflated with libdeflate on the
 `-@`) instead of noodles' multithreaded one; the output is the same either way. `SAMTOOLS_RS_ACCEL=gpu` (not part of
 `all`) puts minibwa's mate rescue and its seed extension (`ksw_extd2`) on the Mac's GPU, `gpu-rescue` or `gpu-extd2`
 one of them, for 0.7 to 3 GB more memory (docs/GENACGT.md: mate rescue gains on the whole genome, the seed
-extension so far only on small indexes); the SAM is the same. On
+extension on M5-class Macs; since 0.2.3 a GPU too slow for the seed extension hands it back to the CPU after a few
+batches); the SAM is the same. On
 GenACGT's gVCF arguments (a synthetic 30x genome, 5 Mb, Apple M4 Pro) that is 1.9 s against bcftools' 5.3 s (2.2 s
 against 7.8 s CPU).
 

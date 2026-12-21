@@ -132,6 +132,62 @@ struct Accel<'a> {
     // the most bytes and tasks a batch has wanted, which the arenas make room for
     want_seq: usize,
     want_task: usize,
+    n_batch: u64,
+    judge: D2Judge,
+}
+
+/// With a slow GPU the threads compute much of each extension job themselves (the chunks it did not reach, D2Gpu),
+/// or wait for the chunks already on it, and the two passes then cost more than they save. Each batch is scored by
+/// the share of its calls' work the GPU did, times the share of the batch's time the threads did not spend waiting
+/// for it (from the end of the batch before; a batch after one mapped on the CPU counts its work share alone). The
+/// work share alone missed a slow GPU that finishes most of each job while the threads wait (an M4 Pro held to 40
+/// threadgroups: 0.73 of the work, the threads waiting a third of the time, 43% slower than the CPU). With mate
+/// rescue on the GPU too the job is sent whole (d2_submit), so its work share is 1 and the wait decides. Below
+/// SAMTOOLS_RS_GPU_MIN_SHARE (0.7), on average over three batches or more, the next batches map on the CPU as
+/// without the GPU, and the GPU is tried again after 16 of them (then 32, up to 256). The first two batches after a
+/// start or a pause do not count.
+struct D2Judge {
+    share: f64,
+    n: u32,
+    off_until: u64,
+    backoff: u64,
+    min_share: f64,
+    last: Option<(u64, std::time::Instant)>, // the batch judged last, and when its wait ended
+}
+
+impl D2Judge {
+    fn new() -> D2Judge {
+        let min_share = std::env::var("SAMTOOLS_RS_GPU_MIN_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.7);
+        D2Judge { share: 0.0, n: 0, off_until: 0, backoff: 16, min_share, last: None }
+    }
+
+    fn use_gpu(&self, bid: u64) -> bool {
+        bid >= self.off_until
+    }
+
+    /// `share`: the GPU's share of the batch's calls' work; `wait`: how long the threads waited for it, ending now.
+    fn judge(&mut self, bid: u64, share: f64, wait: f64) {
+        let now = std::time::Instant::now();
+        let prev = self.last.replace((bid, now));
+        if bid < self.off_until + 2 {
+            return; // mapped before the last decision, or one of the first two after it
+        }
+        let busy = match prev {
+            Some((b, t)) if b + 1 == bid => {
+                let period = now.duration_since(t).as_secs_f64();
+                if period > 0.0 { 1.0 - (wait / period).min(1.0) } else { 1.0 }
+            }
+            _ => 1.0,
+        };
+        let share = share * busy;
+        self.share = if self.n == 0 { share } else { 0.75 * self.share + 0.25 * share };
+        self.n += 1;
+        if self.n >= 3 && self.share < self.min_share {
+            self.off_until = bid + 1 + self.backoff;
+            self.backoff = (self.backoff * 2).min(256);
+            self.n = 0;
+        }
+    }
 }
 
 /// A batch left for map_finish: its extension DP on the GPU (mapping and pairing still to do), or its mate rescue.
@@ -148,6 +204,7 @@ struct D2Pending {
     base: Vec<usize>, // per thread, its first call in tasks
     job: Option<D2Job>,
     submitted: bool,
+    bid: u64,
 }
 
 /// A batch's mate rescue on the GPU: its calls being aligned (or, Err, left to the CPU), and pairing still to do.
@@ -255,7 +312,7 @@ fn map_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], p: Pendi
             let mut p = Some(Pending::Map(d));
             d2_submit(&mut p, acc.as_deref()); // if it was not started yet
             let Some(Pending::Map(d)) = p else { unreachable!() };
-            d2_finish(opt, idx, s, bufs, d);
+            d2_finish(opt, idx, s, bufs, d, acc.as_deref_mut().map(|a| &mut a.judge));
             if let Some(Pending::Rescue(r)) = pair_start(opt, idx, s, bufs, acc.as_deref_mut()) {
                 rescue_finish(opt, idx, s, bufs, r, acc);
             }
@@ -335,12 +392,24 @@ fn seed_sb(opt: &Opt, idx: &Idx, s: &Step, i: usize, b: &mut WorkBuf, ids: &mut 
 /// worker_pipeline step 1: the batch mapped and paired. With the extension DP on the GPU, the batch is mapped up to
 /// the base alignment and its calls sent to the GPU, and map_finish does the rest; with mate rescue on the GPU,
 /// pairing waits for map_finish.
-fn map_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: Option<&mut Accel>) -> Option<Pending> {
+fn map_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut acc: Option<&mut Accel>) -> Option<Pending> {
     let n_seq = s.seqs.len();
     s.hits.clear();
     s.hits.resize_with(n_seq, Vec::new);
-    if let Some(d2) = acc.as_ref().and_then(|a| a.d2) {
-        return Some(Pending::Map(d2_start(opt, idx, s, bufs, d2)));
+    if let Some(a) = acc.as_deref_mut() {
+        let bid = a.n_batch;
+        a.n_batch += 1;
+        if let Some(d2) = a.d2 {
+            if d2.usable() && a.judge.use_gpu(bid) {
+                // without mate rescue on the GPU the job starts at once: the GPU works on it while the batch before
+                // finishes, its chunks after that batch's (D2Gpu); with it, after that batch has paired (d2_submit)
+                let early = a.gpu.is_none();
+                return Some(Pending::Map(d2_start(opt, idx, s, bufs, d2, bid, early)));
+            }
+            if let Ok(mut st) = D2_STATS.lock() {
+                st.batches_cpu += 1;
+            }
+        }
     }
     let hits = Slots(s.hits.as_mut_ptr(), n_seq);
     let ss = &*s;
@@ -365,8 +434,8 @@ fn map_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], acc: Opti
 }
 
 /// The collect pass of the extension DP on the GPU: every read mapped up to the base alignment (map_sai_pre), whose
-/// ksw2::extd2 calls each thread records (align.rs D2Mode::Collect); the GPU started on them as one job.
-fn d2_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], gpu: &D2Gpu) -> D2Pending {
+/// ksw2::extd2 calls each thread records (align.rs D2Mode::Collect), for one job of the GPU (D2Gpu).
+fn d2_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], gpu: &D2Gpu, bid: u64, early: bool) -> D2Pending {
     let n_seq = s.seqs.len();
     let mut states: Vec<ReadState> = Vec::new();
     states.resize_with(n_seq, ReadState::default);
@@ -406,8 +475,8 @@ fn d2_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], gpu: &D2Gp
         d.tasks.clear();
         d.seq.clear();
     }
-    let _ = gpu; // the job starts in d2_submit
-    D2Pending { states, tasks, seq, base, job: None, submitted: false }
+    let job = if early { gpu.submit(&tasks, &seq) } else { None }; // else in d2_submit
+    D2Pending { states, tasks, seq, base, job, submitted: early, bid }
 }
 
 /// Starts the GPU on a collected batch's calls (after the batch before it has paired, so that a rescue job of that
@@ -415,7 +484,9 @@ fn d2_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], gpu: &D2Gp
 fn d2_submit(p: &mut Option<Pending>, acc: Option<&Accel>) {
     if let (Some(Pending::Map(d)), Some(gpu)) = (p.as_mut(), acc.and_then(|a| a.d2)) {
         if !d.submitted {
-            d.job = gpu.submit(&d.tasks, &d.seq);
+            // whole: with mate rescue on the GPU, rescue jobs between its chunks made the chunks small (their time
+            // counts in a chunk's), and the GPU took 45% longer on the extension than with one job (8M pairs, M4 Pro)
+            d.job = gpu.submit_whole(&d.tasks, &d.seq);
             d.submitted = true;
         }
     }
@@ -425,15 +496,32 @@ fn d2_submit(p: &mut Option<Pending>, acc: Option<&Accel>) {
 /// the GPU's answers (or computed on the CPU, if it gave none).
 /// SAMTOOLS_RS_GPU_STATS=1: the jobs, the GPU's time on them and the threads' wait for it, one line on stderr at the end
 /// (the GPU is shared: other programs' work on it shows here as a longer wait).
-static D2_STATS: std::sync::Mutex<(f64, f64, u64)> = std::sync::Mutex::new((0.0, 0.0, 0));
+struct D2Stats {
+    wait: f64,
+    gpu: f64,
+    jobs: u64,
+    share: f64,
+    batches_cpu: u64,
+}
 
-fn d2_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut d: D2Pending) {
+static D2_STATS: std::sync::Mutex<D2Stats> = std::sync::Mutex::new(D2Stats { wait: 0.0, gpu: 0.0, jobs: 0, share: 0.0, batches_cpu: 0 });
+
+fn d2_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut d: D2Pending, judge: Option<&mut D2Judge>) {
     let t0 = std::time::Instant::now();
-    let out = d.job.as_ref().and_then(|j| j.wait());
+    let out = d.job.as_mut().and_then(|j| j.wait()).map(|o| (o.as_ptr(), o.len()));
+    let share = match (&d.job, out) {
+        (Some(j), Some(_)) => j.share(),
+        _ => 0.0,
+    };
+    let wait = t0.elapsed().as_secs_f64();
+    if let Some(jd) = judge {
+        jd.judge(d.bid, share, wait);
+    }
     if let Ok(mut st) = D2_STATS.lock() {
-        st.0 += t0.elapsed().as_secs_f64();
-        st.1 += d.job.as_ref().map_or(0.0, |j| j.gpu_secs());
-        st.2 += 1;
+        st.wait += wait;
+        st.gpu += d.job.as_ref().map_or(0.0, |j| j.gpu_secs());
+        st.jobs += 1;
+        st.share += share;
     }
     let batch = D2Batch {
         task: d.tasks.as_ptr(),
@@ -441,7 +529,7 @@ fn d2_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut d: D2
         seq: d.seq.as_ptr(),
         n_seq: d.seq.len(),
         out: match out {
-            Some(o) if o.len() == d.tasks.len() * crate::gpu::D2_OUT_N => o.as_ptr(),
+            Some((o, len)) if len == d.tasks.len() * crate::gpu::D2_OUT_N => o,
             _ => std::ptr::null(),
         },
     };
@@ -783,7 +871,7 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
         (b.mb.al.d2.mat, b.mb.al.d2.gap) = d2_scoring;
     }
     let mut acc = if gpu.is_some() || d2gpu.is_some() {
-        Some(Accel { gpu: gpu.as_ref(), d2: d2gpu.as_ref(), free: Vec::new(), want_seq: 0, want_task: 0 })
+        Some(Accel { gpu: gpu.as_ref(), d2: d2gpu.as_ref(), free: Vec::new(), want_seq: 0, want_task: 0, n_batch: 0, judge: D2Judge::new() })
     } else {
         None
     };
@@ -971,7 +1059,14 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
     });
     if std::env::var_os("SAMTOOLS_RS_GPU_STATS").is_some() {
         if let Ok(st) = D2_STATS.lock() {
-            eprintln!("[gpu] extension DP: {} jobs, the GPU on them {:.2} s, the threads waited {:.2} s", st.2, st.1, st.0);
+            eprintln!(
+                "[gpu] extension DP: {} jobs, the GPU on them {:.2} s, the threads waited {:.2} s, the GPU's share of their work {:.3}; {} batches without the GPU",
+                st.jobs,
+                st.gpu,
+                st.wait,
+                if st.jobs > 0 { st.share / st.jobs as f64 } else { 0.0 },
+                st.batches_cpu
+            );
         }
     }
     0

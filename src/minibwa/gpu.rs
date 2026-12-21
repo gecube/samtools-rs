@@ -1,8 +1,9 @@
 //! minibwa on the Mac's GPU, with Metal (SAMTOOLS_RS_ACCEL=gpu: both below; gpu-rescue or gpu-extd2: one of them).
 //!
 //! The seed extension (ksw2::extd2, D2Gpu): extd2.metal gives its answers byte for byte, CIGAR included. The mapping
-//! records each batch's calls in a first pass (align.rs D2Mode, mapmain.rs d2_start), the GPU computes them as one job
-//! while the next batch's first pass runs, and a second pass finishes the reads with the answers (docs/GENACGT.md).
+//! records each batch's calls in a first pass (align.rs D2Mode, mapmain.rs d2_start), the GPU computes them in chunks
+//! while the next batch's first pass runs, and a second pass finishes the reads with the answers; the calls of the
+//! chunks the GPU has not reached by then are computed on the CPU (D2Gpu, docs/GENACGT.md).
 //!
 //! Mate rescue's local Smith-Waterman (ksw2::ll_u8_core) on the Mac's GPU: SAMTOOLS_RS_ACCEL=gpu-rescue. The
 //! kernel, rescue.metal, gives ll_u8_core's score, te, qe, score2 and te2 byte for byte: it keeps the striped
@@ -106,6 +107,9 @@ pub const D2_TLEN_MAX: i32 = 256;
 pub const D2_CIGAR_MAX: usize = 32;
 /// Per answer: max, zdropped, max_q, max_t, mqe, mqe_t, mte, mte_q, score, reach_end, n_cigar (-1: too many), cigar.
 pub const D2_OUT_N: usize = 11 + D2_CIGAR_MAX;
+/// n_cigar of a call the GPU did not compute (its chunk was not sent before the threads came for the answers):
+/// the CPU computes it.
+pub const D2_LEFT: i32 = -2;
 
 /// One ksw2::extd2 call; must match struct Task in extd2.metal. The sequences are at q_off and t_off in the job's
 /// bytes.
@@ -132,8 +136,10 @@ mod imp {
         MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
         MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
     };
+    use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::ptr::NonNull;
+    use std::sync::{Arc, Condvar, Mutex};
 
     const SRC: &str = include_str!("rescue.metal");
 
@@ -300,21 +306,203 @@ mod imp {
     const D2_ROWS_MAX: usize = (super::D2_QLEN_MAX + super::D2_TLEN_MAX - 1) as usize;
     const D2_SLOT: usize = (D2_ROWS_MAX * 208 + 4 * D2_ROWS_MAX).div_ceil(128) * 128; // direction bytes and row offsets
 
-    /// The extension DP on the GPU (extd2.metal): one job a batch, as smaller jobs use the GPU poorly.
+    /// A Metal object the feeder thread uses with the mapping threads: buffers, pipeline states and command buffers,
+    /// each used under the feed's lock or read only.
+    struct Shared<T>(T);
+    // SAFETY: see above; Metal allows these objects on any thread.
+    unsafe impl<T> Send for Shared<T> {}
+    unsafe impl<T> Sync for Shared<T> {}
+
+    type Cmd = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+    /// Calls in the first chunk, before the GPU's speed is known.
+    const D2_FIRST_CHUNK: usize = 32768;
+    /// After this many failed chunks the GPU is left alone.
+    const D2_FAIL_MAX: u32 = 3;
+
+    /// The extension DP on the GPU (extd2.metal). A batch's job is sorted, the biggest calls first, and sent in chunks
+    /// of about SAMTOOLS_RS_GPU_CHUNK_MS (200) ms of the GPU (a command buffer costs it ~8 ms more), at most two at a time and the oldest job's first; a feeder
+    /// thread waits for each and sends the next. D2Job::wait closes the job: the mapping threads wait only for its
+    /// chunks already sent, and the calls of the others are left to the CPU (D2_LEFT). A slow GPU so takes less of
+    /// the work instead of holding the threads, and no command buffer runs long enough to meet the GPU's timeout.
     pub struct D2Gpu {
+        feed: Arc<Feed>,
+        feeder: Option<std::thread::JoinHandle<()>>,
+    }
+
+    struct Feed {
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-        pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-        scratch: Buf, // the direction bytes: the queue runs the jobs one after the other, and Metal orders their writes
-        params: [i32; 14], // struct Params
+        pipeline: Shared<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+        scratch: Shared<Buf>, // the direction bytes: Metal runs the chunks that write them one after the other
+        params: [i32; 14],    // struct Params
+        max_inflight: usize,
+        groups: usize, // threadgroups a chunk runs on: D2_GROUPS, or fewer with SAMTOOLS_RS_GPU_GROUPS (measurements)
+        st: Mutex<FeedState>,
+        cv: Condvar,
+    }
+
+    #[derive(Default)]
+    struct FeedState {
+        chunk_sec: f64,      // a chunk's aim on the GPU; 0: a job is one chunk
+        jobs: Vec<JobState>, // not closed, or closed with chunks still on the GPU; oldest first
+        inflight: VecDeque<InFlight>,
+        sec_per_cost: f64, // learnt from the chunks done
+        last_end: f64,     // when the GPU finished the last chunk
+        failed: u32,
+        quit: bool,
+        next_id: u64,
+    }
+
+    struct JobState {
+        id: u64,
+        bufs: Arc<JobBufs>,
+        next: usize, // the first call (in ord) not sent
+        inflight: usize,
+        closed: bool,
+        whole: bool, // sent as one chunk
+        gpu_sec: f64,
+        cost_done: f64,
+        bad: Vec<(usize, usize)>, // ord ranges of chunks that failed
+    }
+
+    struct JobBufs {
+        tbuf: Shared<Buf>,
+        sbuf: Shared<Buf>,
+        obuf: Shared<Buf>,
+        out: Shared<Buf>,
+        ord: Vec<u32>,
+        pre: Vec<f64>, // the kernel's work (d2_cost) of ord[..i]
+        n: usize,
+    }
+
+    struct InFlight {
+        cmd: Shared<Cmd>,
+        job: u64,
+        st: usize,
+        en: usize,
+        cost: f64,
     }
 
     /// A batch's calls on the GPU.
     pub struct D2Job {
-        cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        out: Buf,
-        n: usize,
-        _keep: [Buf; 4],
+        feed: Arc<Feed>,
+        id: u64,
+        bufs: Arc<JobBufs>,
+        closed: bool,
+        gpu_sec: f64,
+        share: f64,
+    }
+
+    /// The kernel's work on a call: anti-diagonals times 16-column blocks of the band (ncol16 in extd2.metal).
+    fn d2_cost(t: &super::D2Task) -> f64 {
+        let (q, tl) = (t.qlen as i32, t.tlen as i32);
+        let w = if t.w < 0 { q.max(tl) } else { t.w as i32 };
+        let b = q.min(tl).min(w + 1);
+        ((q + tl) * ((b + 15) / 16 + 1)) as f64
+    }
+
+    impl Feed {
+        /// Sends the next chunk of job ji (with the lock held).
+        fn send(&self, s: &mut FeedState, ji: usize) -> Option<()> {
+            let j = &s.jobs[ji];
+            let b = j.bufs.clone();
+            let (st, n) = (j.next, b.n);
+            let en = if s.chunk_sec <= 0.0 || j.whole {
+                n
+            } else if s.sec_per_cost > 0.0 {
+                let target = b.pre[st] + s.chunk_sec / s.sec_per_cost;
+                b.pre.partition_point(|&c| c < target).max(st + self.groups * (32 / D2_SEG) * 4).min(n)
+            } else {
+                (st + D2_FIRST_CHUNK).min(n)
+            };
+            let cost = b.pre[en] - b.pre[st];
+            let counter = self.device.newBufferWithLength_options(16, shared())?;
+            // SAFETY: the buffer holds 16 bytes, and the GPU has not seen it yet.
+            unsafe { *(counter.contents().as_ptr() as *mut u32) = st as u32 };
+            let mut params = self.params;
+            params[11] = en as i32;
+            let groups = (en - st).div_ceil(32 / D2_SEG).min(self.groups);
+            let cmd = self.queue.commandBuffer()?;
+            let enc = cmd.computeCommandEncoder()?;
+            enc.setComputePipelineState(&self.pipeline.0);
+            // SAFETY: the buffers match the kernel's arguments; the command buffer keeps them until the GPU is done,
+            // and the job's answers are read only once its chunks are done.
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(&b.sbuf.0), 0, 0);
+                enc.setBuffer_offset_atIndex(Some(&b.tbuf.0), 0, 1);
+                enc.setBytes_length_atIndex(NonNull::new(params.as_ptr() as *mut c_void).unwrap(), 56, 2);
+                enc.setBuffer_offset_atIndex(Some(&b.out.0), 0, 3);
+                enc.setBuffer_offset_atIndex(Some(&self.scratch.0), 0, 4);
+                enc.setBuffer_offset_atIndex(Some(&counter), 0, 5);
+                enc.setBuffer_offset_atIndex(Some(&b.obuf.0), 0, 6);
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: groups, height: 1, depth: 1 }, MTLSize { width: 32, height: 1, depth: 1 });
+            enc.endEncoding();
+            cmd.commit();
+            let j = &mut s.jobs[ji];
+            j.next = en;
+            j.inflight += 1;
+            let id = j.id;
+            s.inflight.push_back(InFlight { cmd: Shared(cmd), job: id, st, en, cost });
+            Some(())
+        }
+
+        /// Fills the GPU with chunks, the oldest jobs' first (with the lock held).
+        fn pump(&self, s: &mut FeedState) {
+            for ji in 0..s.jobs.len() {
+                while s.failed < D2_FAIL_MAX && s.inflight.len() < self.max_inflight && !s.jobs[ji].closed && s.jobs[ji].next < s.jobs[ji].bufs.n {
+                    if self.send(s, ji).is_none() {
+                        s.jobs[ji].closed = true; // no command buffer: the rest of the job to the CPU
+                    }
+                }
+            }
+        }
+
+        /// The feeder thread: waits for the chunks in the order they were sent, and sends the next ones.
+        fn run(&self) {
+            let mut s = self.st.lock().unwrap();
+            loop {
+                if let Some(x) = s.inflight.front() {
+                    let cmd = x.cmd.0.clone();
+                    drop(s);
+                    cmd.waitUntilCompleted();
+                    s = self.st.lock().unwrap();
+                    let x = s.inflight.pop_front().unwrap();
+                    let (t0, t1) = (cmd.GPUStartTime(), cmd.GPUEndTime());
+                    // a chunk queued behind another one starts, for Metal, before that one ends
+                    let sec = t1 - t0.max(s.last_end);
+                    s.last_end = s.last_end.max(t1);
+                    let err = cmd.error();
+                    if let Some(e) = &err {
+                        s.failed += 1;
+                        if s.failed <= D2_FAIL_MAX {
+                            let last = if s.failed == D2_FAIL_MAX { "; the GPU is not used for the extension any more" } else { "" };
+                            eprintln!("[gpu] a chunk of {} extension calls failed, the CPU computes them{last}: {}", x.en - x.st, e.localizedDescription());
+                        }
+                    } else if sec > 0.0 && x.cost > 0.0 {
+                        let r = sec / x.cost;
+                        s.sec_per_cost = if s.sec_per_cost > 0.0 { 0.7 * s.sec_per_cost + 0.3 * r } else { r };
+                    }
+                    if let Some(j) = s.jobs.iter_mut().find(|j| j.id == x.job) {
+                        j.inflight -= 1;
+                        if err.is_some() {
+                            j.bad.push((x.st, x.en));
+                            j.closed = true;
+                        } else {
+                            j.gpu_sec += sec;
+                            j.cost_done += x.cost;
+                        }
+                    }
+                    self.pump(&mut s);
+                    self.cv.notify_all();
+                } else if s.quit {
+                    return;
+                } else {
+                    s = self.cv.wait(s).unwrap();
+                }
+            }
+        }
     }
 
     impl D2Gpu {
@@ -345,22 +533,65 @@ mod imp {
             let pipeline = device.newComputePipelineStateWithFunction_error(&func).ok()?;
             let queue = device.newCommandQueue()?;
             let scratch = device.newBufferWithLength_options(D2_GROUPS * (32 / D2_SEG) * D2_SLOT, MTLResourceOptions::StorageModePrivate)?;
-            Some(D2Gpu { device, queue, pipeline, scratch, params })
+            let chunk_ms = std::env::var("SAMTOOLS_RS_GPU_CHUNK_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(200.0);
+            // fewer threadgroups make a fast GPU behave as a slow one (the C port measured the guard with 40)
+            let groups = std::env::var("SAMTOOLS_RS_GPU_GROUPS").ok().and_then(|v| v.parse::<usize>().ok()).map_or(D2_GROUPS, |g| g.clamp(1, D2_GROUPS));
+            let feed = Arc::new(Feed {
+                device,
+                queue,
+                pipeline: Shared(pipeline),
+                scratch: Shared(scratch),
+                params,
+                max_inflight: 2,
+                groups,
+                st: Mutex::new(FeedState { chunk_sec: chunk_ms.max(0.0) * 1e-3, ..FeedState::default() }),
+                cv: Condvar::new(),
+            });
+            let f = feed.clone();
+            let feeder = std::thread::Builder::new().name("gpu-feeder".into()).spawn(move || f.run()).ok()?;
+            Some(D2Gpu { feed, feeder: Some(feeder) })
+        }
+
+        /// Chunks of chunk_ms from now on (tests).
+        #[cfg(test)]
+        pub fn set_chunk_ms(&self, chunk_ms: f64) {
+            self.feed.st.lock().unwrap().chunk_sec = chunk_ms.max(0.0) * 1e-3;
+        }
+
+        /// False once chunks kept failing: the extension is then left to the CPU.
+        pub fn usable(&self) -> bool {
+            self.feed.st.lock().map_or(false, |s| s.failed < D2_FAIL_MAX)
         }
 
         /// Starts the GPU on tasks (with their bytes, seq): None if it cannot.
         pub fn submit(&self, tasks: &[super::D2Task], seq: &[u8]) -> Option<D2Job> {
+            self.submit_as(tasks, seq, false)
+        }
+
+        /// A job sent as one chunk (the waiting threads take every answer): mapmain's with mate rescue on the GPU too.
+        pub fn submit_whole(&self, tasks: &[super::D2Task], seq: &[u8]) -> Option<D2Job> {
+            self.submit_as(tasks, seq, true)
+        }
+
+        fn submit_as(&self, tasks: &[super::D2Task], seq: &[u8], whole: bool) -> Option<D2Job> {
             let n = tasks.len();
-            if n == 0 || n > i32::MAX as usize / super::D2_OUT_N || seq.len() > u32::MAX as usize {
+            if n == 0 || n > i32::MAX as usize / super::D2_OUT_N || seq.len() > u32::MAX as usize || !self.usable() {
                 return None;
             }
-            let d = &*self.device;
+            let d = &*self.feed.device;
             // by flag, then target and query length, all descending: calls of a SIMD-group take the same branches
             let mut ord: Vec<u32> = (0..n as u32).collect();
             ord.sort_by(|&a, &b| {
                 let (x, y) = (&tasks[a as usize], &tasks[b as usize]);
                 (y.flag, y.tlen, y.qlen).cmp(&(x.flag, x.tlen, x.qlen))
             });
+            let mut pre = Vec::with_capacity(n + 1);
+            pre.push(0.0);
+            let mut c = 0.0;
+            for &i in &ord {
+                c += d2_cost(&tasks[i as usize]);
+                pre.push(c);
+            }
             // SAFETY: each pointer is readable for its length; Metal copies the bytes before returning.
             let (tbuf, sbuf, obuf) = unsafe {
                 (
@@ -370,46 +601,99 @@ mod imp {
                 )
             };
             let out = d.newBufferWithLength_options(n * super::D2_OUT_N * 4, shared())?;
-            let counter = d.newBufferWithLength_options(16, shared())?;
-            // SAFETY: the buffer holds 16 bytes, and the GPU has not seen it yet.
-            unsafe { *(counter.contents().as_ptr() as *mut u32) = 0 };
-            let mut params = self.params;
-            params[11] = n as i32;
-            let groups = n.div_ceil(32 / D2_SEG).min(D2_GROUPS);
-            let cmd = self.queue.commandBuffer()?;
-            let enc = cmd.computeCommandEncoder()?;
-            enc.setComputePipelineState(&self.pipeline);
-            // SAFETY: the buffers match the kernel's arguments, and the D2Job keeps them until the GPU is done.
-            unsafe {
-                enc.setBuffer_offset_atIndex(Some(&sbuf), 0, 0);
-                enc.setBuffer_offset_atIndex(Some(&tbuf), 0, 1);
-                enc.setBytes_length_atIndex(NonNull::new(params.as_ptr() as *mut c_void).unwrap(), 56, 2);
-                enc.setBuffer_offset_atIndex(Some(&out), 0, 3);
-                enc.setBuffer_offset_atIndex(Some(&self.scratch), 0, 4);
-                enc.setBuffer_offset_atIndex(Some(&counter), 0, 5);
-                enc.setBuffer_offset_atIndex(Some(&obuf), 0, 6);
+            let bufs = Arc::new(JobBufs { tbuf: Shared(tbuf), sbuf: Shared(sbuf), obuf: Shared(obuf), out: Shared(out), ord, pre, n });
+            let mut s = self.feed.st.lock().ok()?;
+            let id = s.next_id;
+            s.next_id += 1;
+            s.jobs.push(JobState { id, bufs: bufs.clone(), next: 0, inflight: 0, closed: false, whole, gpu_sec: 0.0, cost_done: 0.0, bad: Vec::new() });
+            self.feed.pump(&mut s);
+            self.feed.cv.notify_all();
+            drop(s);
+            Some(D2Job { feed: self.feed.clone(), id, bufs, closed: false, gpu_sec: 0.0, share: 0.0 })
+        }
+    }
+
+    impl Drop for D2Gpu {
+        fn drop(&mut self) {
+            if let Ok(mut s) = self.feed.st.lock() {
+                s.quit = true;
+                self.feed.cv.notify_all();
             }
-            enc.dispatchThreadgroups_threadsPerThreadgroup(MTLSize { width: groups, height: 1, depth: 1 }, MTLSize { width: 32, height: 1, depth: 1 });
-            enc.endEncoding();
-            cmd.commit();
-            Some(D2Job { cmd, out, n, _keep: [tbuf, sbuf, obuf, counter] })
+            if let Some(t) = self.feeder.take() {
+                let _ = t.join();
+            }
         }
     }
 
     impl D2Job {
         /// The GPU's time on the job (after wait).
         pub fn gpu_secs(&self) -> f64 {
-            self.cmd.GPUEndTime() - self.cmd.GPUStartTime()
+            self.gpu_sec
         }
 
-        /// Waits for the job: D2_OUT_N int32 per task, in the tasks' order, or None if the GPU failed.
-        pub fn wait(&self) -> Option<&[i32]> {
-            self.cmd.waitUntilCompleted();
-            if self.cmd.error().is_some() {
+        /// The GPU's part of the job's work (after wait).
+        pub fn share(&self) -> f64 {
+            self.share
+        }
+
+        /// Closes the job (if all is false) and waits for its chunks on the GPU: D2_OUT_N int32 per task, in the
+        /// tasks' order, n_cigar D2_LEFT for the calls the GPU did not compute. all: waits for every chunk.
+        fn finish(&mut self, all: bool) -> Option<&[i32]> {
+            if self.closed {
                 return None;
             }
-            // SAFETY: the kernel wrote n answers, and the GPU is done with the buffer.
-            Some(unsafe { std::slice::from_raw_parts(self.out.contents().as_ptr() as *const i32, self.n * super::D2_OUT_N) })
+            self.closed = true;
+            let f = &*self.feed;
+            let mut s = f.st.lock().ok()?;
+            loop {
+                let ji = s.jobs.iter().position(|j| j.id == self.id)?;
+                let j = &mut s.jobs[ji];
+                if !all || j.next >= self.bufs.n || j.closed {
+                    j.closed = true;
+                }
+                if j.closed && j.inflight == 0 {
+                    break;
+                }
+                if all && s.failed >= D2_FAIL_MAX {
+                    s.jobs[ji].closed = true;
+                }
+                s = f.cv.wait(s).ok()?;
+            }
+            let ji = s.jobs.iter().position(|j| j.id == self.id)?;
+            let j = s.jobs.remove(ji);
+            f.pump(&mut s); // the next job's turn
+            drop(s);
+            let b = &*self.bufs;
+            let out = b.out.0.contents().as_ptr() as *mut i32;
+            for (st, en) in std::iter::once((j.next, b.n)).chain(j.bad.iter().copied()) {
+                for &i in &b.ord[st..en] {
+                    // SAFETY: no chunk of this job is on the GPU; i < n.
+                    unsafe { *out.add(i as usize * super::D2_OUT_N + 10) = super::D2_LEFT };
+                }
+            }
+            self.gpu_sec = j.gpu_sec;
+            self.share = if b.pre[b.n] > 0.0 { j.cost_done / b.pre[b.n] } else { 1.0 };
+            // SAFETY: the kernel wrote n answers (or D2_LEFT), and no chunk of this job is on the GPU.
+            Some(unsafe { std::slice::from_raw_parts(out as *const i32, b.n * super::D2_OUT_N) })
+        }
+
+        /// Closes the job and waits for its chunks already on the GPU (see D2Gpu).
+        pub fn wait(&mut self) -> Option<&[i32]> {
+            self.finish(false)
+        }
+
+        /// Waits for all of the job.
+        #[cfg(test)]
+        pub fn wait_all(&mut self) -> Option<&[i32]> {
+            self.finish(true)
+        }
+    }
+
+    impl Drop for D2Job {
+        fn drop(&mut self) {
+            if !self.closed {
+                let _ = self.finish(false);
+            }
         }
     }
 
@@ -468,16 +752,29 @@ mod imp {
         pub fn new(_mat: &[i8; 25], _q: i32, _e: i32, _q2: i32, _e2: i32) -> Option<D2Gpu> {
             None
         }
+        pub fn submit_whole(&self, _tasks: &[super::D2Task], _seq: &[u8]) -> Option<D2Job> {
+            None
+        }
         pub fn submit(&self, _tasks: &[super::D2Task], _seq: &[u8]) -> Option<D2Job> {
             None
+        }
+        pub fn usable(&self) -> bool {
+            false
         }
     }
 
     impl D2Job {
-        pub fn wait(&self) -> Option<&[i32]> {
+        pub fn wait(&mut self) -> Option<&[i32]> {
+            None
+        }
+        #[cfg(test)]
+        pub fn wait_all(&mut self) -> Option<&[i32]> {
             None
         }
         pub fn gpu_secs(&self) -> f64 {
+            0.0
+        }
+        pub fn share(&self) -> f64 {
             0.0
         }
     }
@@ -597,8 +894,8 @@ mod tests {
                 seq.extend_from_slice(qs);
                 seq.extend_from_slice(ts);
             }
-            let job = gpu.submit(&tasks, &seq).expect("submit");
-            let out = job.wait().expect("the GPU failed");
+            let mut job = gpu.submit(&tasks, &seq).expect("submit");
+            let out = job.wait_all().expect("the GPU failed");
             for (k, (qs, ts, w, zdrop, eb, flag)) in calls.iter().enumerate() {
                 ksw2::extd2(&mut kb, qs.len() as i32, qs, ts.len() as i32, ts, 5, &mat, q, e, q2, e2, *w, *zdrop, *eb, *flag, &mut ez);
                 let o = &out[k * D2_OUT_N..(k + 1) * D2_OUT_N];
@@ -619,6 +916,66 @@ mod tests {
         }
         eprintln!("Z-dropped {}, reached the end {}, gapped CIGARs {}, CIGARs too long {}", seen[0], seen[1], seen[2], seen[3]);
         assert!(seen[0] > 100 && seen[1] > 100 && seen[2] > 100, "the calls should cover Z-drop, the end and gaps: {seen:?}");
+    }
+
+    /// A job in many chunks gives every answer when waited for whole; closed at once, it gives the answers of the
+    /// chunks already sent and leaves the others to the CPU (D2_LEFT).
+    #[test]
+    fn gpu_extd2_chunks() {
+        let mut s = 0xc4c4_u64;
+        let mut mat = [0i8; 25];
+        ksw2::gen_nt4_mat(&mut mat, 2, 8, 0, 1, 0);
+        let (q, e, q2, e2) = (12i8, 2i8, 23i8, 1i8);
+        let Some(gpu) = D2Gpu::new(&mat, q as i32, e as i32, q2 as i32, e2 as i32) else {
+            eprintln!("no Metal device: the GPU test does nothing");
+            return;
+        };
+        let n = 50_000;
+        let calls: Vec<_> = (0..n).map(|_| ext_call(&mut s)).collect();
+        let mut tasks = Vec::new();
+        let mut seq = Vec::new();
+        for (qs, ts, w, zdrop, eb, flag) in &calls {
+            let off = seq.len() as u32;
+            tasks.push(D2Task { q_off: off, t_off: off + qs.len() as u32, qlen: qs.len() as u16, tlen: ts.len() as u16, w: *w as i16, zdrop: *zdrop as i16, end_bonus: *eb as i16, flag: *flag as u16 });
+            seq.extend_from_slice(qs);
+            seq.extend_from_slice(ts);
+        }
+        let (mut kb, mut ez) = (ksw2::KswBuf::default(), ksw2::Ez::default());
+        let cpu: Vec<([i32; 10], Vec<u32>)> = calls
+            .iter()
+            .map(|(qs, ts, w, zdrop, eb, flag)| {
+                ksw2::extd2(&mut kb, qs.len() as i32, qs, ts.len() as i32, ts, 5, &mat, q, e, q2, e2, *w, *zdrop, *eb, *flag, &mut ez);
+                ([ez.max as i32, ez.zdropped as i32, ez.max_q, ez.max_t, ez.mqe, ez.mqe_t, ez.mte, ez.mte_q, ez.score, ez.reach_end as i32], ez.cigar.clone())
+            })
+            .collect();
+        let check = |out: &[i32]| {
+            let mut left = 0;
+            for (k, (sc, cg)) in cpu.iter().enumerate() {
+                let o = &out[k * D2_OUT_N..(k + 1) * D2_OUT_N];
+                if o[10] == D2_LEFT {
+                    left += 1;
+                    continue;
+                }
+                assert_eq!(&o[..10], &sc[..], "call {k}");
+                if o[10] >= 0 {
+                    assert_eq!(o[11..11 + o[10] as usize].iter().map(|&c| c as u32).collect::<Vec<_>>(), *cg, "call {k}");
+                }
+            }
+            left
+        };
+        gpu.set_chunk_ms(0.5); // many small chunks
+        let mut job = gpu.submit(&tasks, &seq).expect("submit");
+        let left = check(job.wait_all().expect("the GPU failed"));
+        assert_eq!(left, 0, "waited for whole, the job leaves nothing");
+        assert!((job.share() - 1.0).abs() < 1e-9, "share {}", job.share());
+        // two jobs; the second is closed at once, the first after it
+        let mut a = gpu.submit(&tasks, &seq).expect("submit");
+        let mut b = gpu.submit(&tasks, &seq).expect("submit");
+        let left_b = check(b.wait().expect("the GPU failed"));
+        let left_a = check(a.wait().expect("the GPU failed"));
+        eprintln!("closed at once: {left_b} of {n} left to the CPU (share {:.3}); the job before it: {left_a} (share {:.3})", b.share(), a.share());
+        assert!(left_b > 0, "a job closed at once, behind another, leaves calls to the CPU");
+        drop(job);
     }
 
     /// Random rescue calls, in batches through one arena that has to grow: the GPU gives ksw2::ll_u8_core's score,
