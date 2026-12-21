@@ -5,6 +5,11 @@ use crate::bam::Header;
 
 pub const HTS_POS_MAX: i64 = ((i32::MAX as i64) << 32) | i32::MAX as i64;
 
+/// parse_decimal for other modules (bedidx's hts_parse_reg).
+pub fn parse_decimal_pub(s: &[u8]) -> (i64, usize) {
+    parse_decimal(s)
+}
+
 /// hts_parse_decimal with thousands separators; returns (value, index after the number), the
 /// index being 0 ("strend = str_orig") when no digits were read.
 fn parse_decimal(s: &[u8]) -> (i64, usize) {

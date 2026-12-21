@@ -10,7 +10,7 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 
 | Slice | Commands | Conformance (hts-conformance) |
 |---|---|---|
-| 1 | `view`, `index`, `idxstats`, `flagstat`, `quickcheck` | 19,577 / 19,577 |
+| 1 | `view` (`-L`, `-M` since 0.2.0), `index`, `idxstats`, `flagstat`, `quickcheck` | 51,376 / 51,376 |
 | 2 | `sort`, `merge`, `cat`, `reheader`, `faidx`; `view -N`, `-e`, `@PG` | 25,453 / 25,453 |
 | 3 | `collate`, `fixmate`, `markdup`, `fastq`/`fasta`, `import` | 25,770 / 25,779 (9 known: [samtools#2447](https://github.com/samtools/samtools/issues/2447)) |
 | 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter` | 34,365 / 34,371 (6 known: [bcftools#2629](https://github.com/samtools/bcftools/issues/2629), [#2630](https://github.com/samtools/bcftools/issues/2630)) |

@@ -20,7 +20,8 @@ bytes the contract compares is ported from the C.
 | `region.rs` | hts.c `hts_parse_region` (braces `{name}`, whole-name-with-colon check), `hts_parse_decimal` |
 | `expr.rs` | hts_expr.c (whole grammar, NULL vs empty kstrings, undef/is_true rules, `hts_str2dbl`, regex cache) and sam.c `bam_sym_lookup`, `sam_passes_filter`, `bam_get_library` |
 | `parsam.rs` | sam.c threaded SAM writer (`sam_write1` batching: 1000 records or bam_mem > 192000, `sam_format_worker`, `sam_dispatcher_write`) |
-| `view.rs` | sam_view.c `main_samview`, `process_aln`, `adjust_tags`, `stream_view`, `multi_region_view`, `populate_lookup_from_file` (-N); hts.c `hts_itr_next`, `hts_itr_querys` (`.`, `*`); sam.c `bam_str2flag`; sam_utils.c `parse_aux_list` |
+| `view.rs` | sam_view.c `main_samview`, `process_aln`, `adjust_tags`, `stream_view`, `multi_region_view`, `multi_region_init` (-M, -L, --region-file), `populate_lookup_from_file` (-N); hts.c `hts_itr_next`, `hts_itr_querys` (`.`, `*`), `hts_itr_regions`, `hts_itr_multi_bam`, `hts_itr_multi_cram`, `hts_itr_multi_next` (see below); sam.c `bam_str2flag`; sam_utils.c `parse_aux_list` |
+| `bedidx.rs` | samtools bedidx.c `bed_read`, `bed_index`, `bed_index_core`, `bed_minoff`, `bed_overlap`, `bed_unify`, `bed_insert`, `bed_filter`, `bed_hash_regions`, `bed_reglist`; htslib khash.h string tables (FNV-1a, the probing and resizing: the lists come out in the C's bucket order); hts.c `hts_parse_reg` |
 | `sort.rs` | bam_sort.c `bam_sort`, `bam_sort_core_ext` (chunks by bam_mem, `sort_blocks`, radix key, `ks_mergesort`, `strnum_cmp`, `heap_lt`, `bam_merge_simple`), `set_sort_order`; `bam_merge`, `bam_merge_core2`, `trans_tbl_init` (`trans_tbl_add_hd/sq`, `trans_rg_pg`, `finish_rg_pg`, `gen_unique_id`), `finish_merged_header`, `bam_translate`; POSIX `srand48`/`lrand48` |
 | `catrh.rs` | bam_cat.c `bam_cat`, `cat_check_merge_hdr`; bam_reheader.c `bam_reheader`, `main_reheader`; header.c `sam_hdr_build_from_sam_file` |
 | `faidx.rs` | samtools faidx.c `faidx_core`, `write_output`, reverse complement; htslib faidx.c `fai_build_core`, `fai_insert_index`, `fai_save`, `fai_read`, `fai_get_val`, `fai_retrieve`; bgzf.c `bgzf_index_dump` (.gzi) |
@@ -420,8 +421,14 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   merged (temporary files, or more than one in-memory block: `-@`).
 - Not supported: CRAM output, plain gzip or uncompressed BAM input, `--write-index`, sort by tag,
   minhash or template-coordinate, merge `-R/-L/-b/-h/-r`, cat's CRAM options, reheader `-c`, faidx `-o` with regions
-  and FASTQ mode, bcftools concat `-a` (the synced reader's merge; the checks before it are made), and the view filters outside the contract (`-L`, `-r/-R`, `-d/-D`, `-s`, `-P`, `-p`, `-U`, `-M`,
+  and FASTQ mode, bcftools concat `-a` (the synced reader's merge; the checks before it are made), and the view filters outside the contract (`-r/-R`, `-d/-D`, `-s`, `-P`, `-p`, `-U`,
   `-X`); they exit 1 with a message.
+- `view -M` (since 0.2.0) does not port the multi-region iterator's chunk bookkeeping: it reads the index chunks of
+  every interval sorted by offset, only forwards, and keeps a read that overlaps an interval of its reference (the
+  lists sorted and merged, so the first interval ending after the read's start is the only candidate). In a sorted,
+  indexed file that is the C's set of reads in the C's order: every read overlapping an interval lies in that
+  interval's chunks, and the C's skipping of chunks for intervals already passed only saves reading. On CRAM each
+  reference's intervals are read as one range, from the first start to the last end, with the same test.
 
 ### minibwa (slice 7)
 
