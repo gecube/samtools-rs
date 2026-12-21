@@ -581,27 +581,57 @@ pub struct MapBuf {
     pub al: crate::align::AlignBuf,
 }
 
+/// A read between map_sai_pre and map_sai_post: its hits before the base alignment, with their (squeezed) anchors.
+#[derive(Default)]
+pub struct ReadState {
+    pub seeded: bool,
+    pub hit: Vec<Hit>,
+    pub a: Vec<Anchor>,
+    pub seq: Vec<u8>,
+    pub hi_cov: i32,
+    pub seed_ratio: f64,
+    /// The read's calls in the batch's extension-DP job (mapmain.rs), and the thread that recorded them.
+    pub d2_st: u32,
+    pub d2_en: u32,
+    pub d2_tid: u32,
+}
+
 /// mb_map_sai_sa: one read from its seed intervals (u, consumed) to its hits; sa as in seed::anchor.
 #[allow(clippy::too_many_arguments)]
 pub fn map_sai(opt: &Opt, l2b: &L2b, bwt: &crate::bwt::Bwt, qlen: i64, seq0: &[u8], u: &mut Vec<Sai>, sa: Option<&[u64]>, b: &mut MapBuf, qname: &[u8]) -> Vec<Hit> {
+    let mut st = ReadState { a: std::mem::take(&mut b.v), seq: std::mem::take(&mut b.seq), ..Default::default() };
+    map_sai_pre(opt, l2b, bwt, qlen, seq0, u, sa, b, qname, &mut st);
+    let hit = map_sai_post(opt, l2b, qlen, &mut st, b);
+    st.a.clear();
+    b.v = st.a;
+    b.seq = st.seq;
+    hit
+}
+
+/// The first part of map_sai: chains and hits, and their anchors squeezed, up to the base alignment; in
+/// D2Mode::Collect, also the alignment run on copies to record its extension-DP calls (align_skeleton_collect).
+#[allow(clippy::too_many_arguments)]
+pub fn map_sai_pre(opt: &Opt, l2b: &L2b, bwt: &crate::bwt::Bwt, qlen: i64, seq0: &[u8], u: &mut Vec<Sai>, sa: Option<&[u64]>, b: &mut MapBuf, qname: &[u8], st: &mut ReadState) {
     const MIN_RECHAIN_LEN: i64 = 1000;
     const MIN_RECHAIN_RATIO: f64 = 0.1;
     let qlen32 = qlen as i32;
     let sub_diff = if opt.a + opt.b > opt.q + opt.e { opt.a + opt.b } else { opt.q + opt.e };
+    st.seeded = !u.is_empty();
+    st.hit.clear();
     if u.is_empty() {
-        return Vec::new();
+        return;
     }
     let mut hash: u32 = hash_str(qname);
     hash = (hash as u64 ^ hash64(qlen as u64).wrapping_add(hash64(opt.seed as i64 as u64))) as u32;
     hash = hash64(hash as u64) as u32;
-    b.seq.clear();
-    b.seq.extend(seq0[..qlen as usize].iter().map(|&c| NT4[c as usize]));
-    let hi_cov = cal_high_cov(u, opt.max_occ, &mut b.hb);
+    st.seq.clear();
+    st.seq.extend(seq0[..qlen as usize].iter().map(|&c| NT4[c as usize]));
+    st.hi_cov = cal_high_cov(u, opt.max_occ, &mut b.hb);
     let is_sr = opt.is_sr(qlen32);
     let chn_pen_gap = (opt.chain_gap_scale as f64 * 0.01 * opt.min_len as f64) as f32;
-    let seed_ratio = anchor(bwt, l2b, u, qlen32, opt.max_occ, sa, &mut b.v, &mut b.ab);
+    let mut a = std::mem::take(&mut st.a);
+    st.seed_ratio = anchor(bwt, l2b, u, qlen32, opt.max_occ, sa, &mut a, &mut b.ab);
     u.clear();
-    let mut a = std::mem::take(&mut b.v);
     lchain_dp(l2b, opt.max_gap, opt.max_gap, opt.bw, opt.max_chain_skip, opt.max_chain_iter, opt.min_chain_score, chn_pen_gap, &mut a, &mut b.u, &mut b.cb);
     let mut n_hit = b.u.len();
     // re-chaining with the long bandwidth
@@ -617,9 +647,9 @@ pub fn map_sai(opt: &Opt, l2b: &L2b, bwt: &crate::bwt::Bwt, qlen: i64, seq0: &[u
         for x in &w[..best] {
             as_ += *x as u32 as usize;
         }
-        let st = a[as_].qpos as i64 + 1 - a[as_].len as i64;
+        let st_ = a[as_].qpos as i64 + 1 - a[as_].len as i64;
         let en = a[as_ + w[best] as u32 as usize - 1].qpos as i64 + 1;
-        if qlen - (en - st) > MIN_RECHAIN_LEN && (en - st) as f64 > qlen as f64 * MIN_RECHAIN_RATIO {
+        if qlen - (en - st_) > MIN_RECHAIN_LEN && (en - st_) as f64 > qlen as f64 * MIN_RECHAIN_RATIO {
             anchor_sort(l2b, &mut a);
             lchain_dp(l2b, opt.max_gap, opt.max_gap, opt.bw_long, opt.max_chain_skip, opt.max_chain_iter, opt.min_chain_score, chn_pen_gap, &mut a, &mut b.u, &mut b.cb);
             n_hit = b.u.len();
@@ -630,15 +660,30 @@ pub fn map_sai(opt: &Opt, l2b: &L2b, bwt: &crate::bwt::Bwt, qlen: i64, seq0: &[u
     set_parent(opt.mask_level, opt.mask_len, &mut hit, sub_diff, false, &mut b.cov, &mut b.w);
     select_sub(opt.pri_ratio, opt.min_len * 2, opt.best_n, &mut hit);
     if opt.flag & F_NO_ALN == 0 {
-        let qseq = std::mem::take(&mut b.seq);
-        crate::align::align_skeleton(opt, l2b, qlen32, &qseq, &mut hit, &mut a, &mut b.al);
-        b.seq = qseq;
+        squeeze_a(&mut hit, &mut a);
+        crate::align::align_skeleton_collect(opt, l2b, qlen32, &st.seq, &hit, &a, &mut b.al);
+    }
+    st.hit = hit;
+    st.a = a;
+}
+
+/// The rest of map_sai: the base alignment and what follows it.
+pub fn map_sai_post(opt: &Opt, l2b: &L2b, qlen: i64, st: &mut ReadState, b: &mut MapBuf) -> Vec<Hit> {
+    let qlen32 = qlen as i32;
+    let sub_diff = if opt.a + opt.b > opt.q + opt.e { opt.a + opt.b } else { opt.q + opt.e };
+    if !st.seeded {
+        return Vec::new();
+    }
+    let is_sr = opt.is_sr(qlen32);
+    let mut hit = std::mem::take(&mut st.hit);
+    if opt.flag & F_NO_ALN == 0 {
+        crate::align::align_skeleton_sq(opt, l2b, qlen32, &st.seq, &mut hit, &mut st.a, &mut b.al);
         set_parent(opt.mask_level, opt.mask_len, &mut hit, sub_diff, false, &mut b.cov, &mut b.w);
         select_sub(opt.pri_ratio, opt.min_len * 2, opt.best_n, &mut hit);
         set_sam_pri(&mut hit, opt.flag & F_PRIMARY5 != 0);
     }
-    let fh = (255.0 * hi_cov as f64 / qlen as f64) as i32;
-    let mut sr = fmadd(seed_ratio, 255.0, 0.499) as i32;
+    let fh = (255.0 * st.hi_cov as f64 / qlen as f64) as i32;
+    let sr = fmadd(st.seed_ratio, 255.0, 0.499) as i32;
     for h in hit.iter_mut() {
         h.frac_high = fh as u8;
         h.seed_ratio = sr as u8;
@@ -646,10 +691,6 @@ pub fn map_sai(opt: &Opt, l2b: &L2b, bwt: &crate::bwt::Bwt, qlen: i64, seq0: &[u
             h.seed_ratio = 1;
         }
     }
-    sr = 0;
-    let _ = sr;
     set_mapq(qlen32, &mut hit, opt.min_chain_score, opt.a, is_sr, opt.max_sr_len);
-    a.clear();
-    b.v = a;
     hit
 }

@@ -398,7 +398,8 @@ fn ungap(qseq: &[u8], tseq: &[u8], kmer: i32, mt: i32, max_i: &mut i32, n_good: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn matesw_align(opt: &Opt, qseq: &mut [u8], tseq: &mut [u8], h: &mut Hit, min_sc: i32, mt: i32, ez: &mut Ez, kb: &mut KswBuf) {
+#[allow(clippy::too_many_arguments)]
+fn matesw_align(opt: &Opt, qseq: &mut [u8], tseq: &mut [u8], h: &mut Hit, min_sc: i32, mt: i32, ez: &mut Ez, kb: &mut KswBuf, rc: &mut RescueCtx) {
     let (qlen, tlen) = (qseq.len() as i32, tseq.len() as i32);
     let max_sc = if qlen < tlen { qlen } else { tlen };
     let b_mm = (opt.b + opt.a - 1) / opt.a;
@@ -413,9 +414,23 @@ fn matesw_align(opt: &Opt, qseq: &mut [u8], tseq: &mut [u8], h: &mut Hit, min_sc
     let mut mat = [0i8; 25];
     ksw2::gen_nt4_mat(&mut mat, 1, b_mm as i8, b_ts as i8, b_ambi as i8, mt);
     let sz = if max_sc < 255 - b_mm { 1 } else { 2 };
-    let mut qp = ksw2::ll_qinit(sz, qlen, qseq, 5, &mat);
     let xtra = ksw2::LL_SUBO | opt.min_len;
-    let rst = if sz == 1 { ksw2::ll_u8_core(&mut qp, tlen, tseq, gapo, gape, xtra) } else { ksw2::ll_i16_core(&mut qp, tlen, tseq, gapo, gape, xtra) };
+    let gpu_ok = sz == 1 && qlen <= crate::gpu::QLEN_MAX && mt == 0;
+    if rc.mode == RescueMode::Collect {
+        // recorded for the GPU, aligned before the replay pass
+        if gpu_ok {
+            rc.add(qseq, tseq, xtra & 0xffff);
+        }
+        return;
+    }
+    let gpu_rst = if rc.mode == RescueMode::Replay && gpu_ok { rc.take() } else { None };
+    let rst = match gpu_rst {
+        Some(r) => r,
+        None => {
+            let mut qp = ksw2::ll_qinit(sz, qlen, qseq, 5, &mat);
+            if sz == 1 { ksw2::ll_u8_core(&mut qp, tlen, tseq, gapo, gape, xtra) } else { ksw2::ll_i16_core(&mut qp, tlen, tseq, gapo, gape, xtra) }
+        }
+    };
     if rst.score >= opt.min_dp_max && rst.score >= min_sc {
         let (te, qe) = (rst.te + 1, rst.qe + 1);
         let mut ksw_flag = ksw2::EZ_EXTZ_ONLY | ksw2::EZ_RIGHT | ksw2::EZ_REV_CIGAR;
@@ -458,7 +473,7 @@ fn matesw_align(opt: &Opt, qseq: &mut [u8], tseq: &mut [u8], h: &mut Hit, min_sc
 
 /// mb_matesw_core: the mate of h0 looked for in each permitted orientation's window; a rescued hit is appended to h1.
 #[allow(clippy::too_many_arguments)]
-fn matesw_core(opt: &Opt, l2b: &L2b, pes: &[PeStat; 4], h0: &Hit, r0: usize, seq: &mut [Vec<u8>; 2], mt0: i32, h1: &mut Vec<Hit>, min_sc: i32, ez: &mut Ez, kb: &mut KswBuf, ug: &mut UgBuf) -> Option<usize> {
+fn matesw_core(opt: &Opt, l2b: &L2b, pes: &[PeStat; 4], h0: &Hit, r0: usize, seq: &mut [Vec<u8>; 2], mt0: i32, h1: &mut Vec<Hit>, min_sc: i32, ez: &mut Ez, kb: &mut KswBuf, ug: &mut UgBuf, rc: &mut RescueCtx) -> Option<usize> {
     let len = seq[0].len() as i64;
     let skip: [bool; 4] = [pes[0].failed, pes[1].failed, pes[2].failed, pes[3].failed];
     if skip.iter().all(|&s| s) {
@@ -501,9 +516,10 @@ fn matesw_core(opt: &Opt, l2b: &L2b, pes: &[PeStat; 4], h0: &Hit, r0: usize, seq
                 }
             }
             let mut ht = Hit::default();
+            rc.cur_dir = dir as i32;
             if max_ug >= 10 || max_ug as f64 >= n_kmer as f64 * 0.33 {
                 let (a, b) = ((ts2 - ts) as usize, (te2 - ts) as usize);
-                matesw_align(opt, &mut seq[is_rev], &mut refs[a..b], &mut ht, min_sc, mt, ez, kb);
+                matesw_align(opt, &mut seq[is_rev], &mut refs[a..b], &mut ht, min_sc, mt, ez, kb, rc);
             }
             ug.refs = refs;
             if ht.p.is_some() {
@@ -525,7 +541,7 @@ fn matesw_core(opt: &Opt, l2b: &L2b, pes: &[PeStat; 4], h0: &Hit, r0: usize, seq
 }
 
 #[allow(clippy::too_many_arguments)]
-fn matesw(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], paux0: &PairAux, qseq: [&[u8]; 2], is_meth: bool, ez: &mut Ez, kb: &mut KswBuf, ug: &mut UgBuf) -> i32 {
+fn matesw(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], paux0: &PairAux, qseq: [&[u8]; 2], is_meth: bool, ez: &mut Ez, kb: &mut KswBuf, ug: &mut UgBuf, rc: &mut RescueCtx) -> i32 {
     if opt.max_rescue == 0 {
         return 0;
     }
@@ -574,7 +590,8 @@ fn matesw(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], paux
             (&y[0], &mut x[0])
         };
         let h0 = &h0s[j];
-        let res = matesw_core(opt, l2b, pes, h0, r, &mut qs[1 - r], mt, h1s, min_sc[1 - r], ez, kb, ug);
+        rc.cur_i = (a.len() - 1 - i) as i32;
+        let res = matesw_core(opt, l2b, pes, h0, r, &mut qs[1 - r], mt, h1s, min_sc[1 - r], ez, kb, ug, rc);
         if let Some(k) = res {
             let sc = pair_score(h0, &h1s[k], pes, opt.a) as i32;
             if sc > max[r] {
@@ -591,6 +608,104 @@ fn matesw(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], paux
     ((hit[0].len() - n_hit0[0]) + (hit[1].len() - n_hit0[1])) as i32
 }
 
+/// Mate rescue on the GPU (SAMTOOLS_RS_ACCEL=gpu, crate::gpu). Pairing runs twice per batch (mapmain.rs): the
+/// collect pass runs pair() up to mate rescue and records each local SW the rescue would do (the window after the
+/// ungapped prefilter) without aligning; the GPU aligns them all, giving ll_u8_core's answers byte for byte; the
+/// replay pass runs pair() as usual and matesw_align takes the GPU's answer for its call. A call is known by
+/// (candidate, direction), so the calls replay skips after a rescue are just not read. pair_hits sets proper_pair
+/// from the positions alone, so the collect pass leaves the hits as it found them.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RescueMode {
+    #[default]
+    Off,
+    Collect,
+    Replay,
+}
+
+/// One recorded call: the fragment, the call within it (candidate * 4 + direction), its task in the arena.
+#[derive(Clone, Copy, Debug)]
+pub struct RescueJob {
+    pub frag: u32,
+    pub key: i32,
+    pub tix: u32,
+}
+
+/// The collect pass's crate::gpu::Fill, which outlives the pass.
+#[derive(Clone, Copy)]
+pub struct FillRef(pub *const crate::gpu::Fill);
+
+// SAFETY: Fill is Sync, and the pointer is only read during the collect pass, which the Fill outlives.
+unsafe impl Send for FillRef {}
+unsafe impl Sync for FillRef {}
+
+impl Default for FillRef {
+    fn default() -> FillRef {
+        FillRef(std::ptr::null())
+    }
+}
+
+#[derive(Default)]
+pub struct RescueCtx {
+    pub mode: RescueMode,
+    pub frag: u32,
+    pub fill: FillRef,
+    cur_i: i32,
+    cur_dir: i32,
+    pub jobs: Vec<RescueJob>,
+    keys: Vec<i32>,
+    res: Vec<[i32; 5]>,
+    pos: usize,
+}
+
+impl RescueCtx {
+    /// Replays a fragment with the GPU's answers for its calls: keys ascending, as recorded, each call's answer
+    /// res[tix[k]].
+    pub fn replay(&mut self, keys: &[i32], tix: &[u32], res: &[[i32; 5]]) {
+        self.mode = RescueMode::Replay;
+        self.keys.clear();
+        self.keys.extend_from_slice(keys);
+        self.res.clear();
+        self.res.extend(tix.iter().map(|&t| res[t as usize]));
+        self.pos = 0;
+    }
+
+    /// Records a call in the arena; one that does not fit is aligned by the replay on the CPU.
+    fn add(&mut self, q: &[u8], t: &[u8], minsc: i32) {
+        if self.fill.0.is_null() {
+            return;
+        }
+        // SAFETY: the collect pass set fill, and the Fill outlives the pass.
+        let fill = unsafe { &*self.fill.0 };
+        if let Some(tix) = fill.add(q, t, minsc as u16) {
+            self.jobs.push(RescueJob { frag: self.frag, key: self.cur_i * 4 + self.cur_dir, tix });
+        }
+    }
+
+    /// The GPU's answer for the current call, if it made one.
+    fn take(&mut self) -> Option<ksw2::LlRst> {
+        let key = self.cur_i * 4 + self.cur_dir;
+        while self.pos < self.keys.len() && self.keys[self.pos] < key {
+            self.pos += 1; // calls the replay skipped
+        }
+        if self.pos < self.keys.len() && self.keys[self.pos] == key {
+            let x = self.res[self.pos];
+            self.pos += 1;
+            return Some(ksw2::LlRst { score: x[0], te: x[1], qe: x[2], score2: x[3], te2: x[4] });
+        }
+        None
+    }
+}
+
+/// The scoring matesw_align gives ll_u8_core without methylation, for the GPU.
+pub fn matesw_scoring(opt: &Opt) -> ([i8; 25], i32, i32) {
+    let b_mm = (opt.b + opt.a - 1) / opt.a;
+    let b_ts = (opt.b_ts + opt.a - 1) / opt.a;
+    let b_ambi = (opt.b_ambi + opt.a - 1) / opt.a;
+    let mut mat = [0i8; 25];
+    ksw2::gen_nt4_mat(&mut mat, 1, b_mm as i8, b_ts as i8, b_ambi as i8, 0);
+    (mat, (opt.q + opt.a - 1) / opt.a, (opt.e + opt.a - 1) / opt.a)
+}
+
 /// Per-thread scratch for pairing.
 #[derive(Default)]
 pub struct PairBuf {
@@ -599,6 +714,7 @@ pub struct PairBuf {
     cov: Vec<u64>,
     w: Vec<usize>,
     ug: UgBuf,
+    pub rc: RescueCtx,
 }
 
 /// mb_pair: the best pair chosen (and mapping qualities set) for one read pair's hits.
@@ -617,7 +733,11 @@ pub fn pair(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], ql
     let do_matesw = !(paux.n_pp > 0 && paux.score == paux.sub_sc);
     if do_matesw && opt.max_rescue > 0 {
         let sub_diff = if opt.a + opt.b > opt.q + opt.e { opt.a + opt.b } else { opt.q + opt.e };
-        if matesw(opt, l2b, hit, pes, &paux, qseq, is_meth, &mut pb.ez, &mut pb.kb, &mut pb.ug) > 0 {
+        let n_add = matesw(opt, l2b, hit, pes, &paux, qseq, is_meth, &mut pb.ez, &mut pb.kb, &mut pb.ug, &mut pb.rc);
+        if pb.rc.mode == RescueMode::Collect {
+            return; // nothing rescued, nothing changed
+        }
+        if n_add > 0 {
             for r in 0..2 {
                 for h in hit[r].iter_mut() {
                     if !h.rescued {
@@ -632,6 +752,9 @@ pub fn pair(opt: &Opt, l2b: &L2b, hit: &mut [Vec<Hit>; 2], pes: &[PeStat; 4], ql
             }
             pair_hits(opt, l2b, hit, pes, &mut paux);
         }
+    }
+    if pb.rc.mode == RescueMode::Collect {
+        return; // no rescue for this pair
     }
     if paux.n_pp != 0 {
         let mut dp_max_se = [0i32; 2];

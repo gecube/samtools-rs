@@ -124,9 +124,11 @@ def licences():
         out += ["=" * 100, f"{p['name']} {p['version']} ({p.get('license')})", "=" * 100]
         if not files:
             # Crates published without a licence file (noodles' crates carry `license = "MIT"` only): the licence
-            # file of their repository, kept in scripts/licenses/ (noodles: zaeleus/noodles LICENSE.txt).
+            # file of their repository, kept in scripts/licenses/ (noodles: zaeleus/noodles LICENSE.txt; objc2, the
+            # Metal bindings of SAMTOOLS_RS_ACCEL=gpu, with block2 and dispatch2: madsmtm/objc2's four files).
+            stem = p["name"].split("-")[0]
             kept = os.path.join(os.path.dirname(os.path.abspath(__file__)), "licenses",
-                                p["name"].split("-")[0] + ".txt")
+                                {"block2": "objc2", "dispatch2": "objc2"}.get(stem, stem) + ".txt")
             if not os.path.isfile(kept):
                 raise SystemExit(f"{p['name']} {p['version']}: no licence file in {d}, none in scripts/licenses")
             out += [f"--- {p.get('repository')} LICENSE (the crate ships none)", open(kept).read().rstrip(), ""]

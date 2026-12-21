@@ -24,6 +24,7 @@ mod bwtlow;
 mod conc;
 mod cs;
 mod format;
+mod gpu;
 mod hit;
 // minibwa index (index.c); the name `index` is samtools' BAI builder, below
 #[path = "index.rs"]

@@ -29,7 +29,10 @@ libm).
 pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`, `bgzf`) turns on NEON BAQ (bcftools and samtools mpileup)
 and, in `mpileup-call --gvcf`, a fast path for reference-only positions; `bgzf` reads BAM and BGZF input with `-@`
 through the port's own reader (batches of blocks inflated with libdeflate on the threads, read ahead in proportion to
-`-@`) instead of noodles' multithreaded one; the output is the same either way. On
+`-@`) instead of noodles' multithreaded one; the output is the same either way. `SAMTOOLS_RS_ACCEL=gpu` (not part of
+`all`) puts minibwa's mate rescue and its seed extension (`ksw_extd2`) on the Mac's GPU, `gpu-rescue` or `gpu-extd2`
+one of them, for 0.7 to 3 GB more memory (docs/GENACGT.md: mate rescue gains on the whole genome, the seed
+extension so far only on small indexes); the SAM is the same. On
 GenACGT's gVCF arguments (a synthetic 30x genome, 5 Mb, Apple M4 Pro) that is 1.9 s against bcftools' 5.3 s (2.2 s
 against 7.8 s CPU).
 
