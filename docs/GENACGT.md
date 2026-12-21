@@ -309,16 +309,26 @@ between the passes, so up to two batches are held: about 2.4 GB more at `-K 50m`
 
 Checked: a cargo test against `ksw2::extd2` on 6,700 random extension calls (Z-drop, the read's end and gaps among
 them); hts-conformance slice 7 with `gpu` and with `gpu-extd2`; 9.5 million HG002 pairs give the CPU's SAM on the chr20
-and GRCh38 indexes with `gpu`, `gpu-rescue` and `gpu-extd2`. Apple M4 Pro, chr20 index, `map -t 14 -Y -K 50m`, the
-runs in turn at load 4 to 10:
+and GRCh38 indexes in every mode.
 
-| | CPU | `gpu-extd2` | `gpu-rescue` |
-|---|---|---|---|
-| wall / CPU / peak memory | 39.0 s / 480 s / 1.20 GB | 36.0 s / 374 s / 3.63 GB | 37.3 s / 433 s / 1.92 GB |
+Apple M4 Pro (14 cores, 24 GB, 3.5 GB of swap in use, other work running), 9.5 million pairs of 150 bp,
+`map -t 14 -Y -K 50m`, the modes in turn on 21.12 (wall / CPU / peak memory):
 
-On GRCh38 the machine was swapping (4 GB of swap in use, OrbStack and builds of other work running) and the times
-said nothing. The kernel alone does 15 GCUPS against 12.8 for the 14 CPU threads (the C port's notes:
-gecube/minibwa branch apple-gpu, and its experiment's README).
+| | chr20 index | GRCh38 index |
+|---|---|---|
+| CPU (0.1.8 the same: 38.5-40.2 s, 67.9 s) | 38.8 s / 483 s / 1.25 GB | 68.1 s / 817 s / 6.6 GB |
+| `gpu-rescue` | 33.6 s / 395 s / 1.94 GB | 59.4 s / 689 s / 7.4 GB |
+| `gpu-extd2` | 35.4 s / 376 s / 3.59 GB | 93.8 s / 738 s / 9.6 GB |
+| `gpu` (both) | 33.6 s / 276 s / 3.67 GB | 87.3 s / 582 s / 9.8 GB |
+
+Mate rescue on the GPU is worth having on both. The seed extension saves CPU time, and wall time on the chr20 index,
+but loses on GRCh38: not for the GPU (the threads waited less than a second for it in all), but for the 3 GB more
+memory on a Mac already swapping, and the first pass, which reads each extension's stretch of the 3 Gb reference a
+second time. `SAMTOOLS_RS_GPU_STATS=1` prints the jobs, the GPU's time on them and the threads' wait, on stderr at
+the end. The GPU is shared: in two stretches of 20-30 minutes that night the same jobs took the GPU 2.6 times longer
+(41 s instead of 16 on chr20; not heat, not the processes' priority, nothing seen in the GPU's counters), and the
+modes with the seed extension took 57-60 s. The kernel alone does 15 GCUPS against 12.8 for the 14 CPU threads (the
+C port: gecube/minibwa branch apple-gpu).
 
 ### Memory and speed settings
 

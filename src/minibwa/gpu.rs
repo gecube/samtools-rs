@@ -397,6 +397,11 @@ mod imp {
     }
 
     impl D2Job {
+        /// The GPU's time on the job (after wait).
+        pub fn gpu_secs(&self) -> f64 {
+            self.cmd.GPUEndTime() - self.cmd.GPUStartTime()
+        }
+
         /// Waits for the job: D2_OUT_N int32 per task, in the tasks' order, or None if the GPU failed.
         pub fn wait(&self) -> Option<&[i32]> {
             self.cmd.waitUntilCompleted();
@@ -471,6 +476,9 @@ mod imp {
     impl D2Job {
         pub fn wait(&self) -> Option<&[i32]> {
             None
+        }
+        pub fn gpu_secs(&self) -> f64 {
+            0.0
         }
     }
 }

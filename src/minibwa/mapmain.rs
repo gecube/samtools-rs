@@ -406,7 +406,7 @@ fn d2_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], gpu: &D2Gp
         d.tasks.clear();
         d.seq.clear();
     }
-    let _ = gpu;
+    let _ = gpu; // the job starts in d2_submit
     D2Pending { states, tasks, seq, base, job: None, submitted: false }
 }
 
@@ -423,8 +423,18 @@ fn d2_submit(p: &mut Option<Pending>, acc: Option<&Accel>) {
 
 /// The replay pass of the extension DP: every read's mapping finished (map_sai_post), its ksw2::extd2 calls taking
 /// the GPU's answers (or computed on the CPU, if it gave none).
+/// SAMTOOLS_RS_GPU_STATS=1: the jobs, the GPU's time on them and the threads' wait for it, one line on stderr at the end
+/// (the GPU is shared: other programs' work on it shows here as a longer wait).
+static D2_STATS: std::sync::Mutex<(f64, f64, u64)> = std::sync::Mutex::new((0.0, 0.0, 0));
+
 fn d2_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut d: D2Pending) {
+    let t0 = std::time::Instant::now();
     let out = d.job.as_ref().and_then(|j| j.wait());
+    if let Ok(mut st) = D2_STATS.lock() {
+        st.0 += t0.elapsed().as_secs_f64();
+        st.1 += d.job.as_ref().map_or(0.0, |j| j.gpu_secs());
+        st.2 += 1;
+    }
     let batch = D2Batch {
         task: d.tasks.as_ptr(),
         n_task: d.tasks.len(),
@@ -959,6 +969,11 @@ fn map_file(opt: &Opt, mem: &MemOpt, idx: &Idx, files: &[Vec<u8>], hdr: &[u8], f
         drop(tx_w);
         let _ = writer.join();
     });
+    if std::env::var_os("SAMTOOLS_RS_GPU_STATS").is_some() {
+        if let Ok(st) = D2_STATS.lock() {
+            eprintln!("[gpu] extension DP: {} jobs, the GPU on them {:.2} s, the threads waited {:.2} s", st.2, st.1, st.0);
+        }
+    }
     0
 }
 
