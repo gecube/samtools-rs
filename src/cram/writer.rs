@@ -335,6 +335,7 @@ impl Sink {
         let mut buf = Vec::new();
         container_header(
             &mut buf,
+            self.o.major,
             c.length,
             c.ref_seq_id,
             c.ref_seq_start as i32,
@@ -1035,26 +1036,47 @@ impl CramWriter {
         b.data.extend_from_slice(&(text.len() as i32).to_le_bytes());
         b.data.extend_from_slice(&text);
         b.uplen();
-        let o = self.opts();
-        encode::compress_block(&o, &mut b, None, -1, -1)?;
-        let mut length = b.comp + 2 + 4 + encode::itf8_size(b.id as i64) as i32 + encode::itf8_size(b.uncomp as i64) as i32
-            + encode::itf8_size(b.comp as i64) as i32;
-        let landmarks = [0, length];
-        let padded = (length as f64 * 0.5).min(10000.0) as i32;
-        length += padded + 2 + 4 + encode::itf8_size(b.id as i64) as i32 + 2 * encode::itf8_size(padded as i64) as i32;
+        let isz = |v: i32| encode::itf8_size(v as i64) as i32;
         let mut buf = Vec::new();
-        container_header(&mut buf, length, 0, 0, 0, 0, 0, 0, 2, &landmarks, false);
-        b.write_to(&mut buf);
-        let mut pad = Blk::new(FILE_HEADER, 0);
-        pad.data = vec![0; padded as usize];
-        pad.uplen();
-        pad.write_to(&mut buf);
+        if self.o.major >= 3 {
+            let o = self.opts();
+            encode::compress_block(&o, &mut b, None, -1, -1)?;
+            let mut length = b.comp + 2 + 4 + isz(b.id) + isz(b.uncomp) + isz(b.comp);
+            let landmarks = [0, length];
+            let padded = (length as f64 * 0.5).min(10000.0) as i32;
+            length += padded + 2 + 4 + isz(b.id) + 2 * isz(padded);
+            container_header(&mut buf, self.o.major, length, 0, 0, 0, 0, 0, 0, 2, &landmarks, false);
+            b.write_to(&mut buf);
+            let mut pad = Blk::new(FILE_HEADER, 0);
+            pad.data = vec![0; padded as usize];
+            pad.uplen();
+            pad.write_to(&mut buf);
+        } else {
+            // CRAM 2.x (samtools cat of 2.x inputs): no blank block, the header block itself padded by MAX(0 * 1.5,
+            // 10000) - 0 bytes and not compressed; the container's length counts the block's sizes before the padding.
+            let padded = 10000;
+            let length = b.comp + padded + 2 + isz(b.id) + isz(b.uncomp) + isz(b.comp);
+            b.data.resize(b.data.len() + padded as usize, 0);
+            b.uplen();
+            container_header(&mut buf, self.o.major, length, 0, 0, 0, 0, 0, 0, 1, &[0], false);
+            buf.push(b.method as u8);
+            buf.push(b.ctype);
+            encode::itf8_put(&mut buf, b.id);
+            encode::itf8_put(&mut buf, b.comp);
+            encode::itf8_put(&mut buf, b.uncomp);
+            buf.extend_from_slice(&b.data);
+        }
         self.write(&buf)?;
         if self.sink.as_mut().unwrap().out.flush().is_err() {
             self.failed = true;
             return Err(());
         }
         Ok(())
+    }
+
+    /// Bytes written as they are, after the header (samtools cat's copied containers; nothing may be put).
+    pub fn write_raw(&mut self, b: &[u8]) -> Result<(), ()> {
+        self.write(b)
     }
 
     /// cram_put_bam_seq. Err after htslib's messages.
@@ -1309,12 +1331,16 @@ impl CramWriter {
             }
         }
         if ret.is_ok() {
-            // cram_write_eof_block (v3)
+            // cram_write_eof_block (v3; v2.x without the CRCs and with the record counter as ITF-8)
             const EOF3: [u8; 38] = [
                 0x0f, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f, 0xe0, 0x45, 0x4f, 0x46, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
                 0x05, 0xbd, 0xd9, 0x4f, 0x00, 0x01, 0x00, 0x06, 0x06, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0xee, 0x63, 0x01, 0x4b,
             ];
-            if self.write(&EOF3).is_err() {
+            const EOF2: [u8; 30] = [
+                0x0b, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f, 0xe0, 0x45, 0x4f, 0x46, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+                0x00, 0x01, 0x00, 0x06, 0x06, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+            ];
+            if self.write(if self.o.major >= 3 { &EOF3[..] } else { &EOF2[..] }).is_err() {
                 ret = Err(());
             }
         }
@@ -1337,10 +1363,12 @@ impl CramWriter {
     }
 }
 
-/// cram_write_container (v3): the container header with its CRC32.
+/// cram_write_container for CRAM 2.x and 3.x: the container header, with its CRC32 for CRAM 3 (2.x: the record
+/// counter as ITF-8, no CRC).
 #[allow(clippy::too_many_arguments)]
-fn container_header(
+pub(crate) fn container_header(
     o: &mut Vec<u8>,
+    major: i32,
     length: i32,
     ref_seq_id: i32,
     ref_seq_start: i32,
@@ -1364,15 +1392,21 @@ fn container_header(
         encode::itf8_put(o, ref_seq_span);
     }
     encode::itf8_put(o, num_records);
-    encode::ltf8_put(o, record_counter);
+    if major >= 3 {
+        encode::ltf8_put(o, record_counter);
+    } else {
+        encode::itf8_put(o, record_counter as i32);
+    }
     encode::ltf8_put(o, num_bases);
     encode::itf8_put(o, num_blocks);
     encode::itf8_put(o, landmarks.len() as i32);
     for &l in landmarks {
         encode::itf8_put(o, l);
     }
-    let crc = libdeflater::crc32(&o[start..]);
-    o.extend_from_slice(&crc.to_le_bytes());
+    if major >= 3 {
+        let crc = libdeflater::crc32(&o[start..]);
+        o.extend_from_slice(&crc.to_le_bytes());
+    }
 }
 
 /// strerror(errno) of an I/O error.

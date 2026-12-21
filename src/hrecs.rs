@@ -691,6 +691,11 @@ impl Hrecs {
         self.rgs.iter().map(|r| r.name.clone()).collect()
     }
 
+    /// sam_hdr_line_index(h, "RG", name): the @RG line's place in hrecs->rg[].
+    pub fn rg_index(&self, name: &[u8]) -> Option<usize> {
+        self.rg_hash.get(name).copied()
+    }
+
     pub fn name2tid(&self, name: &[u8]) -> i32 {
         self.ref_hash.get(name).map(|&i| i as i32).unwrap_or(-1)
     }

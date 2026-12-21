@@ -23,7 +23,8 @@ bytes the contract compares is ported from the C.
 | `view.rs` | sam_view.c `main_samview`, `process_aln`, `adjust_tags`, `stream_view`, `multi_region_view`, `multi_region_init` (-M, -L, --region-file), `populate_lookup_from_file` (-N); hts.c `hts_itr_next`, `hts_itr_querys` (`.`, `*`), `hts_itr_regions`, `hts_itr_multi_bam`, `hts_itr_multi_cram`, `hts_itr_multi_next` (see below); sam.c `bam_str2flag`; sam_utils.c `parse_aux_list` |
 | `bedidx.rs` | samtools bedidx.c `bed_read`, `bed_index`, `bed_index_core`, `bed_minoff`, `bed_overlap`, `bed_unify`, `bed_insert`, `bed_filter`, `bed_hash_regions`, `bed_reglist`; htslib khash.h string tables (FNV-1a, the probing and resizing: the lists come out in the C's bucket order); hts.c `hts_parse_reg` |
 | `sort.rs` | bam_sort.c `bam_sort`, `bam_sort_core_ext` (chunks by bam_mem, `sort_blocks`, radix key, `ks_mergesort`, `strnum_cmp`, `heap_lt`, `bam_merge_simple`), `set_sort_order`; `bam_merge`, `bam_merge_core2`, `trans_tbl_init` (`trans_tbl_add_hd/sq`, `trans_rg_pg`, `finish_rg_pg`, `gen_unique_id`), `finish_merged_header`, `bam_translate`; POSIX `srand48`/`lrand48` |
-| `catrh.rs` | bam_cat.c `bam_cat`, `cat_check_merge_hdr`; bam_reheader.c `bam_reheader`, `main_reheader`; header.c `sam_hdr_build_from_sam_file` |
+| `catrh.rs` | bam_cat.c `main_cat`, `bam_cat`, `cat_check_merge_hdr` (for BAM and CRAM: the CRAM versions, the @RG order check), `cram_cat`'s opening of the output and its RG mapping; bam_reheader.c `bam_reheader`, `main_reheader`; header.c `sam_hdr_build_from_sam_file`, `sam_hdr_line_index` for @RG |
+| `cram/cat.rs` | bam_cat.c `cram_cat`'s copy loop (without `-r`/`-p`); cram_io.c `cram_write_container`, `cram_write_block`, `cram_block_size`; cram_external.c `cram_copy_slice`, `cram_container_is_empty`, `cram_transcode_rg`, `cram_block_compression_hdr_set_rg`, `cram_block_compression_hdr_decoder2encoder`; cram_codecs.c `cram_codec_decoder2encoder`, `cram_huffman_decode_init`'s code order and the `cram_*_encode_store` functions; cram_encode.c `cram_encode_compression_header` (its preservation map for a reading fd) |
 | `faidx.rs` | samtools faidx.c `faidx_core`, `write_output`, reverse complement; htslib faidx.c `fai_build_core`, `fai_insert_index`, `fai_save`, `fai_read`, `fai_get_val`, `fai_retrieve`; bgzf.c `bgzf_index_dump` (.gzi) |
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
 | `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell` |
@@ -231,6 +232,30 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
 - merge's random ID suffixes use a port of POSIX `srand48`/`lrand48` seeded like samtools (`-s`, else the time).
 - cat and reheader copy BGZF blocks raw like samtools; the new header and the rest of the current block are
   recompressed.
+- cat of CRAM (since 0.2.0; cram/cat.rs): each input's containers are copied as samtools' cram_cat copies them through
+  htslib, container headers and blocks written again from their fields: the block CRC32s computed again (not
+  checked: a block whose CRC was wrong comes out with a right one, as in samtools), a multi-reference container's start
+  and span 0, the record counters as each input has them (they start again at 0 with each piece). EOF containers are
+  dropped, one is written at the end, and an input that ends without one is copied to its end with htslib's warning
+  at the close. The output has the inputs' version, which must agree: CRAM 2.x inputs give CRAM 2.x (the header block
+  padded, no CRCs, the 30-byte EOF container: CramWriter writes 2.x for cat only, other CRAM output is 3.x), and of
+  the output options only those that touch the header container count (`level`; a `version=` is replaced by the
+  inputs' version, a malformed one fails the open; `reference=`, `embed_ref`, `no_ref` as for any CRAM header). An
+  input whose only @RG is not the first of the output header's has RG renumbered in every container
+  (cram_transcode_rg): htslib decodes the compression header and encodes it again, so the port does the same, and
+  what htslib rebuilds rather than copies comes out rebuilt: the preservation map of a reading fd (RN 1 and no RR,
+  whatever the input had: a `no_ref` input's RR=0 is dropped; an empty map in a container without records), the data
+  series in the encoder's order with the HUFFMAN codes in the decoder's, keys htslib does not keep (TM, TV, unknown
+  ones) dropped; the tag encoding map is copied. RG must be a one-code HUFFMAN or a zero-bit BETA (a constant), and
+  every codec one htslib turns into an encoder (not SUBEXP, GAMMA or an empty HUFFMAN), else "Cannot change RG number",
+  exit 1, after the containers before it. Where htslib crashes or aborts (a compression header without a tag
+  dictionary to renumber, a compressed slice header, a block cut short while renumbering) the port exits 1 without a
+  message.
+- cat takes the options samtools takes and ignores (`--write-index`; `--output-fmt-option` with BAM input; `-r`, `-p`,
+  `-q` and `-f` with BAM input; `-f` with CRAM input, where it only matters with `-r`) and gives the usage for the
+  global options cat disables (`--threads`, `--reference`, `--input-fmt`, `--input-fmt-option`, `--output-fmt`), as
+  samtools does. It opens each input as sam_open does, so a missing one is reported with htslib's line and the
+  errno text.
 - A plain FASTA (faidx, and the reference of mpileup and CRAM) is read region by region through a window of up to
   1 MiB, as htslib reads it through its buffer. One pread a line, as before, cost a whole-genome gVCF tens of seconds
   of system time a piece: mpileup fetches the whole chromosome, and 16 processes reading one FASTA so contend in the
@@ -404,8 +429,8 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   threads both load whole sequences. The pipeline's time is fastq's gzip at level 6 (one thread in both) once collate's
   first pass is done. On mp_synth_M.v31.cram (207k reads, medians of 5) `bcftools mpileup -f` takes 1.31 s against
   1.39.
-- CRAM input: view, index, idxstats, flagstat, quickcheck, sort, collate, fastq/fasta, fixmate, markdup and
-  bcftools mpileup/mpileup-call; merge, cat and reheader still take BAM only.
+- CRAM input: view, index, idxstats, flagstat, quickcheck, sort, collate, fastq/fasta, fixmate, markdup, cat (since
+  0.2.0) and bcftools mpileup/mpileup-call; merge and reheader still take BAM only.
 - SAM input (plain, gzip, BGZF) everywhere samtools reads it: view (regions too, from a .bai on BGZF SAM), index
   (BAI on BGZF SAM; offsets into the compressed text), idxstats, flagstat, quickcheck (FASTQ/FASTA count as sequence
   data with no targets, as in htslib), sort, merge, bcftools mpileup, and collate/fixmate/fastq/markdup as before. One
@@ -421,7 +446,9 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   give the usage. It prints `[bam_sort_core] merging from N files and M in-memory blocks...` when the output is
   merged (temporary files, or more than one in-memory block: `-@`).
 - Not supported: CRAM output, plain gzip or uncompressed BAM input, `--write-index`, sort by tag,
-  minhash or template-coordinate, merge `-R/-L/-b/-h/-r`, cat's CRAM options, reheader `-c`, faidx `-o` with regions
+  minhash or template-coordinate, merge `-R/-L/-b/-h/-r`, cat's `-r`, `-p` and `-q` on CRAM input (a region or a part of the
+  containers through the .crai, records filtered and encoded again; `-q` counts containers: "CRAM options -r, -p and
+  -q are not supported by this port"), reheader `-c`, faidx `-o` with regions
   and FASTQ mode, bcftools concat `-a` (the synced reader's merge; the checks before it are made), and the view filters outside the contract (`-r/-R`, `-d/-D`, `-s`, `-P`, `-p`, `-U`,
   `-X`); they exit 1 with a message.
 - `view -M` (since 0.2.0) does not port the multi-region iterator's chunk bookkeeping: it reads the index chunks of
