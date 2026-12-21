@@ -263,7 +263,7 @@ of its own where `view` had one, and no stage waits on a pipe. Memory: the recor
 writer as BAM records, 20 to 80 MB more. The SAM mode is as fast as before (5 runs each against the previous build:
 cycles +0.1% on both genomes, the SAM the same).
 
-### Mate rescue on the GPU (`SAMTOOLS_RS_ACCEL=gpu-rescue`, or `gpu` with the seed extension below)
+### Mate rescue on the GPU (`SAMTOOLS_RS_ACCEL=gpu-rescue`, or `gpu` with the seed extension below; since 0.1.9)
 
 When one read of a pair maps and its mate does not map near it, minibwa looks for the mate in the window where the
 insert size says it should be, with a local Smith-Waterman (`ksw_ll_u8_core`). With `SAMTOOLS_RS_ACCEL=gpu-rescue` on a Mac,
@@ -289,7 +289,7 @@ the second pairing pass cost more than the GPU saves when memory and cores are s
 earlier build of this code took 69-74 s against 74 s. Mate rescue is 16-18% of minibwa's CPU time on GRCh38 (all its alignment, 47-55%; the seed extension,
 `ksw_extd2`, 28-33%).
 
-### The seed extension on the GPU (`SAMTOOLS_RS_ACCEL=gpu-extd2`, or `gpu` with mate rescue)
+### The seed extension on the GPU (`SAMTOOLS_RS_ACCEL=gpu-extd2`, or `gpu` with mate rescue; since 0.1.9)
 
 minibwa extends each chain to the read's ends, and fills gaps between its anchors, with a banded dual-affine DP
 (`ksw_extd2`, from minimap2's ksw2), which also gives the CIGAR: 35-38% of its CPU time (HG002 chr20 reads: 32.7 M
@@ -329,6 +329,13 @@ the end. The GPU is shared: in two stretches of 20-30 minutes that night the sam
 (41 s instead of 16 on chr20; not heat, not the processes' priority, nothing seen in the GPU's counters), and the
 modes with the seed extension took 57-60 s. The kernel alone does 15 GCUPS against 12.8 for the 14 CPU threads (the
 C port: gecube/minibwa branch apple-gpu).
+
+GenACGT measured the C port on two more Macs (Okungurov/GenACGT#31; GRCh38.d1.vd1, `map -Y -K 50m`, the SAM the
+same in every mode). On an M5 Pro (18 cores, 24 GB, `-t 16`, 100 M pairs) the seed extension wins: CPU 335 s,
+`gpu-extd2` 257 s (-23%), `gpu-rescue` 286 s (-15%), both 306 s (-9%; the C port then queued a batch's rescue
+behind the next batch's extension job, which this port does not). On an M1 Pro (10 cores, 16 GB, `-t 8`, 1 M pairs)
+the seed extension lost, 21.0 s against 15.1 and 49.8 s against 19.8 on the two kits, and rescue was even. So these
+modes are per Mac for now: `gpu-extd2` on an M5-class Mac, none on an M1.
 
 ### Memory and speed settings
 
@@ -408,6 +415,8 @@ the index files can be compared the same way.
 ## Limits of this release
 
 - macOS on Apple silicon only. (minibwa's x86-64 SSE4.1 code compiles but has not been run.)
+- The GPU modes (`SAMTOOLS_RS_ACCEL=gpu`, `gpu-rescue`, `gpu-extd2`) are experimental and depend on the Mac: on an
+  M1 Pro the seed extension was up to 2.5 times slower than the CPU (see "The seed extension on the GPU").
 - minibwa `index -l` on a genome of under 8 bases or of exactly 9 fails as the C's does (exit 1 or a crash), after
   writing the .l2b.
 - CRAM is written by `view`, `import`, `markdup` and `sort` only, and merge, cat and reheader take BAM only. The reference is never fetched over the network:
