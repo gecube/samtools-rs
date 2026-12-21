@@ -641,10 +641,25 @@ fn node_unpack(n: &Node, h: &Header) -> u8 {
     }
 }
 
+fn node_uses_type(n: &Node) -> bool {
+    match n {
+        Node::Bin(_, a, b) => node_uses_type(a) || node_uses_type(b),
+        Node::Neg(a) => node_uses_type(a),
+        Node::Const(_) => false,
+        Node::Field(f) => f.kind == "TYPE",
+    }
+}
+
 impl Filter {
     /// filter_max_unpack: the parts of a record the expression reads (BCF_UN_STR always).
     pub fn max_unpack(&self, h: &Header) -> u8 {
         1 | node_unpack(&self.root, h)
+    }
+
+    /// Whether the expression reads TYPE: filters_set_type has htslib work out the record's variant types
+    /// (bcf_get_variant_types), which the record then keeps for later callers (consensus).
+    pub fn uses_type(&self) -> bool {
+        node_uses_type(&self.root)
     }
 
     pub fn new(h: &Header, expr: &[u8]) -> Result<Filter, String> {

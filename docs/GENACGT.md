@@ -46,13 +46,37 @@ index's bytes and the SAM's are compared (the @PG line included); `[M::...]` pro
 | Covered (GenACGT's arguments) | Not covered |
 |---|---|
 | samtools `view` (`-L` and `-M`, the mixed-sample split's, since 0.2.0), `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import`, `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit; since 0.1.4, BAQ since 0.1.5), `coverage` (since 0.1.4) | |
-| bcftools `view`, `query`, `index`, `sort`, `concat` (with `--naive`), `filter`, `mpileup`, `call`, `convert --gvcf2vcf` (since 0.1.4) | bcftools `consensus`, the other `convert` modes |
+| bcftools `view`, `query`, `index`, `sort`, `concat` (with `--naive`), `filter`, `mpileup`, `call`, `convert --gvcf2vcf` (since 0.1.4), `consensus` (since 0.2.0: the mitochondrion's sequence, every option) | the other `convert` modes |
 | BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, and by `sort` since 0.1.8: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of merge and the others, and the `small`/`archive` profiles; CRAM into merge, cat, reheader |
 | minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
 guess. So it does not replace the stock tools: use it where it is checked and where it pays, and keep samtools and
 bcftools for the rest.
+
+## The mitochondrion's sequence: `bcftools consensus` (since 0.2.0)
+
+Haplogroups.findMT's `bcftools consensus -f ref.fa [-m thin.bed] -o chrM.fa chrM.vcf.gz`, which GenACGT ran on the stock
+bcftools until now (0.1.9 and earlier answer `[E::main] unrecognized command 'consensus'`, exit 1), runs on the port;
+with it every bcftools command GenACGT runs is covered. The FASTA, the stderr
+(`Note: applying REF,ALT variants`, the `The site chrM:N overlaps with another variant, skipping...` lines,
+`Applied N variants`) and the exit status are bcftools 1.25's, on its errors too (a REF that does not match the
+reference, an unindexed or truncated VCF, a missing file): hts-conformance's `cons_*` cases, GenACGT's call with and
+without the mask among them, compare all three and every file written.
+
+Every option of consensus is ported, none is refused: `-m`/`--mask-with` (several masks; BED, tab-delimited or VCF by
+the file's name), `-s`/`-S`, `-H`, `-I`, `-M`, `-a`, `--mark-del`/`--mark-ins`/`--mark-snv`, `-p`, `-c` (chain file),
+`--regions-overlap`, and `-i`/`-e` with the expressions the port's `view` and `filter` take. As in the C, the VCF must
+be bgzipped and indexed (.csi or .tbi; BCF with .csi), every sequence of the reference is written (those without
+records as they are), and a reference cut by `samtools faidx REF chr:from-to` takes the records of that region.
+On GenACGT's call (the corpus chrM, 133 records, the mask) both take under 10 ms, about 27 M instructions each, most of
+it starting the process; on a 30 Mb sequence with 60,000 variants and 2,000 mask intervals the port takes 0.11 s (0.10 s
+CPU, 4.0 MB) against bcftools' 0.17 s (0.15 s, 3.2 MB) (M4 Pro, load 8, medians of 5, the same FASTA).
+
+One behaviour of bcftools 1.25 to know about: when the VCF has samples and `-s` is not given, consensus applies
+IUPAC codes from each record's FORMAT/GT (`Note: applying IUPAC codes based on FORMAT/GT in sample S`), and a site
+whose GT is `0` is applied as its REF and counted. GenACGT's majority-allele VCF is sites-only, so it gets the
+REF,ALT variants (`-s -` asks for the same with a VCF that has samples).
 
 ## The BAM and its CRAM archive in one pass
 
