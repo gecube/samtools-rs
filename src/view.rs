@@ -35,6 +35,10 @@ struct Settings {
     idx_check: Option<crate::alnout::IdxCheck>,
     /// -o as given (writing errors name it).
     fn_out: Option<String>,
+    /// -L / --region-file: the BED region lists (bedidx).
+    bed: Option<crate::bedidx::RegHash>,
+    /// -M (and --region-file): the multi-region iterator, each read once.
+    multi_region: bool,
 }
 
 /// bam_str2flag
@@ -193,6 +197,12 @@ fn process_aln(s: &mut Settings, h: &mut Header, b: &Record) -> Result<bool, ()>
         return Ok(false);
     }
     if s.flag_anyon != 0 && (b.flag & s.flag_anyon) == 0 {
+        return Ok(false);
+    }
+    if !s.multi_region
+        && let Some(bed) = &s.bed
+        && (b.tid < 0 || !crate::bedidx::overlap(bed, &h.names[b.tid as usize], b.pos, b.endpos()))
+    {
         return Ok(false);
     }
     if let Some((set, discard)) = &s.rnhash {
@@ -410,6 +420,11 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         lo("require-flags", Required, b'f' as i32),
         lo("uncompressed", No, b'u' as i32),
         lo("with-header", No, b'h' as i32),
+        lo("region-file", Required, longopt(b'L')),
+        lo("regions-file", Required, longopt(b'L')),
+        lo("target-file", Required, b'L' as i32),
+        lo("targets-file", Required, b'L' as i32),
+        lo("use-index", No, b'M' as i32),
     ];
     let parsed = match getopt_long_quiet(args, "SbBcCt:h1Ho:O:q:f:F:G:ul:r:T:R:N:d:D:L:s:@:m:x:U:MXe:pPz:n", &longs) {
         Ok(p) => p,
@@ -445,6 +460,8 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         count_rf: crate::cram::SAM_FLAG,
         idx_check: None,
         fn_out: None,
+        bed: None,
+        multi_region: false,
     };
     let mut reference: Option<String> = None;
     let mut fn_fai: Option<String> = None;
@@ -556,6 +573,26 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             c if c == longopt(b'P') => no_pg = true,
+            c if c == b'L' as i32 || c == longopt(b'L') => {
+                if c == longopt(b'L') {
+                    s.multi_region = true;
+                }
+                let f = String::from_utf8_lossy(&a).into_owned();
+                match crate::bedidx::read(&f) {
+                    Ok(h) => s.bed = Some(h),
+                    Err(e) => {
+                        // print_error_errno: no ": strerror" after a parse error (errno 0)
+                        if e != 0 {
+                            eprintln!("samtools view: Could not read file \"{f}\": {}", crate::hts::strerror_text(e));
+                        } else {
+                            eprintln!("samtools view: Could not read file \"{f}\"");
+                        }
+                        return 1;
+                    }
+                }
+                s.count_rf |= crate::cram::SAM_POS | crate::cram::SAM_RNAME | crate::cram::SAM_CIGAR;
+            }
+            c if c == b'M' as i32 => s.multi_region = true,
             c if c == b'N' as i32 => {
                 let discard = a.first() == Some(&b'^');
                 if let Some((_, d)) = &s.rnhash
@@ -833,7 +870,36 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
     if ret == 0 && !is_header_only {
         let regs = &operands[operands.len().min(1)..];
         let mut b = Record::default();
-        if regs.is_empty() {
+        if s.multi_region {
+            if let Rd::Cram(c) = &mut rd {
+                if fn_in == "-" || !c.load_index(&fn_in, None) {
+                    eprintln!("samtools view: Random alignment retrieval only works for indexed SAM.gz, BAM or CRAM files.");
+                    ret = 1;
+                } else {
+                    if s.is_count {
+                        let rf = if regs.is_empty() { s.count_rf } else { s.count_rf | crate::cram::SAM_POS | crate::cram::SAM_RNAME | crate::cram::SAM_CIGAR };
+                        c.set_required_fields(rf);
+                    }
+                    ret = match multi_region_init(&mut s, &mut h, regs) {
+                        Err(r) => r,
+                        Ok(rl) => multi_region_cram(&mut s, &mut h, c, &rl, &mut b, &mut out),
+                    };
+                }
+            } else {
+                match Index::load_for_logged(&fn_in) {
+                    None => {
+                        eprintln!("samtools view: Random alignment retrieval only works for indexed SAM.gz, BAM or CRAM files.");
+                        ret = 1;
+                    }
+                    Some(idx) => {
+                        ret = match multi_region_init(&mut s, &mut h, regs) {
+                            Err(r) => r,
+                            Ok(rl) => multi_region_view(&mut s, &mut h, &mut rd, &idx, &rl, &mut b, &mut out),
+                        }
+                    }
+                }
+            }
+        } else if regs.is_empty() {
             if s.is_count
                 && let Rd::Cram(c) = &mut rd
             {
@@ -1028,6 +1094,247 @@ fn cram_region_view(s: &mut Settings, h: &mut Header, c: &mut crate::cram::CramR
             }
         }
     }
+}
+
+/// multi_region_init and multi_region_view with the multi-region iterator (sam_itr_regions: hts_itr_regions,
+/// hts_itr_multi_bam, hts_itr_multi_next): the region lists of -L cut to the command line's regions (or the
+/// regions alone, or the BED alone), and each read that overlaps one of them written once, in the file's order. The
+/// iterator reads the index chunks of every interval in the order of their offsets, only ever forwards, and keeps a
+/// read when it overlaps an interval of its reference; a read in a chunk overlaps the interval the chunk is for or
+/// one of the same reference that a chunk further on is for, so reading the chunks forwards and testing every read
+/// against its reference's (sorted, unified) intervals keeps the same reads.
+/// The region lists by reference: (tid, sorted and unified intervals), in compare_regions' order.
+type RegionLists = Vec<(i32, Vec<(i64, i64)>)>;
+
+/// multi_region_init up to the iterator's region list (hts_itr_regions): Err(exit status) after its message.
+fn multi_region_init(s: &mut Settings, h: &mut Header, regs: &[Vec<u8>]) -> Result<RegionLists, i32> {
+    use crate::bedidx::{ALL, FILTERED};
+    let (hash, state) = if !regs.is_empty() {
+        let filtering = s.bed.is_some();
+        match crate::bedidx::hash_regions(s.bed.take(), regs) {
+            Ok((hs, filtered)) => (hs, if filtered { FILTERED } else { ALL }),
+            Err(()) => {
+                eprintln!("samtools view: Couldn't {} region list: {}", if filtering { "filter" } else { "build" }, crate::hts::strerror_text(12));
+                return Err(1);
+            }
+        }
+    } else {
+        match s.bed.take() {
+            Some(mut hs) => {
+                crate::bedidx::unify(&mut hs);
+                (hs, ALL)
+            }
+            None => {
+                eprintln!("samtools view: No regions or BED file have been provided. Aborting.");
+                return Err(1);
+            }
+        }
+    };
+    let Some(list) = crate::bedidx::reglist(&hash, state) else {
+        eprintln!("samtools view: Region list is empty or could not be created. Aborting.");
+        return Err(1);
+    };
+    // hts_itr_regions: the names as ids, warning in the list's order, then sorted by compare_regions (references in
+    // order, then HTS_IDX_START, HTS_IDX_NOCOOR and the unknown ones)
+    let mut rl: Vec<(i32, Vec<(i64, i64)>)> = Vec::with_capacity(list.len());
+    for (name, iv) in list {
+        let tid = if name == b"." {
+            -3
+        } else if name == b"*" {
+            -2
+        } else {
+            let t = h.name2tid(&name);
+            if t < -1 {
+                hts_err!("[E::hts_itr_regions] Failed to parse header");
+                eprintln!("samtools view: Iterator could not be created. Aborting.");
+                return Err(1);
+            }
+            if t == -1 {
+                hts_warn!("[W::hts_itr_regions] Region '{}' specifies an unknown reference name. Continue anyway", String::from_utf8_lossy(&name));
+            }
+            t
+        };
+        rl.push((tid, iv));
+    }
+    rl.sort_by_key(|r| (r.0 < 0, r.0));
+    Ok(rl)
+}
+
+/// Whether the record overlaps one of the intervals (sorted and apart: the first one ending after its start is the
+/// only candidate), as hts_itr_multi_next tests it.
+fn overlaps(iv: &[(i64, i64)], b: &Record) -> bool {
+    let (beg, end) = (b.pos, b.endpos());
+    let k = iv.partition_point(|&(_, e)| e <= beg);
+    k < iv.len() && iv[k].0 < end
+}
+
+/// multi_region_view over a BAM's multi-region iterator (hts_itr_multi_bam, hts_itr_multi_next).
+fn multi_region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, idx: &Index, rl: &RegionLists, b: &mut Record, out: &mut Out) -> i32 {
+    // hts_itr_multi_bam
+    let mut chunks: Vec<(u64, u64)> = Vec::new();
+    let (mut rest, mut nocoor): (Option<u64>, Option<u64>) = (None, None);
+    for (tid, iv) in rl {
+        if *tid < 0 {
+            match *tid {
+                -3 => {
+                    // HTS_IDX_START: everything from the first read
+                    if let Some(Iter::Rest(off)) = query_region(idx, h, b".") {
+                        rest = Some(off);
+                        break;
+                    }
+                }
+                -2 => {
+                    let off = idx.nocoor_off();
+                    if off != u64::MAX {
+                        nocoor = Some(off);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        for &(beg, end) in iv {
+            if end < beg {
+                continue;
+            }
+            if let Some(c) = idx.query(*tid, beg, end) {
+                chunks.extend(c);
+            }
+        }
+    }
+    let fail = |tid: i32| eprintln!("samtools view: retrieval of region #{tid} failed");
+    let mut emit = |s: &mut Settings, h: &mut Header, b: &mut Record| -> Result<(), i32> {
+        match process_one(s, h, b, out) {
+            Ok(()) => Ok(()),
+            Err(Stop::Write) => Err(1),
+            Err(Stop::Other) => Err(0),
+        }
+    };
+    // HTS_IDX_START, or the unmapped reads after the chunks: read to the end
+    let read_rest = |s: &mut Settings, h: &mut Header, rd: &mut Rd, b: &mut Record, emit: &mut dyn FnMut(&mut Settings, &mut Header, &mut Record) -> Result<(), i32>, skip_mapped: bool| -> i32 {
+        let mut skipping = skip_mapped;
+        loop {
+            match rd.read(h, b) {
+                Ok(true) => {
+                    if skipping && b.tid >= 0 {
+                        continue;
+                    }
+                    skipping = false;
+                    if let Err(r) = emit(s, h, b) {
+                        return r;
+                    }
+                }
+                Ok(false) => return 0,
+                Err(_) => {
+                    fail(b.tid);
+                    return 1;
+                }
+            }
+        }
+    };
+    if let Some(off) = rest {
+        if off != 0 && rd.seek(off).is_err() {
+            fail(0);
+            return 1;
+        }
+        return read_rest(s, h, rd, b, &mut emit, false);
+    }
+    chunks.sort_by_key(|c| c.0);
+    let find = |tid: i32| rl.iter().find(|r| r.0 == tid).map(|r| &r.1[..]);
+    let mut cur: Option<u64> = None;
+    let mut eof = false;
+    'chunks: for &(u, v) in &chunks {
+        if cur.is_some_and(|c| c >= v) {
+            continue;
+        }
+        if cur.is_none_or(|c| c < u) {
+            if rd.seek(u).is_err() {
+                fail(b.tid);
+                return 1;
+            }
+            cur = Some(u);
+        }
+        while cur.is_some_and(|c| c < v) {
+            match rd.read(h, b) {
+                Ok(true) => {
+                    cur = Some(rd.tell());
+                    let Some(iv) = find(b.tid) else { continue };
+                    if overlaps(iv, b) && let Err(r) = emit(s, h, b) {
+                        return r;
+                    }
+                }
+                Ok(false) => {
+                    eof = true;
+                    break 'chunks;
+                }
+                Err(_) => {
+                    fail(b.tid);
+                    return 1;
+                }
+            }
+        }
+    }
+    if let (Some(off), false) = (nocoor, eof) {
+        if rd.seek(off).is_err() {
+            fail(b.tid);
+            return 1;
+        }
+        return read_rest(s, h, rd, b, &mut emit, true);
+    }
+    0
+}
+
+/// multi_region_view over a CRAM (hts_itr_multi_cram): each reference's intervals read as one range, from the first
+/// interval's start to the last one's end, keeping the reads that overlap an interval; then the unplaced reads for
+/// "*". In a sorted file that is the reads of the BAM iterator, in the file's order. "." reads the whole file.
+fn multi_region_cram(s: &mut Settings, h: &mut Header, c: &mut crate::cram::CramReader, rl: &RegionLists, b: &mut Record, out: &mut Out) -> i32 {
+    let mut emit = |s: &mut Settings, h: &mut Header, b: &mut Record| -> Result<(), i32> {
+        match process_one(s, h, b, out) {
+            Ok(()) => Ok(()),
+            Err(Stop::Write) => Err(1),
+            Err(Stop::Other) => Err(0),
+        }
+    };
+    let mut read_range = |s: &mut Settings, h: &mut Header, c: &mut crate::cram::CramReader, b: &mut Record, iv: Option<&[(i64, i64)]>| -> Result<(), i32> {
+        loop {
+            match c.read(b) {
+                Ok(true) => {
+                    if iv.is_none_or(|iv| overlaps(iv, b)) {
+                        emit(s, h, b)?;
+                    }
+                }
+                Ok(false) => return Ok(()),
+                Err(_) => {
+                    eprintln!("samtools view: retrieval of region #{} failed", b.tid);
+                    return Err(1);
+                }
+            }
+        }
+    };
+    // hts_itr_multi_cram: an unknown reference is an error it reports and passes over
+    for _ in rl.iter().filter(|r| r.0 == -1) {
+        hts_err!("[E::hts_itr_multi_cram] Query with tid=-1 not implemented for CRAM files");
+    }
+    let ranges: Vec<(i32, Option<&[(i64, i64)]>)> = if rl.iter().any(|r| r.0 == -3) {
+        vec![(-3, None)]
+    } else {
+        let mut v: Vec<(i32, Option<&[(i64, i64)]>)> = rl.iter().filter(|r| r.0 >= 0 && !r.1.is_empty()).map(|r| (r.0, Some(&r.1[..]))).collect();
+        if rl.iter().any(|r| r.0 == -2) {
+            v.push((-2, None));
+        }
+        v
+    };
+    for (tid, iv) in ranges {
+        let (beg, end) = iv.map_or((0, 0), |iv| (iv[0].0, iv[iv.len() - 1].1));
+        match c.set_range(tid, beg, end) {
+            Ok(true) => {}
+            Ok(false) | Err(()) => continue,
+        }
+        if let Err(r) = read_range(s, h, c, b, iv) {
+            return r;
+        }
+    }
+    0
 }
 
 /// multi_region_view over one hts_itr_t (hts_itr_next).

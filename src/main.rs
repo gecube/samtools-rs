@@ -14,6 +14,7 @@ macro_rules! hts_info {
 mod accel;
 mod alnout;
 mod bam;
+mod bedidx;
 mod bgzf_mt;
 mod catrh;
 mod cmds;
