@@ -357,7 +357,7 @@ pub struct SliceHdr {
 }
 
 /// cram_decode_slice_header
-fn decode_slice_hdr(b: &mut Block, major: u8) -> Option<SliceHdr> {
+pub(crate) fn decode_slice_hdr(b: &mut Block, major: u8) -> Option<SliceHdr> {
     if b.method != super::io::RAW && b.uncompress().is_err() {
         return None;
     }

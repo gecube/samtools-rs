@@ -240,6 +240,25 @@ pub struct Block {
 }
 
 impl Block {
+    /// cram_new_block holding `data` (RAW, BLOCK_UPLEN's sizes).
+    pub fn raw(content_type: u8, content_id: i32, data: Vec<u8>) -> Block {
+        let n = data.len() as i32;
+        Block {
+            method: RAW,
+            orig_method: RAW,
+            content_type,
+            content_id,
+            comp_size: n,
+            uncomp_size: n,
+            crc32: 0,
+            crc_head: None,
+            data,
+            idx: 0,
+            byte: 0,
+            bit: 7,
+        }
+    }
+
     /// cram_read_block
     pub fn read(inp: &mut Input, major: u8) -> Option<Block> {
         let mut raw = Vec::with_capacity(20);
@@ -392,8 +411,8 @@ pub struct Container {
     pub ref_seq_id: i32,
     pub ref_seq_start: i64,
     pub ref_seq_span: i64,
-    #[allow(dead_code)]
     pub record_counter: i64,
+    pub num_bases: i64,
     pub num_records: i32,
     pub num_blocks: i32,
     pub landmarks: Vec<i32>,
@@ -449,6 +468,7 @@ pub fn read_container(inp: &mut Input, major: u8, minor: u8, empty_container: &m
     let ref_seq_span = get32!() as i64;
     let num_records = get32!();
     let mut record_counter = 0i64;
+    let mut num_bases = 0i64;
     if major != 1 {
         if major >= 3 {
             match ltf8_stream(inp, &mut raw) {
@@ -458,8 +478,9 @@ pub fn read_container(inp: &mut Input, major: u8, minor: u8, empty_container: &m
         } else {
             record_counter = get32!() as i64;
         }
-        if ltf8_stream(inp, &mut raw).is_none() {
-            return ReadCont::Err;
+        match ltf8_stream(inp, &mut raw) {
+            Some(v) => num_bases = v,
+            None => return ReadCont::Err,
         }
     }
     let num_blocks = get32!();
@@ -484,7 +505,18 @@ pub fn read_container(inp: &mut Input, major: u8, minor: u8, empty_container: &m
         }
     }
     *empty_container = num_records == 0 && ref_seq_id == -1 && ref_seq_start == 0x454f46;
-    ReadCont::Ok(Container { length, ref_seq_id, ref_seq_start, ref_seq_span, record_counter, num_records, num_blocks, landmarks, offset })
+    ReadCont::Ok(Container {
+        length,
+        ref_seq_id,
+        ref_seq_start,
+        ref_seq_span,
+        record_counter,
+        num_bases,
+        num_records,
+        num_blocks,
+        landmarks,
+        offset,
+    })
 }
 
 /// ITF-8 size of a value (itf8_size)

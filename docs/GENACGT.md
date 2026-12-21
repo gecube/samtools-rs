@@ -47,7 +47,7 @@ index's bytes and the SAM's are compared (the @PG line included); `[M::...]` pro
 |---|---|
 | samtools `view` (`-L` and `-M`, the mixed-sample split's, since 0.2.0), `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import`, `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit; since 0.1.4, BAQ since 0.1.5), `coverage` (since 0.1.4) | |
 | bcftools `view`, `query`, `index`, `sort`, `concat` (with `--naive`), `filter`, `mpileup`, `call`, `convert --gvcf2vcf` (since 0.1.4), `consensus` (since 0.2.0: the mitochondrion's sequence, every option) | the other `convert` modes |
-| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, and by `sort` since 0.1.8: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of merge and the others, and the `small`/`archive` profiles; CRAM into merge, cat, reheader |
+| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup, and `cat` since 0.2.0; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, and by `sort` since 0.1.8: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of merge and the others, and the `small`/`archive` profiles; CRAM into merge, reheader; `cat -r`/`-p`/`-q` on CRAM |
 | minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
@@ -185,6 +185,21 @@ The `view -u` row was measured before the port unpacked rANS Nx16's packed symbo
 On a CRAM 3.1 of 2M chr20 pairs (71 MB, written by samtools 1.25 `view -C`), Apple M4 Pro, medians of 5 run alternately:
 `view -u -T REF x.cram chr20` took 2.00 s with samtools, 2.33 s with the port before and 1.94 s after (CPU the same as
 wall); GenACGT's `view -u -T REF x.cram chr20 | flagstat -@ 8 -` 2.18 s with samtools and 2.10 s with the port.
+
+### Joining CRAM pieces with `cat` (since 0.2.0)
+
+`samtools cat -o joined.cram piece1.cram piece2.cram ...` (also `-o -`, `--no-PG`, `-h FILE`, `-b LIST`) runs on the
+port, so a build's CRAM written in pieces side by side no longer needs the stock samtools: the joined file is samtools
+1.25's byte for byte. As in samtools: the pieces' CRAM versions must agree ("input files have differing version
+numbers", exit 1), BAM and CRAM do not mix; the header is the first piece's (or `-h`'s) with the other pieces' @RG
+lines added and, unless `--no-PG`, a `@PG ID:samtools ... CL:samtools cat ...` line; each piece's containers are copied
+as they are, so the record counters start again at each piece; the reference is not needed (the pieces' @SQ M5 are
+kept); no .crai is written (`samtools index joined.cram` makes one). Pieces of one build share their @RG lines, and then
+nothing is changed in them. A piece whose only @RG is not the first of the joined header's (pieces of different read
+groups) has its RG renumbered in every container, which samtools can do only when the read group is the same for every
+read of a container (all of them that @RG, or all of them none: then all get it); otherwise both fail with "Cannot
+change RG number". `-r`, `-p` and `-q` (a region or part of a CRAM) are
+not ported and fail with "not supported by this port".
 
 ## minibwa
 
@@ -443,7 +458,7 @@ the index files can be compared the same way.
   M1 Pro the seed extension was up to 2.5 times slower than the CPU (see "The seed extension on the GPU").
 - minibwa `index -l` on a genome of under 8 bases or of exactly 9 fails as the C's does (exit 1 or a crash), after
   writing the .l2b.
-- CRAM is written by `view`, `import`, `markdup` and `sort` only, and merge, cat and reheader take BAM only. The reference is never fetched over the network:
+- CRAM is written by `view`, `import`, `markdup` and `sort` only (and by `cat`, which copies its inputs' containers), and merge and reheader take BAM only. The reference is never fetched over the network:
   `-T`/`-f`, then REF_CACHE and local REF_PATH directories by the @SQ M5, then the @SQ UR file.
 - bcftools itself computes BAQ differently on x86-64 and on arm64 (a read with zero alignment likelihood gets BAQ on
   arm64 and not on x86-64); the port follows the CPU it is built for, so this macOS build matches bcftools on

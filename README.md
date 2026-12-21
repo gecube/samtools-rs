@@ -11,11 +11,11 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 | Slice | Commands | Conformance (hts-conformance) |
 |---|---|---|
 | 1 | `view` (`-L`, `-M` since 0.2.0), `index`, `idxstats`, `flagstat`, `quickcheck` | 51,376 / 51,376 |
-| 2 | `sort`, `merge`, `cat`, `reheader`, `faidx`; `view -N`, `-e`, `@PG` | 25,453 / 25,453 |
+| 2 | `sort`, `merge`, `cat`, `reheader`, `faidx`; `view -N`, `-e`, `@PG` | 32,089 / 32,089 |
 | 3 | `collate`, `fixmate`, `markdup`, `fastq`/`fasta`, `import` | 25,770 / 25,779 (9 known: [samtools#2447](https://github.com/samtools/samtools/issues/2447)) |
 | 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter`, `convert --gvcf2vcf`, `consensus` (every option) | 35,606 / 35,612 (6 known: [bcftools#2629](https://github.com/samtools/bcftools/issues/2629), [#2630](https://github.com/samtools/bcftools/issues/2630)) |
 | 5 | bcftools `mpileup`, `call` (GenACGT's arguments: gVCF, ploidy, `-R` panels, `-V indels`), and `mpileup-call` (both in one process); samtools `mpileup` (the text pileup) | 820 / 820 |
-| 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `sort`, `collate` \| `fastq`, `fixmate`, `markdup`, bcftools `mpileup` \| `call`, samtools `mpileup` | 5,534 / 5,534 |
+| 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `sort`, `collate` \| `fastq`, `fixmate`, `markdup`, `cat`, bcftools `mpileup` \| `call`, samtools `mpileup` | 11,698 / 11,698 |
 | 7 | minibwa r429 (`0.7-r429-dirty`, GenACGT's aligner): `index` (default, `-l`, `-b`), `map` (GenACGT's arguments: `-t`, `-Y`, `-R`, `-H`, `-K`; paired files, one file, stdin), and its own BAM output (`--rs-fixmate`, `--rs-output-fmt`) against `minibwa | samtools fixmate | samtools view` | 106 / 106 |
 | 8 | `coverage` (GenACGT's arguments: `-r` per contig, `--reference` for CRAM, `view -u \| coverage -`; the table, the histogram `-m`/`-A`/`-D`/`-w`, `-q`, `-Q`, `-l`, `-d`, `--min-depth`, `--ff`/`--rf`, `-H`, `-o`, `-b`, several inputs) | 7,220 / 7,220 |
 
@@ -67,9 +67,15 @@ ported, with `embed_ref`, `no_ref`, the slicing options, `multi_seq_per_slice`, 
 `use_rans`. With `-@` containers are encoded on threads and their blocks compressed in parallel, and the bytes stay
 those written without threads (samtools' own change from run to run at `-@ 2` and above). `embed_ref=2` (a reference built from the
 reads, which samtools also falls back to when the reference lacks a sequence) is ported. Not ported: `small`, `archive`,
-bzip2/lzma/fqzcomp/arithmetic codecs and CRAM 2.x output; each fails with "not supported by this port".
+bzip2/lzma/fqzcomp/arithmetic codecs and CRAM 2.x output (but `cat` of CRAM 2.x inputs, which copies their containers);
+each fails with "not supported by this port".
 
-Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge, cat and reheader), SAM text or FASTQ/FASTA, CRAM
+`cat` joins CRAM files (since 0.2.0), samtools' output byte for byte: a build's CRAM written in pieces side by side,
+`samtools cat -o joined.cram piece1.cram piece2.cram ...` (`-o -`, `--no-PG`, `-h FILE`, `-b LIST` too). Each piece's
+containers are copied as they are, the pieces' CRAM versions must agree, and a piece whose only @RG is not the
+output's first has its read group renumbered as samtools does. Not ported: `-r`, `-p` and `-q` on CRAM input.
+
+Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge and reheader), SAM text or FASTQ/FASTA, CRAM
 output only from `view`, `import`, `markdup` and `sort`, and BAM indexes are BAI only (no CSI). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
 besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
 (`STATUS.md` in hts-conformance).

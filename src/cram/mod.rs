@@ -12,6 +12,7 @@
 
 pub mod arith;
 pub mod bz2;
+pub mod cat;
 pub mod codec;
 pub mod encode;
 pub mod fqzcomp;

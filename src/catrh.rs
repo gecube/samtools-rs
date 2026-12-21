@@ -55,27 +55,79 @@ pub fn read_header_file(path: &str) -> Result<Header, HdrFileErr> {
 }
 
 
-/// The format of a cat input; "-" (stdin) is detected from its first bytes, read into the source kept in `stdin`
-/// for the read that follows (once: a second "-" reads what is left).
-fn cat_detect(f: &str, stdin: &mut Option<Src>) -> std::io::Result<Format> {
+/// An input as sam_open gives it to cat: the format hts_hopen detected (opening a CRAM reads its file definition
+/// and header, as cram_dopen does).
+enum Opened {
+    Bam(Src),
+    Cram(Box<crate::cram::CramReader>),
+    Other,
+}
+
+/// sam_open(f, "r"): Err(errno) after htslib's messages. A BAM or CRAM file is recognised from its first bytes
+/// (detect_path) and opened afresh; stdin, and a file of another kind, through textin's detection.
+fn sam_open(f: &str) -> Result<Opened, i32> {
+    use crate::textin::Kind;
+    let failed = |e: std::io::Error| {
+        let errno = e.raw_os_error().unwrap_or(crate::hts::EINVAL);
+        hts_err!("[E::hts_open_format] Failed to open file \"{f}\" : {}", crate::hts::strerror_text(errno));
+        errno
+    };
     if f != "-" {
-        return detect_path(f).map(|(k, _)| k);
+        match detect_path(f).map_err(failed)?.0 {
+            Format::Bam => return open_src(f).map(Opened::Bam).map_err(failed),
+            Format::Cram => {
+                let src = open_src(f).map_err(failed)?;
+                return crate::cram::CramReader::open(src, f).map(|c| Opened::Cram(Box::new(c)));
+            }
+            _ => {}
+        }
     }
-    if stdin.is_some() {
-        return Ok(Format::Bam);
+    let (kind, compressed, mut src) = crate::textin::open_detect(f).map_err(failed)?;
+    match kind {
+        Kind::Bam => Ok(Opened::Bam(src)),
+        Kind::Cram => crate::cram::CramReader::open(src, f).map(|c| Opened::Cram(Box::new(c))),
+        Kind::Other if !compressed && src.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false) => {
+            crate::hts::refuse_unknown_format(f);
+            Err(crate::hts::ENOEXEC)
+        }
+        _ => Ok(Opened::Other),
     }
-    let (kind, _, src) = crate::textin::open_detect(f)?;
-    *stdin = Some(src);
-    Ok(match kind {
-        crate::textin::Kind::Bam => Format::Bam,
-        crate::textin::Kind::Cram => Format::Cram,
-        crate::textin::Kind::Empty => Format::Empty,
-        _ => Format::Other,
-    })
+}
+
+/// cat_check_merge_hdr's merge of one input's header into the output's: each @RG line whose ID the output lacks is
+/// added; for CRAM, an input with more than one @RG whose list is as long as the output's must have them in the
+/// same order. Err after its message.
+fn merge_rg(nh: &mut Header, old: &mut Header, f: &str, cram: bool) -> Result<(), ()> {
+    let Ok(ohr) = old.hrecs_mut() else { return Ok(()) };
+    let old_names = ohr.rg_names();
+    for (ki, name) in old_names.iter().enumerate() {
+        let Ok(nhr) = nh.hrecs_mut() else { return Ok(()) };
+        if nhr.rg_index(name).is_some() {
+            continue;
+        }
+        let text = ohr.find_type_pos(b"RG", ki).map(|l| ohr.line_text(l));
+        if text.is_none_or(|t| nhr.parse_lines(&t).is_err()) {
+            eprintln!(
+                "[cat_check_merge_hdr] ERROR: failed to add @RG line 'ID:{}' from file '{f}'",
+                String::from_utf8_lossy(name)
+            );
+            return Err(());
+        }
+        nh.rebuild_target_arrays();
+    }
+    if cram && old_names.len() > 1 {
+        let new_names = nh.hrecs_mut().map(|h| h.rg_names()).unwrap_or_default();
+        if new_names.len() == old_names.len() && new_names != old_names {
+            eprintln!("[cat_check_merge_hdr] ERROR: Same size @RG lists but differing order / contents");
+            return Err(());
+        }
+    }
+    Ok(())
 }
 
 pub fn cat_main(args: &[Vec<u8>]) -> i32 {
-    // SAM_OPT_GLOBAL_OPTIONS as bam_cat.c lists them (for getopt's messages); the port takes --verbosity of them
+    // SAM_OPT_GLOBAL_OPTIONS('-', '-', '-', 0, '-', '-'): of the global options cat takes --output-fmt-option
+    // (CRAM output), --write-index (ignored) and --verbosity; the others are '?', the usage.
     let longs = [
         lo("input-fmt", Required, 2001),
         lo("input-fmt-option", Required, 2002),
@@ -99,6 +151,10 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
     let mut no_pg = false;
     let mut hfile: Option<Header> = None;
     let mut infns: Vec<String> = Vec::new();
+    let mut oo = crate::alnout::OutOpts::default();
+    let (mut want_usage, mut ret) = (false, 0);
+    // -r, -p and -q (CRAM only; bam_cat ignores them), -f (only with -r)
+    let mut cram_filter = false;
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         let s = String::from_utf8_lossy(&a).into_owned();
@@ -126,65 +182,65 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
                 }
                 Err(_) => {
                     eprintln!("samtools cat: Invalid file list \"{s}\"");
-                    return 1;
+                    ret = 1;
                 }
             },
-            1002 => {
-                if !crate::hts::parse_verbosity(&a) {
-                    usage();
-                    return 1;
-                }
-            }
-            2001..=2007 => {
-                eprintln!("samtools cat: option not supported by this port");
-                return 1;
-            }
-            _ => {
-                eprintln!("samtools cat: CRAM options are not supported by this port");
-                return 1;
-            }
+            c if c == b'r' as i32 || c == b'p' as i32 || c == b'q' as i32 => cram_filter = true,
+            c if c == b'f' as i32 => {}
+            1002 => want_usage |= !crate::hts::parse_verbosity(&a),
+            2004 => want_usage |= oo.output_fmt_option(&a).is_err(),
+            2007 => {}
+            _ => want_usage = true,
         }
     }
     infns.extend(p.operands.iter().map(|v| String::from_utf8_lossy(v).into_owned()));
-    if infns.is_empty() {
+    if infns.is_empty() || want_usage {
         usage();
         return 1;
     }
-    // "-" is stdin: detected from its first bytes, which stay buffered for the read that follows.
-    let mut stdin_src: Option<Src> = None;
-    match cat_detect(&infns[0], &mut stdin_src).map(|k| (k, ())) {
-        Ok((Format::Bam, _)) => {}
-        Ok((Format::Cram, _)) => {
-            eprintln!("samtools cat: CRAM input is not supported by this port");
+    let first = match sam_open(&infns[0]) {
+        Ok(x) => x,
+        Err(errno) => {
+            eprintln!("samtools cat: failed to open file '{}': {}", infns[0], crate::hts::strerror_text(errno));
             return 1;
         }
-        Ok(_) => {
+    };
+    let r = match first {
+        Opened::Bam(src) => bam_cat(src, &infns, hfile, &outfn, no_pg),
+        Opened::Cram(_) if cram_filter => {
+            eprintln!("samtools cat: CRAM options -r, -p and -q are not supported by this port");
+            1
+        }
+        Opened::Cram(c) => cram_cat(*c, &infns, hfile, &outfn, &oo, no_pg),
+        Opened::Other => {
             eprintln!("[main_cat] ERROR: input is not BAM or CRAM");
-            return 1;
+            1
         }
-        Err(e) => {
-            eprintln!("samtools cat: failed to open file '{}': {e}", infns[0]);
-            return 1;
-        }
-    }
+    };
+    if r != 0 { r } else { ret }
+}
+
+/// bam_cat: the header from the first file (or -h) plus missing @RG lines, then a block-level copy of each input
+/// without its EOF block.
+fn bam_cat(first: Src, infns: &[String], h: Option<Header>, outfn: &str, no_pg: bool) -> i32 {
     // cat_check_merge_hdr
-    let mut new_h: Option<Header> = hfile;
+    let mut new_h: Option<Header> = h;
     let mut inputs = Vec::new();
-    for f in &infns {
-        if !matches!(cat_detect(f, &mut stdin_src), Ok(Format::Bam)) {
-            eprintln!("samtools cat: File {f} is of different format!");
-            return 1;
-        }
-        let src = match stdin_src.take() {
-            Some(src) if f == "-" => Ok(src),
-            other => {
-                stdin_src = other;
-                open_src(f)
-            }
-        };
-        let Ok(src) = src else {
-            eprintln!("samtools cat: fail to open file '{f}'");
-            return 1;
+    let mut first = Some(first);
+    for f in infns {
+        let src = match first.take() {
+            Some(s) => s,
+            None => match sam_open(f) {
+                Ok(Opened::Bam(s)) => s,
+                Ok(_) => {
+                    eprintln!("samtools cat: File {f} is of different format!");
+                    return 1;
+                }
+                Err(errno) => {
+                    eprintln!("samtools cat: fail to open file '{f}': {}", crate::hts::strerror_text(errno));
+                    return 1;
+                }
+            },
         };
         let mut rd = Bgzf::new(src, 0);
         let Ok(mut old) = Header::read(&mut rd) else {
@@ -194,32 +250,15 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
         match new_h.as_mut() {
             None => new_h = Some(old),
             Some(nh) => {
-                if let Ok(ohr) = old.hrecs_mut() {
-                    let n = ohr.count_lines(b"RG");
-                    for ki in 0..n {
-                        let Some(line) = ohr.find_type_pos(b"RG", ki) else { continue };
-                        let name = ohr.tag_value(line, b"ID").unwrap_or_default();
-                        let text = ohr.line_text(line);
-                        match nh.hrecs_mut() {
-                            Ok(nhr) => {
-                                if nhr.find_type_id(b"RG", Some(b"ID"), &name).is_none() {
-                                    if nhr.parse_lines(&text).is_err() {
-                                        eprintln!("[cat_check_merge_hdr] ERROR: failed to add @RG line from file '{f}'");
-                                        return 1;
-                                    }
-                                    nh.rebuild_target_arrays();
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
+                if merge_rg(nh, &mut old, f, false).is_err() {
+                    return 1;
                 }
             }
         }
         inputs.push((f.clone(), rd));
     }
     let mut nh = new_h.unwrap();
-    let mut out = match open_out(Some(&outfn)) {
+    let mut out = match open_out(Some(outfn)) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("samtools cat: fail to open output file '{outfn}': {e}");
@@ -280,6 +319,158 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
     if out.write_all(&BGZF_EOF).is_err() || out.flush().is_err() {
         return 1;
     }
+    0
+}
+
+/// hts_close of cram_cat's inputs: the others (cram_cat's closefiles), then the first (main_cat), each with
+/// htslib's warning when its data ended without the EOF container.
+fn close_inputs(mut files: Vec<crate::cram::CramReader>) {
+    let first = if files.is_empty() { None } else { Some(files.remove(0)) };
+    drop(files);
+    drop(first);
+}
+
+/// A CRAM version string cram_set_option(CRAM_OPT_VERSION) takes: cat sets the inputs' version over it.
+fn cram_version_ok(v: &[u8]) -> bool {
+    match crate::cram::writer::CramOpts::from_options(&[(b"version".to_vec(), v.to_vec())], None) {
+        Ok(_) => true,
+        Err(m) => !m.starts_with("[E::"),
+    }
+}
+
+/// cram_cat without a region or part: the inputs' versions must agree and their headers merge
+/// (cat_check_merge_hdr); the output, opened as sam_open_format(out, "wc1") with the output options and set to the
+/// inputs' version, gets the merged header (with @PG unless --no-PG) and each input's containers as
+/// CramReader::cat_copy copies them, then the EOF container.
+fn cram_cat(first: crate::cram::CramReader, infns: &[String], h: Option<Header>, outfn: &str, oo: &crate::alnout::OutOpts, no_pg: bool) -> i32 {
+    let mut files = vec![first];
+    let r = cram_cat_files(&mut files, infns, h, outfn, oo, no_pg);
+    close_inputs(files);
+    r
+}
+
+fn cram_cat_files(
+    files: &mut Vec<crate::cram::CramReader>,
+    infns: &[String],
+    h: Option<Header>,
+    outfn: &str,
+    oo: &crate::alnout::OutOpts,
+    no_pg: bool,
+) -> i32 {
+    use crate::cram::cat::CatErr;
+    use crate::cram::writer::{CramOpts, CramWriter, strerror};
+    // cat_check_merge_hdr
+    let mut new_h = h;
+    let (mut vmaj, mut vmin) = (-1i32, -1i32);
+    for (i, f) in infns.iter().enumerate() {
+        if i > 0 {
+            match sam_open(f) {
+                Ok(Opened::Cram(c)) => files.push(*c),
+                Ok(_) => {
+                    eprintln!("samtools cat: File {f} is of different format!");
+                    return 1;
+                }
+                Err(errno) => {
+                    eprintln!("samtools cat: fail to open file '{f}': {}", crate::hts::strerror_text(errno));
+                    return 1;
+                }
+            }
+        }
+        let c = files.last().unwrap();
+        let (maj, min) = (c.major as i32, c.minor as i32);
+        if (vmaj != -1 && vmaj != maj) || (vmin != -1 && vmin != min) {
+            eprintln!("[cat_check_merge_hdr] ERROR: input files have differing version numbers.");
+            return 1;
+        }
+        (vmaj, vmin) = (maj, min);
+        let mut old = c.header();
+        match new_h.as_mut() {
+            None => new_h = Some(old),
+            Some(nh) => {
+                if merge_rg(nh, &mut old, f, true).is_err() {
+                    return 1;
+                }
+            }
+        }
+    }
+    let mut nh = new_h.unwrap();
+
+    // sam_open_format(outcram, "wc1", &ga->out): level 1 unless an option sets another; the version the inputs have
+    // replaces any version= given (only a malformed one fails).
+    let list: Vec<(Vec<u8>, Vec<u8>)> = oo.list.iter().filter(|(k, v)| !(k == b"version" && cram_version_ok(v))).cloned().collect();
+    let opts = CramOpts::from_options(&list, Some(1));
+    if let Err(m) = &opts
+        && !m.starts_with("[E::")
+    {
+        eprintln!("samtools cat: {m}");
+        return 1;
+    }
+    // hopen creates the file before the options are applied (a bad one leaves it empty)
+    let w = match open_out(Some(outfn)) {
+        Ok(w) => w,
+        Err(e) => {
+            let m = strerror(&e);
+            hts_err!("[E::hts_open_format] Failed to open file \"{outfn}\" : {m}");
+            eprintln!("samtools cat: fail to open output file '{outfn}': {m}");
+            return 1;
+        }
+    };
+    let (mut co, opt_ref) = match opts {
+        Ok(x) => x,
+        Err(m) => {
+            eprintln!("{m}");
+            eprintln!("[E::hts_open_format] Failed to open file \"{outfn}\" : Invalid argument");
+            eprintln!("samtools cat: fail to open output file '{outfn}': Invalid argument");
+            return 1;
+        }
+    };
+    if let Some(rf) = opt_ref.as_ref()
+        && CramWriter::check_reference(rf).is_err()
+    {
+        eprintln!("[E::hts_open_format] Failed to open file \"{outfn}\" : Invalid argument");
+        eprintln!("samtools cat: fail to open output file '{outfn}': Invalid argument");
+        return 1;
+    }
+    co.set_version(vmaj, vmin);
+    let mut cw = CramWriter::new(w, outfn, co);
+    // cram_cat's closefiles: the output closed (its EOF container written) whatever happened, its result unused.
+    let fail = |mut cw: CramWriter| {
+        let _ = cw.close();
+        1
+    };
+    if !no_pg && nh.add_pg_line(Some(&crate::arg_list())).is_err() {
+        return fail(cw);
+    }
+    if cw.write_header(&nh, opt_ref.as_deref()).is_err() {
+        eprintln!("samtools cat: Couldn't write header");
+        return fail(cw);
+    }
+    for c in files.iter_mut() {
+        // The RG renumbering an input with one @RG needs: its index in the output header.
+        let mut old = c.header();
+        let new_rg = match old.hrecs_mut() {
+            Ok(oh) if oh.count_lines(b"RG") == 1 => {
+                let name = oh.rg_names().swap_remove(0);
+                match nh.hrecs_mut().ok().and_then(|h| h.rg_index(&name)) {
+                    Some(i) => i as i32,
+                    None => {
+                        eprintln!("samtools cat: fail to find @RG line '{}' in the new header", String::from_utf8_lossy(&name));
+                        return fail(cw);
+                    }
+                }
+            }
+            _ => 0,
+        };
+        match c.cat_copy(new_rg, &mut |b| cw.write_raw(b)) {
+            Ok(()) => {}
+            Err(CatErr::Rg) => {
+                eprintln!("samtools cat: Cannot change RG number\n");
+                return fail(cw);
+            }
+            Err(CatErr::Fail) => return fail(cw),
+        }
+    }
+    let _ = cw.close();
     0
 }
 
