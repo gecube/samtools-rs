@@ -47,7 +47,7 @@ index's bytes and the SAM's are compared (the @PG line included); `[M::...]` pro
 |---|---|
 | samtools `view` (`-L` and `-M`, the mixed-sample split's, since 0.2.0), `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import`, `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit; since 0.1.4, BAQ since 0.1.5), `coverage` (since 0.1.4) | |
 | bcftools `view`, `query`, `index`, `sort`, `concat` (with `--naive`), `filter`, `mpileup`, `call`, `convert --gvcf2vcf` (since 0.1.4), `consensus` (since 0.2.0: the mitochondrion's sequence, every option) | the other `convert` modes |
-| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup, and `cat` since 0.2.0; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, and by `sort` since 0.1.8: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of merge and the others, and the `small`/`archive` profiles; CRAM into merge, reheader; `cat -r`/`-p`/`-q` on CRAM |
+| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup, and `cat` since 0.2.0, with `-r`/`-p`/`-q` since 0.2.2; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, and by `sort` since 0.1.8: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of merge and the others, and the `small`/`archive` profiles; CRAM into merge, reheader |
 | minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
@@ -198,8 +198,21 @@ kept); no .crai is written (`samtools index joined.cram` makes one). Pieces of o
 nothing is changed in them. A piece whose only @RG is not the first of the joined header's (pieces of different read
 groups) has its RG renumbered in every container, which samtools can do only when the read group is the same for every
 read of a container (all of them that @RG, or all of them none: then all get it); otherwise both fail with "Cannot
-change RG number". `-r`, `-p` and `-q` (a region or part of a CRAM) are
-not ported and fail with "not supported by this port".
+change RG number".
+
+### Cutting a region out of a CRAM with `cat -r` (since 0.2.2)
+
+`samtools cat -r chrY -o chrY.cram build.cram` (and `-r chrM`) runs on the port and gives samtools 1.25's file byte for
+byte. It needs the CRAM's index (`build.cram.crai`; not from stdin). The containers inside the region are copied
+without decoding; a container that is only partly inside (at most one at each end, or a multi-reference one with
+several contigs) is decoded and the region's reads are encoded again as one container, so the reference must be found
+as for `view` (the @SQ M5/UR, REF_PATH; there is no `--reference` for cat); `-f` copies those whole instead (faster, a
+few reads outside the region). A whole contig of a sorted CRAM is mostly copied: the cut is near-instant on a whole
+genome. The rest of samtools' options work too: `-r chr:beg-end`, `-r '*'` (unmapped), `-r '#:A-B'` (containers by
+number), `-p N/M` (part N of M of the region's containers), `-q` (the number of containers, the first and the last),
+`--no-PG`, `-o -`, `--output-fmt-option level=N` (for the containers encoded again). As in samtools, `-p` without `-r`
+copies the whole file for `1/M` and nothing for higher N (a samtools quirk), and a contig with no reads in the index
+fails with "Failed to query index".
 
 ## minibwa
 

@@ -1,7 +1,9 @@
 //! cram_index.c: the .crai, written (`cram_index_build`, `cram_index_container`, `cram_index_slice`,
 //! `cram_index_build_multiref`) through bgzf's "wg" mode (plain gzip from zlib's deflate, in BGZF_BLOCK_SIZE
-//! pieces with Z_PARTIAL_FLUSH, then Z_FINISH), read back (`cram_index_load` into its nested containment list) and
-//! queried (`cram_index_query` for the first slice of a range).
+//! pieces with Z_PARTIAL_FLUSH, then Z_FINISH), read back (`cram_index_load` into its nested containment list,
+//! `link_index` threading it) and queried: `cram_index_query` for the first slice of a range, and for samtools cat
+//! `cram_index_query_last`, `cram_index_extents`, `cram_num_containers_between`, `cram_container_num2offset` and
+//! `cram_container_offset2num`.
 
 use std::ffi::{c_char, c_int, c_ulong, c_void};
 
@@ -142,7 +144,11 @@ struct Node {
 pub struct Crai {
     nodes: Vec<Node>,
     tops: Vec<usize>,
+    /// link_index: each entry's e_next, the entry after it in a walk of tops[0], tops[1], ... (NONE: the last).
+    next: Vec<usize>,
 }
+
+const NONE: usize = usize::MAX;
 
 fn kget(s: &[u8], p: &mut usize) -> Option<i64> {
     while *p < s.len() && (s[*p] == b' ' || s[*p] == b'\t') {
@@ -179,7 +185,7 @@ impl Crai {
         if text.is_empty() {
             return None;
         }
-        let mut c = Crai { nodes: Vec::new(), tops: Vec::new() };
+        let mut c = Crai { nodes: Vec::new(), tops: Vec::new(), next: Vec::new() };
         let root = |c: &mut Crai, refid: i32| -> usize {
             c.nodes.push(Node { e: Entry { refid, start: i32::MIN, end: i32::MAX, offset: 0, slice: 0, len: 0 }, kids: Vec::new() });
             c.nodes.len() - 1
@@ -253,22 +259,143 @@ impl Crai {
             }
             pos += 1;
         }
+        c.link();
         Some(c)
+    }
+
+    /// The entries (not the dummy roots) in pre-order, the roots taken in the order given.
+    fn walk(&self, roots: impl Iterator<Item = usize>, f: &mut dyn FnMut(usize)) {
+        let mut stack = Vec::new();
+        for t in roots {
+            stack.push(t);
+            while let Some(n) = stack.pop() {
+                if self.nodes[n].e.offset != 0 {
+                    f(n);
+                }
+                stack.extend(self.nodes[n].kids.iter().rev());
+            }
+        }
+    }
+
+    /// link_index: e_next through the nested lists of tops[0] (unmapped), tops[1], ...
+    fn link(&mut self) {
+        let mut next = vec![NONE; self.nodes.len()];
+        let mut last = NONE;
+        self.walk(self.tops.iter().copied(), &mut |n| {
+            if last != NONE {
+                next[last] = n;
+            }
+            last = n;
+        });
+        self.next = next;
+    }
+
+    /// The entry offsets in the order cram_num_containers_between and the container number functions walk them:
+    /// tops[1], tops[2], ..., then tops[0] ("*" last).
+    fn container_order(&self) -> Vec<i64> {
+        let n = self.tops.len();
+        let mut v = Vec::new();
+        self.walk((0..n).map(|i| self.tops[if i + 1 == n { 0 } else { i + 1 }]), &mut |k| v.push(self.nodes[k].e.offset));
+        v
+    }
+
+    /// cram_num_containers_between: (number, first, last) of the distinct containers whose offset is in
+    /// cstart..=cend (cend 0: no end), numbered from zero; with none, first and last are -1 and the number 1.
+    pub fn num_containers_between(&self, cstart: i64, cend: i64) -> (i64, i64, i64) {
+        let (mut nc, mut last_pos, mut first, mut last) = (0i64, -99i64, -1i64, -1i64);
+        for off in self.container_order() {
+            if off != last_pos {
+                if off >= cstart && (cend == 0 || off <= cend) {
+                    if first < 0 {
+                        first = nc;
+                    }
+                    last = nc;
+                }
+                nc += 1;
+            }
+            last_pos = off;
+        }
+        (last - first + 1, first, last)
+    }
+
+    /// cram_num_containers
+    pub fn num_containers(&self) -> i64 {
+        self.num_containers_between(0, 0).0
+    }
+
+    /// cram_container_num2offset: the offset of container `num` (counted from zero), or -1.
+    pub fn num2offset(&self, num: i64) -> i64 {
+        let (mut nc, mut last_pos) = (0i64, -9i64);
+        for off in self.container_order() {
+            if off != last_pos {
+                if nc == num {
+                    return off;
+                }
+                nc += 1;
+            }
+            last_pos = off;
+        }
+        -1
+    }
+
+    /// cram_container_offset2num: the number of the first container at `pos` or after, or -1.
+    pub fn offset2num(&self, pos: i64) -> i64 {
+        let (mut nc, mut last_pos) = (0i64, -9i64);
+        for off in self.container_order() {
+            if off != last_pos {
+                if off >= pos {
+                    return nc;
+                }
+                nc += 1;
+            }
+            last_pos = off;
+        }
+        -1
+    }
+
+    /// cram_index_query continuing `from`: the next entry in the linked list, if it is on `refid` and starts at
+    /// `pos` or before.
+    fn query_from(&self, from: usize, refid: i32, pos: i64) -> Option<usize> {
+        let refid = if refid == -2 { -1 } else { refid };
+        let n = self.next[from];
+        if n != NONE && self.nodes[n].e.refid == refid && (self.nodes[n].e.start as i64) <= pos { Some(n) } else { None }
+    }
+
+    /// cram_index_query_last: the last container overlapping `end` (its last entry when one container has several).
+    fn query_last(&self, refid: i32, end: i64) -> Option<usize> {
+        let mut e = self.query_node(refid, end)?;
+        while let Some(n) = self.query_from(e, refid, end) {
+            e = n;
+        }
+        while self.next[e] != NONE && self.nodes[self.next[e]].e.offset == self.nodes[e].e.offset {
+            e = self.next[e];
+        }
+        Some(e)
+    }
+
+    /// cram_index_extents: the offsets of the first and the last container of a range, None where htslib fails.
+    pub fn extents(&self, refid: i32, start: i64, end: i64) -> Option<(i64, i64)> {
+        let first = self.nodes[self.query_node(refid, start)?].e.offset;
+        let last = self.nodes[self.query_last(refid, end)?].e.offset;
+        Some((first, last))
     }
 
     /// cram_index_query(fd, refid, pos, NULL): the first slice to read for a range (HTS_IDX_* specials too).
     pub fn query(&self, refid: i32, pos: i64) -> Option<Entry> {
+        self.query_node(refid, pos).map(|n| self.nodes[n].e)
+    }
+
+    fn query_node(&self, refid: i32, pos: i64) -> Option<usize> {
         let (refid, pos) = match refid {
             -5 | -4 => return None,
             -1 | -2 => (-1, -1i64),
             -3 => {
-                let mut best: Option<Entry> = None;
+                let mut best: Option<usize> = None;
                 for &t in &self.tops {
-                    if let Some(&k) = self.nodes[t].kids.first() {
-                        let e = self.nodes[k].e;
-                        if best.is_none_or(|b| e.offset < b.offset) {
-                            best = Some(e);
-                        }
+                    if let Some(&k) = self.nodes[t].kids.first()
+                        && best.is_none_or(|b| self.nodes[k].e.offset < self.nodes[b].e.offset)
+                    {
+                        best = Some(k);
                     }
                 }
                 return best;
@@ -305,6 +432,76 @@ impl Crai {
         while ((i + 1) as usize) < from.kids.len() && (e(i as usize).refid < refid || (e(i as usize).end as i64) < pos) {
             i += 1;
         }
-        Some(*e(i as usize))
+        Some(from.kids[i as usize])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The .crai htslib 1.25 wrote for a CRAM of 40 contigs (40 reads each) in containers of 200 records, multi-reference
+    /// ones among them (two lines at one offset), and 30 unmapped reads at the end.
+    const CRAI: &str = "0 1 151 606 165 1938\n1 1 162 2729 162 2731\n2 12 166 5642 163 4697\n3 28 168 5642 163 4697\n\
+4 45 162 10525 166 2635\n5 57 165 13347 156 5315\n6 72 167 13347 156 5315\n7 88 165 18842 166 2631\n\
+8 102 170 21660 154 5272\n9 121 166 21660 154 5272\n10 136 169 27110 163 2554\n11 155 166 29849 157 4865\n\
+12 170 161 29849 157 4865\n13 180 161 34895 166 2458\n14 190 164 37541 157 5017\n15 203 162 37541 157 5017\n\
+16 214 161 42739 163 2778\n17 224 161 45702 168 5317\n18 234 163 45702 168 5317\n19 246 161 51211 163 2459\n\
+20 257 159 53855 173 5177\n21 266 159 53855 173 5177\n22 274 160 59229 168 2881\n23 283 159 62300 178 5269\n\
+24 292 161 62300 178 5269\n25 303 157 67771 168 2803\n26 309 160 70764 154 4981\n27 318 160 70764 154 4981\n\
+28 328 158 75923 163 2784\n29 336 160 78892 163 5436\n30 345 158 78892 163 5436\n31 352 162 84515 163 2828\n\
+32 363 157 87528 163 5483\n33 369 159 87528 163 5483\n34 377 159 93198 163 2812\n35 386 160 96195 163 5360\n\
+36 395 161 96195 163 5360\n37 405 157 101742 168 2588\n38 412 159 104520 157 5198\n39 421 159 104520 157 5198\n\
+-1 0 0 109899 206 1884\n";
+
+    const POS_MAX: i64 = ((i32::MAX as i64) << 32) | i32::MAX as i64;
+
+    /// Each test its own file: the tests of one process run in parallel and share its pid.
+    fn load(name: &str) -> Crai {
+        let p = std::env::temp_dir().join(format!("srs-crai-{}-{name}.crai", std::process::id()));
+        std::fs::write(&p, CRAI).unwrap();
+        let c = Crai::load(p.to_str().unwrap(), 40).unwrap();
+        let _ = std::fs::remove_file(&p);
+        c
+    }
+
+    /// `samtools cat -q [-r REG]` (cram_query_ncont: cram_index_extents, then cram_num_containers_between) as
+    /// samtools 1.25 printed it for this index: the number of containers, the first and the last.
+    #[test]
+    fn query_ncont_as_samtools() {
+        let c = load("ncont");
+        assert_eq!(c.num_containers_between(0, 0), (28, 0, 27));
+        assert_eq!(c.num_containers(), 28);
+        // (tid, beg, end) as hts_parse_region gives them; "*" is HTS_IDX_NOCOOR with 0, 0
+        for (tid, beg, end, want) in [
+            (0, 0, POS_MAX, (1, 0, 0)),       // c1
+            (2, 0, POS_MAX, (1, 2, 2)),       // c3
+            (19, 1999, 9000, (1, 13, 13)),    // c20:2000-9000
+            (39, 0, POS_MAX, (1, 26, 26)),    // c40
+            (-2, 0, 0, (1, 27, 27)),          // *
+            (0, 0, 1, (1, 0, 0)),             // c1:1-1
+            (6, 15999, 16500, (1, 4, 4)),     // c7:16000-16500
+            (38, 0, 16569, (1, 26, 26)),      // c39:1-16569
+        ] {
+            let (s, e) = c.extents(tid, beg, end).unwrap();
+            assert_eq!(c.num_containers_between(s, e), want, "tid {tid} {beg}-{end}");
+        }
+    }
+
+    /// Container numbers and offsets: each container's number back from its offset, "*" (the unmapped container at
+    /// the end of the file) last.
+    #[test]
+    fn container_numbers() {
+        let c = load("cnum");
+        for k in 0..28 {
+            let off = c.num2offset(k);
+            assert!(off > 0);
+            assert_eq!(c.offset2num(off), k);
+        }
+        assert_eq!(c.num2offset(27), 109899);
+        assert_eq!(c.num2offset(2), 5642);
+        assert_eq!(c.num2offset(28), -1);
+        assert_eq!(c.offset2num(109900), -1);
+        assert_eq!(c.offset2num(5643), 3);
     }
 }

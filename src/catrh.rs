@@ -153,8 +153,8 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
     let mut infns: Vec<String> = Vec::new();
     let mut oo = crate::alnout::OutOpts::default();
     let (mut want_usage, mut ret) = (false, 0);
-    // -r, -p and -q (CRAM only; bam_cat ignores them), -f (only with -r)
-    let mut cram_filter = false;
+    // -r, -p, -f and -q: CRAM only (bam_cat ignores them)
+    let (mut reg, mut part, mut fast, mut query) = (None::<Vec<u8>>, None::<Vec<u8>>, false, false);
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         let s = String::from_utf8_lossy(&a).into_owned();
@@ -185,8 +185,10 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
                     ret = 1;
                 }
             },
-            c if c == b'r' as i32 || c == b'p' as i32 || c == b'q' as i32 => cram_filter = true,
-            c if c == b'f' as i32 => {}
+            c if c == b'r' as i32 => reg = Some(a.clone()),
+            c if c == b'p' as i32 => part = Some(a.clone()),
+            c if c == b'f' as i32 => fast = true,
+            c if c == b'q' as i32 => query = true,
             1002 => want_usage |= !crate::hts::parse_verbosity(&a),
             2004 => want_usage |= oo.output_fmt_option(&a).is_err(),
             2007 => {}
@@ -207,11 +209,14 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
     };
     let r = match first {
         Opened::Bam(src) => bam_cat(src, &infns, hfile, &outfn, no_pg),
-        Opened::Cram(_) if cram_filter => {
-            eprintln!("samtools cat: CRAM options -r, -p and -q are not supported by this port");
-            1
+        Opened::Cram(c) if query => {
+            drop(c);
+            cram_query_ncont(&infns, reg.as_deref())
         }
-        Opened::Cram(c) => cram_cat(*c, &infns, hfile, &outfn, &oo, no_pg),
+        Opened::Cram(c) => {
+            let f = crate::cram::cat::Filter { reg: reg.as_deref(), part: part.as_deref(), fast };
+            cram_cat(*c, &infns, hfile, &outfn, &oo, no_pg, &f)
+        }
         Opened::Other => {
             eprintln!("[main_cat] ERROR: input is not BAM or CRAM");
             1
@@ -338,13 +343,44 @@ fn cram_version_ok(v: &[u8]) -> bool {
     }
 }
 
-/// cram_cat without a region or part: the inputs' versions must agree and their headers merge
-/// (cat_check_merge_hdr); the output, opened as sam_open_format(out, "wc1") with the output options and set to the
-/// inputs' version, gets the merged header (with @PG unless --no-PG) and each input's containers as
-/// CramReader::cat_copy copies them, then the EOF container.
-fn cram_cat(first: crate::cram::CramReader, infns: &[String], h: Option<Header>, outfn: &str, oo: &crate::alnout::OutOpts, no_pg: bool) -> i32 {
+/// samtools cat -q (cram_query_ncont): for each input, its name, number of containers, first and last container
+/// (of REG with -r) on stdout; the first failure ends it with samtools' message.
+fn cram_query_ncont(infns: &[String], reg: Option<&[u8]>) -> i32 {
+    use std::io::Write;
+    for f in infns {
+        let mut c = match sam_open(f) {
+            Ok(Opened::Cram(c)) => *c,
+            Ok(_) => return 1,
+            Err(errno) => {
+                eprintln!("samtools cat: Couldn't open file {f}: {}", crate::hts::strerror_text(errno));
+                return 1;
+            }
+        };
+        match c.cat_query(f, reg) {
+            Ok(line) => {
+                let _ = std::io::stdout().lock().write_all(line.as_bytes());
+            }
+            Err(()) => return 1,
+        }
+    }
+    0
+}
+
+/// cram_cat: the inputs' versions must agree and their headers merge (cat_check_merge_hdr); the output, opened as
+/// sam_open_format(out, "wc1") with the output options and set to the inputs' version, gets the merged header (with
+/// @PG unless --no-PG) and each input's containers as CramReader::cat_copy copies them (CramReader::cat_filtered
+/// with -r or -p), then the EOF container.
+fn cram_cat(
+    first: crate::cram::CramReader,
+    infns: &[String],
+    h: Option<Header>,
+    outfn: &str,
+    oo: &crate::alnout::OutOpts,
+    no_pg: bool,
+    f: &crate::cram::cat::Filter,
+) -> i32 {
     let mut files = vec![first];
-    let r = cram_cat_files(&mut files, infns, h, outfn, oo, no_pg);
+    let r = cram_cat_files(&mut files, infns, h, outfn, oo, no_pg, f);
     close_inputs(files);
     r
 }
@@ -356,6 +392,7 @@ fn cram_cat_files(
     outfn: &str,
     oo: &crate::alnout::OutOpts,
     no_pg: bool,
+    filt: &crate::cram::cat::Filter,
 ) -> i32 {
     use crate::cram::cat::CatErr;
     use crate::cram::writer::{CramOpts, CramWriter, strerror};
@@ -445,7 +482,7 @@ fn cram_cat_files(
         eprintln!("samtools cat: Couldn't write header");
         return fail(cw);
     }
-    for c in files.iter_mut() {
+    for (c, f) in files.iter_mut().zip(infns) {
         // The RG renumbering an input with one @RG needs: its index in the output header.
         let mut old = c.header();
         let new_rg = match old.hrecs_mut() {
@@ -461,13 +498,23 @@ fn cram_cat_files(
             }
             _ => 0,
         };
-        match c.cat_copy(new_rg, &mut |b| cw.write_raw(b)) {
+        let r = if filt.reg.is_some() || filt.part.is_some() {
+            c.cat_filtered(f, &mut old, new_rg, filt, &mut cw)
+        } else {
+            c.cat_copy(new_rg, &mut |b| cw.write_raw(b))
+        };
+        match r {
             Ok(()) => {}
             Err(CatErr::Rg) => {
                 eprintln!("samtools cat: Cannot change RG number\n");
                 return fail(cw);
             }
             Err(CatErr::Fail) => return fail(cw),
+            // -p past the containers: nothing to do, success, the inputs after this one not read
+            Err(CatErr::Done) => {
+                let _ = cw.close();
+                return 0;
+            }
         }
     }
     let _ = cw.close();

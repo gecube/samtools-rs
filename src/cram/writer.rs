@@ -1308,6 +1308,19 @@ impl CramWriter {
         Ok(())
     }
 
+    /// cram_flush: the container being filled encoded and written now, the next record starting another (samtools
+    /// cat's filtered containers).
+    pub fn flush(&mut self) -> Result<(), ()> {
+        if let Some(mut c) = self.ctr.take() {
+            let version = self.o.major << 8 | self.o.minor;
+            if c.has_slice {
+                c.update_curr_slice(version);
+            }
+            return self.flush_container(c);
+        }
+        Ok(())
+    }
+
     /// cram_close: the last container, the EOF container, the index. Err when anything failed.
     pub fn close(&mut self) -> Result<(), ()> {
         let mut ret = if self.failed { Err(()) } else { Ok(()) };
