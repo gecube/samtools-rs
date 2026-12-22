@@ -860,16 +860,10 @@ impl Loaded {
     }
 }
 
-/// The index path for a VCF/BCF file (bcf_index_load / tbx_index_load order).
+/// The index path for a VCF/BCF file as htslib finds it (hts_idx_check_local): a BCF's CSI only (bcf_index_load2),
+/// a VCF's CSI and then its TBI (tbx_index_load2), each as FILE.ext and then with FILE's last extension replaced.
 pub fn find_index(path: &str, is_bcf: bool) -> Option<String> {
-    let c = if is_bcf { [".csi", ".tbi"] } else { [".tbi", ".csi"] };
-    for ext in c {
-        let p = format!("{}{}", path, ext);
-        if std::fs::metadata(&p).map(|m| !m.is_dir()).unwrap_or(false) {
-            return Some(p);
-        }
-    }
-    None
+    crate::index::idx_check_local(path, if is_bcf { None } else { Some(".tbi") })
 }
 
 /// hts_idx_save_as: the index bytes BGZF-compressed.

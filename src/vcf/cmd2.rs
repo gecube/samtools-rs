@@ -662,25 +662,39 @@ fn index_stats(fname: &str, stats: i32) -> i32 {
             r
         }
     };
-    let is_bcf = r.as_ref().map(|r| r.is_bcf).unwrap_or(false);
-    let low = fname.to_ascii_lowercase();
-    let path = if low.ends_with(".bcf") {
-        format!("{}.csi", fname)
-    } else if low.ends_with(".vcf.gz") {
-        let p = format!("{}.tbi", fname);
-        if std::fs::metadata(&p).is_ok() { p } else { format!("{}.csi", fname) }
-    } else {
-        find_index(fname, is_bcf).unwrap_or_default()
+    // vcf_index_stats: bcf_index_load for a name ending in .bcf, tbx_index_load for one in .vcf.gz (both exact
+    // case), else bcf_index_load and, when it fails, tbx_index_load; each finds its index as hts_idx_check_local
+    // does and warns when it is older than the file (hts_idx_load3).
+    let load = |tbi: bool| {
+        let p = crate::index::idx_check_local(fname, if tbi { Some(".tbi") } else { None })?;
+        crate::index::idx_stale_check(fname, &p);
+        Loaded::load(&p)
     };
-    let Some(l) = Loaded::load(&path) else {
+    let ext = fname.rfind('.');
+    let (l, tbx) = if fname.ends_with(".bcf") {
+        (load(false), false)
+    } else if fname.ends_with(".vcf.gz") && ext.is_some_and(|e| e > 4) {
+        (load(true), true)
+    } else {
+        match load(false) {
+            Some(l) => (Some(l), false),
+            None => (load(true), true),
+        }
+    };
+    let Some(l) = l else {
         return fail(&format!("No index file could be found for '{}'. Use 'bcftools index' to create one\n", fname));
     };
+    // the header is read only for -s: an index from bcf_index_load names no contigs without it
+    if !tbx && stats & 1 == 0 {
+        eprintln!("Warning: cannot determine contig names given the .csi index alone");
+    }
     let names = l.tbx_names();
     let nseq = names.as_ref().map(|n| n.len()).unwrap_or(l.refs.len());
     let stdout = crate::out::open_out(None).unwrap();
     let mut w = std::io::BufWriter::new(stdout);
     let mut sum = 0u64;
-    let hdr = r.as_ref().map(|r| &r.header);
+    // vcf_index_stats reads the header only for -s: without it no contig is named from it, nor has a length
+    let hdr = if stats & 1 != 0 { r.as_ref().map(|r| &r.header) } else { None };
     for tid in 0..nseq {
         let (recs, _, ok) = l.meta_bin_stats(tid as i32);
         sum += recs;

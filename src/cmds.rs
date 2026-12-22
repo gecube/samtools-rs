@@ -328,7 +328,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
             };
         }
     };
-    let idx = if has_index_file { Index::load(&arg_str(&p.operands[1])) } else { Index::load_for_logged(&fname) };
+    let idx = if has_index_file { Index::load_named(&fname, &arg_str(&p.operands[1])) } else { Index::load_for_logged(&fname) };
     let mut o: Vec<u8> = Vec::new();
     match idx {
         Some(idx) => {

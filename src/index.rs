@@ -363,6 +363,46 @@ fn bin_bot(bin: u32) -> u32 {
     (bin - bin_first(l)) << ((N_LVLS - l) * 3)
 }
 
+/// hts_idx_check_local's search for a local file's index, the first name that stat finds: FN.csi, then FN with its
+/// last '.' and what follows replaced by .csi, then the same two with `ext` (".bai" for BAM and SAM, ".tbi" for VCF;
+/// none for the CSI of bcf_index_load). The '.' is the last of the whole name, even in a directory, but not its first
+/// byte.
+pub fn idx_check_local(fname: &str, ext: Option<&str>) -> Option<String> {
+    let dot = fname.rfind('.').filter(|&i| i > 0);
+    for e in std::iter::once(".csi").chain(ext) {
+        let whole = format!("{fname}{e}");
+        if std::fs::metadata(&whole).is_ok() {
+            return Some(whole);
+        }
+        if let Some(i) = dot {
+            let cut = format!("{}{e}", &fname[..i]);
+            if std::fs::metadata(&cut).is_ok() {
+                return Some(cut);
+            }
+        }
+    }
+    None
+}
+
+/// hts_idx_load3's check before it reads an index it was given or found with HTS_IDX_SAVE_REMOTE (sam_index_load*,
+/// tbx_index_load2, bcf_index_load2; not vcf_hdr_read's silent lookup, and never a CRAM's .crai): when the index's
+/// mtime, in whole seconds, is before the data file's, "[W::hts_idx_load3] The index file is older than the data file:
+/// INDEX". Nothing when either cannot be stat'ed (standard input, a missing file).
+pub fn idx_stale_check(fname: &str, fnidx: &str) {
+    if idx_older(fname, fnidx) {
+        hts_warn!("[W::hts_idx_load3] The index file is older than the data file: {fnidx}");
+    }
+}
+
+/// hts_idx_load3's test: both stat, and the index's st_mtime (whole seconds) is before the file's.
+fn idx_older(fname: &str, fnidx: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(fname), std::fs::metadata(fnidx)) {
+        (Ok(m), Ok(i)) => i.mtime() < m.mtime(),
+        _ => false,
+    }
+}
+
 /// A loaded BAI, as hts_idx_load keeps it.
 pub struct Index {
     pub refs: Vec<RefIdx>,
@@ -393,19 +433,24 @@ impl Index {
         None
     }
 
-    /// sam_index_load: load_for, with htslib's error when no index file is found (idx_find_and_load).
+    /// sam_index_load: load_for, with htslib's error when no index file is found (idx_find_and_load), and
+    /// hts_idx_load3's warning when the one it finds is older than the file.
     pub fn load_for_logged(path: &str) -> Option<Index> {
         hts_info!("[I::hts_idx_check_local] Using alignment file '{path}'");
-        let mut cands = vec![format!("{path}.bai"), format!("{path}.csi")];
-        if let Some(stem) = path.rsplit_once('.').map(|(a, _)| a).filter(|a| !a.contains('/') || path.rfind('/') < path.rfind('.')) {
-            cands.push(format!("{stem}.bai"));
-            cands.push(format!("{stem}.csi"));
-        }
-        if path == "-" || !cands.iter().any(|c| std::path::Path::new(c).exists()) {
+        let found = if path == "-" { None } else { idx_check_local(path, Some(".bai")) };
+        let Some(fnidx) = found else {
             hts_err!("[E::idx_find_and_load] Could not retrieve index file for '{path}'");
             return None;
-        }
-        Self::load_for(path)
+        };
+        idx_stale_check(path, &fnidx);
+        // the BAI htslib found; for a CSI (which this port does not read) a BAI beside it, as before
+        if fnidx.ends_with(".bai") { Self::load(&fnidx) } else { Self::load_for(path) }
+    }
+
+    /// sam_index_load2 with the index named: hts_idx_load3's warning when it is older than the file, then load.
+    pub fn load_named(path: &str, fnidx: &str) -> Option<Index> {
+        idx_stale_check(path, fnidx);
+        Self::load(fnidx)
     }
 
     pub fn load(path: &str) -> Option<Index> {
@@ -592,5 +637,73 @@ impl Index {
         }
         off.truncate(l + 1);
         Some(off)
+    }
+}
+
+#[cfg(test)]
+mod idx_lookup_tests {
+    use super::{idx_check_local, idx_older};
+    use std::time::{Duration, SystemTime};
+
+    fn touch(p: &std::path::Path, t: SystemTime) {
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p).unwrap();
+        f.set_modified(t).unwrap();
+    }
+
+    /// hts_idx_check_local (hts.c): FILE.csi, FILE's last extension replaced by .csi, then FILE.bai/.tbi and the
+    /// replaced one; a BCF's CSI has no second extension to try. Each name is created in turn, from the last tried to
+    /// the first, and the newest one created must win.
+    #[test]
+    fn check_local_order() {
+        let d = std::env::temp_dir().join(format!("samtools-rs-idxlookup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let now = SystemTime::now();
+        let bam = d.join("a.bam");
+        touch(&bam, now);
+        let b = bam.to_str().unwrap();
+        assert_eq!(idx_check_local(b, Some(".bai")), None);
+        for n in ["a.bai", "a.bam.bai", "a.csi", "a.bam.csi"] {
+            touch(&d.join(n), now);
+            assert_eq!(idx_check_local(b, Some(".bai")).as_deref(), d.join(n).to_str());
+        }
+        let vcf = d.join("v.vcf.gz");
+        touch(&vcf, now);
+        let v = vcf.to_str().unwrap();
+        for n in ["v.vcf.tbi", "v.vcf.gz.tbi", "v.vcf.csi", "v.vcf.gz.csi"] {
+            touch(&d.join(n), now);
+            assert_eq!(idx_check_local(v, Some(".tbi")).as_deref(), d.join(n).to_str());
+        }
+        let bcf = d.join("y.bcf");
+        touch(&bcf, now);
+        touch(&d.join("y.bcf.tbi"), now);
+        assert_eq!(idx_check_local(bcf.to_str().unwrap(), None), None);
+        touch(&d.join("y.csi"), now);
+        assert_eq!(idx_check_local(bcf.to_str().unwrap(), None).as_deref(), d.join("y.csi").to_str());
+        // the last '.' of the whole name, even in a directory; never the first byte
+        assert_eq!(idx_check_local(".nodot", None), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// hts_idx_load3 compares st_mtime in whole seconds: older by a second warns, the same second or newer does not,
+    /// and a file that cannot be stat'ed is not checked.
+    #[test]
+    fn older_in_whole_seconds() {
+        let d = std::env::temp_dir().join(format!("samtools-rs-idxolder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let (f, i) = (d.join("x.bam"), d.join("x.bam.bai"));
+        let (fs, is) = (f.to_str().unwrap(), i.to_str().unwrap());
+        touch(&f, t + Duration::from_millis(900));
+        touch(&i, t);
+        assert!(!idx_older(fs, is), "same second");
+        touch(&f, t + Duration::from_secs(1));
+        assert!(idx_older(fs, is), "a second older");
+        touch(&i, t + Duration::from_secs(2));
+        assert!(!idx_older(fs, is), "newer");
+        assert!(!idx_older("-", is), "standard input");
+        assert!(!idx_older(fs, d.join("none.bai").to_str().unwrap()), "no index");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

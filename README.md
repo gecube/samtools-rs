@@ -10,12 +10,12 @@ It is an experiment, not a replacement for samtools, and not for clinical or dia
 
 | Slice | Commands | Conformance (hts-conformance) |
 |---|---|---|
-| 1 | `view` (`-L`, `-M` since 0.2.0), `index`, `idxstats`, `flagstat`, `quickcheck` | 51,376 / 51,376 |
+| 1 | `view` (`-L`, `-M` since 0.2.0), `index`, `idxstats`, `flagstat`, `quickcheck` | 51,390 / 51,390 |
 | 2 | `sort`, `merge`, `cat`, `reheader`, `faidx`; `view -N`, `-e`, `@PG` | 32,089 / 32,089 |
 | 3 | `collate`, `fixmate`, `markdup`, `fastq`/`fasta`, `import` | 25,770 / 25,779 (9 known: [samtools#2447](https://github.com/samtools/samtools/issues/2447)) |
-| 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter`, `convert --gvcf2vcf`, `consensus` (every option) | 35,606 / 35,612 (6 known: [bcftools#2629](https://github.com/samtools/bcftools/issues/2629), [#2630](https://github.com/samtools/bcftools/issues/2630)) |
+| 4 | bcftools `view`, `query`, `index`, `sort`, `concat`, `filter`, `convert --gvcf2vcf`, `consensus` (every option) | 35,625 / 35,631 (6 known: [bcftools#2629](https://github.com/samtools/bcftools/issues/2629), [#2630](https://github.com/samtools/bcftools/issues/2630)) |
 | 5 | bcftools `mpileup`, `call` (GenACGT's arguments: gVCF, ploidy, `-R` panels, `-V indels`), and `mpileup-call` (both in one process); samtools `mpileup` (the text pileup) | 820 / 820 |
-| 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `sort`, `collate` \| `fastq`, `fixmate`, `markdup`, `cat`, bcftools `mpileup` \| `call`, samtools `mpileup` | 11,698 / 11,698 |
+| 6 | CRAM input: `view` (regions via .crai), `index` (.crai), `idxstats`, `flagstat`, `quickcheck`, `sort`, `collate` \| `fastq`, `fixmate`, `markdup`, `cat`, bcftools `mpileup` \| `call`, samtools `mpileup` | 11,699 / 11,699 |
 | 7 | minibwa r429 (`0.7-r429-dirty`, GenACGT's aligner): `index` (default, `-l`, `-b`), `map` (GenACGT's arguments: `-t`, `-Y`, `-R`, `-H`, `-K`; paired files, one file, stdin), and its own BAM output (`--rs-fixmate`, `--rs-output-fmt`) against `minibwa | samtools fixmate | samtools view` | 106 / 106 |
 | 8 | `coverage` (GenACGT's arguments: `-r` per contig, `--reference` for CRAM, `view -u \| coverage -`; the table, the histogram `-m`/`-A`/`-D`/`-w`, `-q`, `-Q`, `-l`, `-d`, `--min-depth`, `--ff`/`--rf`, `-H`, `-o`, `-b`, several inputs) | 7,220 / 7,220 |
 
