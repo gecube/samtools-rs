@@ -7,18 +7,7 @@ use std::io::{Read, Write};
 use crate::bam::Header;
 use crate::getopt::{getopt_long, lo, HasArg::*};
 use crate::hts::{BGZF_EOF, Bgzf, Format, Src, detect_path, open_src};
-use crate::out::open_out;
-
-/// BGZF-compresses `data` into blocks (default level), without an EOF block.
-fn bgzf_blocks(data: &[u8]) -> Vec<u8> {
-    if data.is_empty() {
-        return Vec::new();
-    }
-    let mut w = noodles_bgzf::io::Writer::new(Vec::new());
-    let _ = w.write_all(data);
-    let _ = w.flush();
-    w.into_inner()
-}
+use crate::out::{bgzf_blocks, open_out};
 
 /// Why read_header_file failed: sam_open (with the errno it leaves) or sam_hdr_read.
 pub enum HdrFileErr {
@@ -274,13 +263,13 @@ fn bam_cat(first: Src, infns: &[String], h: Option<Header>, outfn: &str, no_pg: 
         return 1;
     }
     let mut hb = Vec::new();
-    if nh.write_bam(&mut hb).is_err() || out.write_all(&bgzf_blocks(&hb)).is_err() {
+    if nh.write_bam(&mut hb).is_err() || bgzf_blocks(&hb).and_then(|b| out.write_all(&b)).is_err() {
         eprintln!("samtools cat: Couldn't write header");
         return 1;
     }
     for (f, rd) in inputs {
         let Some((rem, mut raw)) = rd.into_remainder_and_raw() else { return 1 };
-        if out.write_all(&bgzf_blocks(&rem)).is_err() {
+        if bgzf_blocks(&rem).and_then(|b| out.write_all(&b)).is_err() {
             return 1;
         }
         // bam_cat copies the raw blocks a piece at a time and holds back the last 28 bytes (the EOF block).
@@ -595,12 +584,12 @@ pub fn reheader_main(args: &[Vec<u8>]) -> i32 {
         return 1;
     }
     let mut hb = Vec::new();
-    if h.write_bam(&mut hb).is_err() || out.write_all(&bgzf_blocks(&hb)).is_err() {
+    if h.write_bam(&mut hb).is_err() || bgzf_blocks(&hb).and_then(|b| out.write_all(&b)).is_err() {
         eprintln!("samtools reheader: Couldn't write header");
         return 1;
     }
     let Some((rem, mut raw)) = rd.into_remainder_and_raw() else { return 1 };
-    if out.write_all(&bgzf_blocks(&rem)).is_err() {
+    if bgzf_blocks(&rem).and_then(|b| out.write_all(&b)).is_err() {
         return 1;
     }
     let mut buf = vec![0u8; 1 << 16];

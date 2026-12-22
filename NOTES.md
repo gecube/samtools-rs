@@ -231,7 +231,10 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   -n keys cost about 240 MB (24 bytes a record) with all records in memory.
 - merge's random ID suffixes use a port of POSIX `srand48`/`lrand48` seeded like samtools (`-s`, else the time).
 - cat and reheader copy BGZF blocks raw like samtools; the new header and the rest of the current block are
-  recompressed.
+  recompressed as bam_hdr_write and bgzf_write + bgzf_flush do on a file opened "w" (out.rs `bgzf_blocks`):
+  blocks of at most BGZF_BLOCK_SIZE (0xff00) at htslib's default level (libdeflate 7). Until 0.2.3 this went through
+  noodles-bgzf's writer, which fills blocks to 65,495 bytes and passes level 6 to libdeflate as it is: a header over
+  0xff00 bytes, or one with long repeats, gave other bytes than samtools (24 of the 812 corpus BAMs; records equal).
 - cat of CRAM (since 0.2.0; cram/cat.rs): each input's containers are copied as samtools' cram_cat copies them through
   htslib, container headers and blocks written again from their fields: the block CRC32s computed again (not
   checked: a block whose CRC was wrong comes out with a right one, as in samtools), a multi-reference container's start
