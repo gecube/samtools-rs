@@ -126,6 +126,17 @@ pub struct CompHdr {
     tl_codec: Vec<Vec<Option<usize>>>,
 }
 
+impl CompHdr {
+    /// The RI data series' one value where its codec is HUFFMAN with a single code (cram_filter_container's test
+    /// for a multi-reference container that holds one reference only).
+    pub fn ri_single(&self) -> Option<i64> {
+        match self.codecs.get(DS_RI) {
+            Some(Some(Codec::Huffman { codes })) if codes.len() == 1 => Some(codes[0].symbol()),
+            _ => None,
+        }
+    }
+}
+
 fn ds_of(key: &[u8]) -> Option<(usize, Ty)> {
     Some(match key {
         b"BF" => (DS_BF, Ty::Int),

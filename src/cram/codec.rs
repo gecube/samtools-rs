@@ -30,6 +30,12 @@ pub struct HCode {
     p: i32,
 }
 
+impl HCode {
+    pub fn symbol(&self) -> i64 {
+        self.symbol
+    }
+}
+
 pub enum Codec {
     External { id: i32, ty: Ty },
     Huffman { codes: Vec<HCode> },

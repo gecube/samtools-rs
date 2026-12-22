@@ -24,7 +24,7 @@ bytes the contract compares is ported from the C.
 | `bedidx.rs` | samtools bedidx.c `bed_read`, `bed_index`, `bed_index_core`, `bed_minoff`, `bed_overlap`, `bed_unify`, `bed_insert`, `bed_filter`, `bed_hash_regions`, `bed_reglist`; htslib khash.h string tables (FNV-1a, the probing and resizing: the lists come out in the C's bucket order); hts.c `hts_parse_reg` |
 | `sort.rs` | bam_sort.c `bam_sort`, `bam_sort_core_ext` (chunks by bam_mem, `sort_blocks`, radix key, `ks_mergesort`, `strnum_cmp`, `heap_lt`, `bam_merge_simple`), `set_sort_order`; `bam_merge`, `bam_merge_core2`, `trans_tbl_init` (`trans_tbl_add_hd/sq`, `trans_rg_pg`, `finish_rg_pg`, `gen_unique_id`), `finish_merged_header`, `bam_translate`; POSIX `srand48`/`lrand48` |
 | `catrh.rs` | bam_cat.c `main_cat`, `bam_cat`, `cat_check_merge_hdr` (for BAM and CRAM: the CRAM versions, the @RG order check), `cram_cat`'s opening of the output and its RG mapping; bam_reheader.c `bam_reheader`, `main_reheader`; header.c `sam_hdr_build_from_sam_file`, `sam_hdr_line_index` for @RG |
-| `cram/cat.rs` | bam_cat.c `cram_cat`'s copy loop (without `-r`/`-p`); cram_io.c `cram_write_container`, `cram_write_block`, `cram_block_size`; cram_external.c `cram_copy_slice`, `cram_container_is_empty`, `cram_transcode_rg`, `cram_block_compression_hdr_set_rg`, `cram_block_compression_hdr_decoder2encoder`; cram_codecs.c `cram_codec_decoder2encoder`, `cram_huffman_decode_init`'s code order and the `cram_*_encode_store` functions; cram_encode.c `cram_encode_compression_header` (its preservation map for a reading fd) |
+| `cram/cat.rs` | bam_cat.c `cram_cat`'s copy loop (with `-r`, `-p` and `-f`), `cram_handle_region`, `cram_handle_cnum_region`, `cram_subdivide_part`, `cram_query_ncont`'s count for one input; cram_io.c `cram_write_container`, `cram_write_block`, `cram_block_size`, `cram_flush` (CramWriter::flush); cram_external.c `cram_copy_slice`, `cram_container_is_empty`, `cram_filter_container`, `cram_skip_container`, `cram_container_get_coords`, `cram_transcode_rg`, `cram_block_compression_hdr_set_rg`, `cram_block_compression_hdr_decoder2encoder`; cram_codecs.c `cram_codec_decoder2encoder`, `cram_huffman_decode_init`'s code order and the `cram_*_encode_store` functions; cram_encode.c `cram_encode_compression_header` (its preservation map for a reading fd) |
 | `faidx.rs` | samtools faidx.c `faidx_core`, `write_output`, reverse complement; htslib faidx.c `fai_build_core`, `fai_insert_index`, `fai_save`, `fai_read`, `fai_get_val`, `fai_retrieve`; bgzf.c `bgzf_index_dump` (.gzi) |
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
 | `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell` |
@@ -47,7 +47,7 @@ bytes the contract compares is ported from the C.
 | `cram/codec.rs` | cram_codecs.c decoders: EXTERNAL, HUFFMAN (canonical codes, `code_sort`), BETA, SUBEXP, GAMMA, BYTE_ARRAY_LEN, BYTE_ARRAY_STOP (TOK3's NUL stop), `cram_codec_to_id`, `get_bits_MSB` and friends, `cram_not_enough_bits`; cram_io.h `cram_get_block_by_id` |
 | `cram/slice.rs` | cram_decode.c `cram_decode_compression_header`, `cram_decode_TD`, `cram_decode_slice_header`, `cram_dependent_data_series`, `cram_decode_slice`, `cram_decode_seq` (CIGAR, bases from reference and features, MD/NM), `cram_decode_aux` (MD\*/NM\* placeholders, cF), `cram_decode_slice_xref`, `cram_to_bam` (generated names), `bulk_cram_to_bam`; cram_io.c `cram_read_slice`; sam.c `bam_set1` |
 | `cram/refs.rs` | cram_io.c `refs_from_header`, `refs_load_fai`, `refs2id`, `sanitise_SQ_lines`, `cram_load_reference`, `cram_populate_ref`, `cram_get_ref`, `expand_cache_path`; open_trace_file.c `tokenise_search_path`, `expand_path` |
-| `cram/index.rs` | cram_index.c `cram_index_load`, `cram_index_query`; bgzf.c mode "wg" writing (`bgzf_write`, `bgzf_gzip_compress`, `bgzf_close`) through the platform zlib |
+| `cram/index.rs` | cram_index.c `cram_index_load`, `link_index`, `cram_index_query` (from a previous entry too), `cram_index_query_last`, `cram_index_extents`, `cram_num_containers_between`, `cram_num_containers`, `cram_container_num2offset`, `cram_container_offset2num`; bgzf.c mode "wg" writing (`bgzf_write`, `bgzf_gzip_compress`, `bgzf_close`) through the platform zlib |
 | `cram/rans.rs` | htscodecs rANS_static.c `rans_uncompress` (4x8 order 0/1), rANS_static4x16pr.c and rANS_static32x16pr.c `rans_uncompress_to_4x16` with its order-0/1 4- and 32-way decoders, rANS_static16_int.h frequency tables, pack.c `hts_unpack_meta`/`hts_unpack`, rle.c `hts_rle_decode`, utils.h `unstripe`, varint.h `var_get_u32`; `rans_dec_func` (the NEON decoders for 32 states on arm64) |
 | `cram/rans_neon.rs` | htscodecs rANS_static32x16pr_neon.c `rans_uncompress_O0_32x16_neon`, the vector loop of `rans_uncompress_O1_32x16_neon` (both shifts), the `idx`/`idx2` shuffle tables |
 | `cram/arith.rs` | htscodecs c_range_coder.h (decoding), c_simple_model.h, arith_dynamic.c `arith_uncompress_to` (order 0/1, RLE, PACK, CAT, STRIPE, bzip2 EXT) |
@@ -251,6 +251,20 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   exit 1, after the containers before it. Where htslib crashes or aborts (a compression header without a tag
   dictionary to renumber, a compressed slice header, a block cut short while renumbering) the port exits 1 without a
   message.
+- cat -r, -p, -q and -f of CRAM (since 0.2.2; cram/cat.rs, cram/index.rs): the input's .crai (`x.cram.crai`; none on
+  stdin: "failed to load index"), the region's first and last container from it (cram_index_extents), and the
+  containers between copied as above; one only partly inside a `chr:beg-end` region is decoded and its records in the
+  region go through the output's encoder (cram_put_bam_seq, then cram_flush: a container of their own, at level 1
+  unless `--output-fmt-option level=`), unless `-f` copies it whole; a multi-reference container holding only the
+  region's reference, with the whole reference asked for, is copied whole. Decoding and encoding need the reference
+  as for view (the @SQ M5 and UR, REF_PATH). `#:A-B` takes container numbers (from zero, "*" last), `-p N/M` part N
+  of the region's containers, `-q` prints each input's name, number of containers, first and last. samtools' own
+  ways are kept: `-p` without `-r` takes the first container as the whole range, so `-p 1/M` copies the file from its
+  first container and `-p 2/M` writes nothing and stops with exit 0, the inputs after it not read; `-r .` writes
+  nothing; "*" with no unmapped reads, or a contig with no reads, fails with "Failed to query index"; a region with an
+  input whose @RG must be renumbered fails with "Cannot specify a region while transcoding RG lines". Where samtools
+  reads numbers sscanf left unset (`-r '#:'` with nothing after it) the port says "Malformed region"; where it reads
+  past a slice (a container with no slices, a slice it could not decode) the port stops with exit 1.
 - cat takes the options samtools takes and ignores (`--write-index`; `--output-fmt-option` with BAM input; `-r`, `-p`,
   `-q` and `-f` with BAM input; `-f` with CRAM input, where it only matters with `-r`) and gives the usage for the
   global options cat disables (`--threads`, `--reference`, `--input-fmt`, `--input-fmt-option`, `--output-fmt`), as
@@ -456,9 +470,7 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   give the usage. It prints `[bam_sort_core] merging from N files and M in-memory blocks...` when the output is
   merged (temporary files, or more than one in-memory block: `-@`).
 - Not supported: CRAM output, plain gzip or uncompressed BAM input, `--write-index`, sort by tag,
-  minhash or template-coordinate, merge `-R/-L/-b/-h/-r`, cat's `-r`, `-p` and `-q` on CRAM input (a region or a part of the
-  containers through the .crai, records filtered and encoded again; `-q` counts containers: "CRAM options -r, -p and
-  -q are not supported by this port"), reheader `-c`, faidx `-o` with regions
+  minhash or template-coordinate, merge `-R/-L/-b/-h/-r`, reheader `-c`, faidx `-o` with regions
   and FASTQ mode, bcftools concat `-a` (the synced reader's merge; the checks before it are made), and the view filters outside the contract (`-r/-R`, `-d/-D`, `-s`, `-P`, `-p`, `-U`,
   `-X`); they exit 1 with a message.
 - `view -M` (since 0.2.0) does not port the multi-region iterator's chunk bookkeeping: it reads the index chunks of

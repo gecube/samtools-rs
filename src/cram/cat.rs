@@ -1,5 +1,4 @@
-//! samtools cat of CRAM inputs (bam_cat.c `cram_cat`, without -r/-p/-q): each input's containers copied as htslib
-//! copies them there. `cram_read_container` / `cram_write_container` (the header written again from its fields: a
+//! samtools cat of CRAM inputs (bam_cat.c `cram_cat`): each input's containers copied as htslib copies them there. `cram_read_container` / `cram_write_container` (the header written again from its fields: a
 //! multi-reference container with start and span 0, the CRC32 computed again), `cram_read_block` /
 //! `cram_write_block` (each block as read, its CRC32 computed again, not checked), `cram_copy_slice` (each slice
 //! header decoded for its block count), the EOF container skipped where `cram_container_is_empty` finds one, and
@@ -7,12 +6,21 @@
 //! header decoded and encoded again (`cram_decode_compression_header`, `cram_block_compression_hdr_set_rg`,
 //! `cram_block_compression_hdr_decoder2encoder`, `cram_encode_compression_header` with the input's tag encoding map
 //! kept), its container's length and landmarks moved by the change in size.
+//!
+//! With -r, -p and -f (`cat_filtered`): the input's .crai loaded, the range of containers found
+//! (`cram_handle_region` through sam_itr_querys and `cram_index_extents`, `cram_handle_cnum_region` for `#:A-B`,
+//! `cram_subdivide_part` for `-p N/M`), and the containers from there copied as above, except one that only
+//! partly overlaps a chr:start-end region: `cram_filter_container` skips it, or decodes it and writes the records in
+//! the region through the output's encoder (cram_put_bam_seq, then cram_flush), unless -f. With -q
+//! (`cat_query`, cram_query_ncont) the containers are only counted.
 
-use super::CramReader;
+use super::{Cont, CramReader, Ooc, Range};
 use super::codec::{E_BETA, E_BYTE_ARRAY_LEN, E_BYTE_ARRAY_STOP, E_EXTERNAL, E_HUFFMAN, Ty};
 use super::encode::{itf8_put, itf8_size, ltf8_put};
 use super::io::{self, Block, COMPRESSION_HEADER, Container, Input, RAW, ReadCont, itf8_get, ltf8_get};
-use super::writer::container_header;
+use super::writer::{CramWriter, container_header};
+use crate::bam::{Header, Record};
+use std::sync::Arc;
 
 /// Why a copy stopped (cram_cat's `goto closefiles`, exit status 1).
 #[derive(Debug, PartialEq, Eq)]
@@ -21,6 +29,389 @@ pub enum CatErr {
     Fail,
     /// cram_transcode_rg could not renumber the RG data series ("Cannot change RG number").
     Rg,
+    /// `-p N/M` names a part past the containers there are: cram_cat stops with success, the inputs after this one
+    /// not read.
+    Done,
+}
+
+/// samtools cat's CRAM-only options: -r REG, -p N/M, -f.
+pub struct Filter<'a> {
+    pub reg: Option<&'a [u8]>,
+    pub part: Option<&'a [u8]>,
+    pub fast: bool,
+}
+
+/// sscanf's %d at `p`: blanks skipped, a sign, digits. None when there are no digits.
+fn scan_int(s: &[u8], p: &mut usize) -> Option<i32> {
+    while *p < s.len() && matches!(s[*p], b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') {
+        *p += 1;
+    }
+    let st = *p;
+    let mut q = *p;
+    if q < s.len() && (s[q] == b'+' || s[q] == b'-') {
+        q += 1;
+    }
+    let d0 = q;
+    while q < s.len() && s[q].is_ascii_digit() {
+        q += 1;
+    }
+    if q == d0 {
+        return None;
+    }
+    *p = q;
+    let t = std::str::from_utf8(&s[st..q]).ok()?;
+    let v: i64 = t.parse().unwrap_or(if s[st] == b'-' { i64::MIN } else { i64::MAX });
+    Some(v as i32)
+}
+
+impl CramReader {
+    /// htell
+    pub fn tell(&self) -> i64 {
+        self.inp.pos as i64
+    }
+
+    /// cram_seek(fd, off, SEEK_SET)
+    fn seek_set(&mut self, off: i64) -> bool {
+        self.ooc = Ooc::No;
+        self.drain();
+        off >= 0 && self.inp.seek(off as u64)
+    }
+
+    /// sam_itr_querys on the input's .crai (hts_itr_querys with cram_itr_query): (tid, beg, end) of the iterator, the
+    /// range set and the file positioned (a range with no data still gives one); None where it gives none.
+    fn itr_querys(&mut self, h: &mut Header, reg: &[u8]) -> Option<(i32, i64, i64)> {
+        let (tid, beg, end) = if reg == b"." {
+            (-3, 0, 0)
+        } else if reg == b"*" {
+            (-2, 0, 0)
+        } else {
+            crate::region::parse_region(reg, h)?
+        };
+        if tid >= 0 || tid == -2 || tid == -3 {
+            self.set_range(tid, beg, end).ok()?;
+        }
+        Some((tid, beg, end))
+    }
+
+    /// cram_index_extents on the loaded index.
+    fn extents(&self, tid: i32, beg: i64, end: i64) -> Option<(i64, i64)> {
+        self.index.as_ref()?.extents(tid, beg, end)
+    }
+
+    /// samtools cat -q for one input (cram_query_ncont): its name, the number of containers, the first and the last
+    /// (from zero), of the whole file or of REG. Err after samtools' message.
+    pub fn cat_query(&mut self, fname: &str, reg: Option<&[u8]>) -> Result<String, ()> {
+        if !self.load_index(fname, None) {
+            eprintln!("samtools cat: No index found");
+            return Err(());
+        }
+        let (mut cstart, mut cend) = (0, 0);
+        if let Some(reg) = reg {
+            let mut h = self.header();
+            let Some((tid, beg, end)) = self.itr_querys(&mut h, reg) else {
+                eprintln!("samtools cat: Unable to parse region");
+                return Err(());
+            };
+            let Some(x) = self.extents(tid, beg, end) else {
+                eprintln!("samtools cat: Failed to query index");
+                return Err(());
+            };
+            (cstart, cend) = x;
+        }
+        let (nc, first, last) = self.index.as_ref().unwrap().num_containers_between(cstart, cend);
+        Ok(format!("{fname}\t{nc}\t{first}\t{last}\n"))
+    }
+
+    /// cram_cat's copy of one input with -r or -p (and -f): the containers of the region or part, `new_rg` as in
+    /// cat_copy. `h` is the input's header (for the region's reference names).
+    pub fn cat_filtered(&mut self, fname: &str, h: &mut Header, new_rg: i32, f: &Filter, cw: &mut CramWriter) -> Result<(), CatErr> {
+        let major = self.major;
+        let (mut cstart, mut cend) = (0i64, 0i64);
+        let mut filter_by_cnum = false;
+        let mut iter: Option<(i32, i64, i64)> = None;
+        if !self.load_index(fname, None) {
+            eprintln!("samtools cat: failed to load index");
+            return Err(CatErr::Fail);
+        }
+        if let Some(reg) = f.reg {
+            if reg.starts_with(b"#:") {
+                self.cnum_region(reg, &mut cstart, &mut cend)?;
+                filter_by_cnum = true;
+            } else {
+                let Some((tid, beg, end)) = self.itr_querys(h, reg) else {
+                    eprintln!("samtools cat: Unable to parse region {}", String::from_utf8_lossy(reg));
+                    return Err(CatErr::Fail);
+                };
+                let Some(x) = self.extents(tid, beg, end) else {
+                    eprintln!("samtools cat: Failed to query index");
+                    return Err(CatErr::Fail);
+                };
+                (cstart, cend) = x;
+                iter = Some((tid, beg, end));
+            }
+        }
+        if let Some(part) = f.part {
+            self.subdivide_part(part, &mut cstart, &mut cend)?;
+        }
+        if cstart != 0 && !self.seek_set(cstart) {
+            return Err(CatErr::Fail);
+        }
+        // "*" (HTS_IDX_NOCOOR) sorts after the other references
+        let itid = iter.map_or(0, |it| if it.0 == -2 { i32::MAX } else { it.0 });
+        let mut last_ref_id = -99;
+        let mut before_hdr = self.tell();
+        let mut buf = Vec::new();
+        loop {
+            let mut eof = 0;
+            let rc = io::read_container(&mut self.inp, major, self.minor, &mut self.empty_container, &mut eof);
+            self.eof = eof;
+            let mut c = match rc {
+                ReadCont::Ok(c) => c,
+                ReadCont::Eof => break,
+                ReadCont::Err => return Err(CatErr::Fail),
+            };
+            if self.empty_container {
+                Block::read(&mut self.inp, major).ok_or(CatErr::Fail)?;
+                continue;
+            }
+            let mut filter = 0;
+            buf.clear();
+            if new_rg != 0 {
+                if f.reg.is_some() {
+                    eprintln!("samtools cat: Cannot specify a region while transcoding RG lines");
+                    return Err(CatErr::Fail);
+                }
+                let r = transcode_rg(&mut self.inp, major, &mut c, new_rg, &mut buf);
+                let w = if buf.is_empty() { Ok(()) } else { cw.write_raw(&buf) };
+                r?;
+                w.map_err(|()| CatErr::Fail)?;
+            } else {
+                if f.reg.is_some() && before_hdr > cend {
+                    break;
+                }
+                if let Some((_, beg, end)) = iter {
+                    let mut refid = c.ref_seq_id;
+                    let start = c.ref_seq_start;
+                    let stop = start + c.ref_seq_span;
+                    if refid == -1 {
+                        refid = i32::MAX;
+                    }
+                    if refid > itid || start > end {
+                        break;
+                    } else if refid == -2 {
+                        filter = 3;
+                    } else if refid < itid || stop < beg {
+                        filter = 2;
+                    } else if start < beg || stop > end {
+                        filter = if f.fast { 0 } else { 1 };
+                    }
+                }
+                if filter != 0 && last_ref_id == -1 && itid == i32::MAX {
+                    filter = 0;
+                }
+                if filter != 0 {
+                    if self.filter_container(c, cw, &mut last_ref_id).is_err() {
+                        eprintln!("samtools cat: Couldn't filter container\n");
+                        return Err(CatErr::Fail);
+                    }
+                } else {
+                    let r = copy_container(&mut self.inp, major, &c, &mut buf);
+                    let w = if buf.is_empty() { Ok(()) } else { cw.write_raw(&buf) };
+                    r?;
+                    w.map_err(|()| CatErr::Fail)?;
+                }
+            }
+            before_hdr = self.tell();
+            if filter_by_cnum && before_hdr > cend {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// cram_handle_cnum_region: `#:A-B` (or `#:A`), container numbers from zero, to file offsets; the file
+    /// positioned at the first.
+    fn cnum_region(&mut self, reg: &[u8], cstart: &mut i64, cend: &mut i64) -> Result<(), CatErr> {
+        // sscanf(reg, "#:%d-%d", ...); one that ends at "#:" (sscanf's EOF) leaves both numbers unset in C and is
+        // taken as malformed here.
+        let mut p = 2;
+        let (mut a, mut b, mut n) = (0i32, 0i32, 0);
+        if let Some(v) = scan_int(reg, &mut p) {
+            a = v;
+            n = 1;
+            if reg.get(p) == Some(&b'-') {
+                p += 1;
+                if let Some(v) = scan_int(reg, &mut p) {
+                    b = v;
+                    n = 2;
+                }
+            }
+        }
+        if n == 0 {
+            eprintln!("samtools cat: ERROR: Malformed region: {}", String::from_utf8_lossy(reg));
+            return Err(CatErr::Fail);
+        } else if n == 1 {
+            b = a;
+        }
+        let ix = self.index.as_ref().unwrap();
+        let nc = ix.num_containers();
+        if b as i64 >= nc {
+            eprintln!("samtools cat: Too many containers.  The end range should be < {nc}");
+            return Err(CatErr::Fail);
+        }
+        *cstart = ix.num2offset(a as i64);
+        *cend = ix.num2offset(b as i64);
+        if *cstart < 0 || *cend < 0 {
+            return Err(CatErr::Fail);
+        }
+        if self.seek_set(*cstart) { Ok(()) } else { Err(CatErr::Fail) }
+    }
+
+    /// cram_subdivide_part: part N of M of the containers from `cstart` to `cend` (0 and 0 without a region: the
+    /// first container alone, as htslib's offset2num takes them).
+    fn subdivide_part(&mut self, part: &[u8], cstart: &mut i64, cend: &mut i64) -> Result<(), CatErr> {
+        // sscanf(part, "%d/%d", &a, &b) == 2
+        let mut p = 0;
+        let ab = scan_int(part, &mut p).and_then(|a| {
+            if part.get(p) != Some(&b'/') {
+                return None;
+            }
+            p += 1;
+            scan_int(part, &mut p).map(|b| (a, b))
+        });
+        let Some((a, mut b)) = ab else {
+            eprintln!("samtools cat: malformed region {}. Should be e.g. '1/10'", String::from_utf8_lossy(part));
+            return Err(CatErr::Fail);
+        };
+        let ix = self.index.as_ref().unwrap();
+        let cnum1 = ix.offset2num(*cstart);
+        let cnum2 = ix.offset2num(*cend);
+        let nc = cnum2 - cnum1 + 1;
+        if b as i64 > nc {
+            b = nc as i32;
+        }
+        // C's int conversions of these doubles: Rust's saturating `as` is what arm64's fcvtzs gives
+        let cnum_start = (((a - 1) as f64) * nc as f64 / b as f64) as i32;
+        let cnum_end = ((a as f64) * nc as f64 / b as f64 - 1.0) as i32;
+        if cnum_start < 0 || cnum_end as i64 >= nc {
+            return Err(CatErr::Done);
+        }
+        *cstart = ix.num2offset(cnum_start as i64 + cnum1);
+        *cend = ix.num2offset(cnum_end as i64 + cnum1);
+        Ok(())
+    }
+
+    /// cram_filter_container: a container that partly overlaps the range set by the query. Skipped when it is on
+    /// another reference or before the range; copied whole when it is multi-reference but holds only the range's
+    /// reference and the range is that whole reference; else decoded and its records in the range written through
+    /// the output's encoder, then flushed as containers of their own. `ref_id` gets the container's reference, or
+    /// the one reference its decoded records had (-2 several).
+    fn filter_container(&mut self, c: Container, cw: &mut CramWriter, ref_id: &mut i32) -> Result<(), ()> {
+        let major = self.major;
+        *ref_id = c.ref_seq_id;
+        let rid = if self.range.refid == -2 { -1 } else { self.range.refid };
+        if (rid != c.ref_seq_id || self.range.start > c.ref_seq_start + c.ref_seq_span - 1) && c.ref_seq_id != -2 {
+            return skip_container(&mut self.inp, major, &c);
+        }
+        let mut blk = Block::read(&mut self.inp, major).ok_or(())?;
+        let comp = super::slice::decode_comp_hdr(&mut blk, major).ok_or(())?;
+        if c.ref_seq_id == -2
+            && comp.ri_single() == Some(rid as i64)
+            && self.range.start <= 1
+            && self.range.end >= (i64::MAX & !0xffff_ffff)
+        {
+            *ref_id = rid;
+            let mut o = Vec::new();
+            write_container(&mut o, major, &c);
+            let r = write_block(&mut o, major, &blk).and_then(|()| copy_slices(&mut self.inp, major, c.landmarks.len(), &mut o));
+            let w = if o.is_empty() { Ok(()) } else { cw.write_raw(&o) };
+            return if r.is_ok() && w.is_ok() { Ok(()) } else { Err(()) };
+        }
+        let rng: Range = self.range;
+        self.range.start = i64::MIN;
+        self.range.end = i64::MAX;
+        let max_slice = c.landmarks.len() as i32;
+        self.ctr = Some(Cont { c, comp: Some(Arc::new(comp)), curr_slice: 0, curr_slice_mt: 0, max_slice, unsorted: false });
+        self.slice = None;
+        let mut fixed_ref = -3;
+        let mut err = false;
+        let mut b = Record::default();
+        loop {
+            let have_rec = self.slice.as_ref().is_some_and(|s| s.curr_rec < s.max_rec);
+            if !have_rec {
+                if !self.ctr.as_ref().is_some_and(|c| c.curr_slice < c.max_slice) {
+                    break;
+                }
+                match self.next_slice() {
+                    Ok(true) => continue,
+                    _ => {
+                        err = true;
+                        break;
+                    }
+                }
+            }
+            let s = self.slice.as_mut().unwrap();
+            let i = s.curr_rec;
+            let cr = s.crecs[i];
+            if fixed_ref == -3 {
+                fixed_ref = cr.ref_id;
+            } else if fixed_ref != cr.ref_id {
+                fixed_ref = -2;
+            }
+            if rng.refid != cr.ref_id {
+                if rng.refid == -2 {
+                    if cr.ref_id > -1 {
+                        // want unmapped, have mapped
+                        s.curr_rec += 1;
+                        continue;
+                    }
+                } else if rng.refid > cr.ref_id || rng.refid == -1 {
+                    // multi-ref, not at the reference yet
+                    s.curr_rec += 1;
+                    continue;
+                } else {
+                    // multi-ref, past it
+                    break;
+                }
+            }
+            if cr.aend < rng.start {
+                s.curr_rec += 1;
+                continue;
+            }
+            if cr.apos > rng.end {
+                break;
+            }
+            if s.to_bam(i, self.required_fields, &self.prefix, &self.rg_names, &mut b).is_err() {
+                err = true;
+            }
+            s.curr_rec += 1;
+            if cw.put(&b).is_err() {
+                err = true;
+                break;
+            }
+        }
+        *ref_id = fixed_ref;
+        self.range = rng;
+        self.ctr = None;
+        self.slice = None;
+        if cw.flush().is_err() {
+            err = true;
+        }
+        if err { Err(()) } else { Ok(()) }
+    }
+}
+
+/// cram_skip_container: the compression header and every slice read and dropped.
+fn skip_container(inp: &mut Input, major: u8, c: &Container) -> Result<(), ()> {
+    Block::read(inp, major).ok_or(())?;
+    for _ in 0..c.landmarks.len() {
+        let mut blk = Block::read(inp, major).ok_or(())?;
+        let hdr = super::slice::decode_slice_hdr(&mut blk, major).ok_or(())?;
+        for _ in 0..hdr.num_blocks {
+            Block::read(inp, major).ok_or(())?;
+        }
+    }
+    Ok(())
 }
 
 impl CramReader {
