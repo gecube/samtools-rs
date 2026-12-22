@@ -992,7 +992,7 @@ fn mpileup(conf: &Conf, files: &[String], idx_files: Option<&[String]>) -> i32 {
                 };
             } else {
                 let loaded = match fidx {
-                    Some(p) => Index::load(p),
+                    Some(p) => Index::load_named(fname, p),
                     None => Index::load_for_logged(fname),
                 };
                 let Some(index) = loaded else {

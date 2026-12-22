@@ -400,6 +400,7 @@ impl Source {
             let Some(ip) = find_index(fname, s.r.is_bcf) else {
                 return Err(format!("Failed to read from {}: could not load index", shown));
             };
+            crate::index::idx_stale_check(fname, &ip);
             let Some(l) = Loaded::load(&ip) else {
                 return Err(format!("Failed to read from {}: could not load index", shown));
             };

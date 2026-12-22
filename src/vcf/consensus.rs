@@ -587,9 +587,8 @@ impl Sr {
         if is_vcf {
             eof_warn();
             lookup();
-            if ipath.is_none() {
-                return Err(missing_index());
-            }
+            let Some(ip) = &ipath else { return Err(missing_index()) };
+            crate::index::idx_stale_check(fname, ip);
         }
         if fname == "-" {
             eof_warn();
@@ -612,6 +611,9 @@ impl Sr {
         };
         lookup();
         let Some(ipath) = ipath else { return Err(missing_index()) };
+        if !is_vcf {
+            crate::index::idx_stale_check(fname, &ipath);
+        }
         let Some(idx) = Loaded::load(&ipath) else { return Err(failed("could not load index")) };
         let names = if r.is_bcf { None } else { idx.tbx_names() };
         let err = if r.no_eof { SrErr::NoEof } else { SrErr::None };

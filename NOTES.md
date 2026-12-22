@@ -15,7 +15,7 @@ bytes the contract compares is ported from the C.
 | `hrecs.rs` | header.c `sam_hrecs_*` (parse, `update_hashes`, `vadd`/`vupdate`, global/type line order, @SQ stubs from targets, `rebuild_text`), `sam_hdr_link_pg`, `sam_hdr_pg_id`, `sam_hdr_add_pg`; samtools `samtools_add_pg_line`, `stringify_argv` |
 | `samfmt.rs` | sam.c `sam_format1_append`, sam.h `sam_format_aux1` |
 | `numfmt.rs` | kstring.c `kputd` (B:f elements); `%g` / `%.2f` through libc `snprintf` |
-| `index.rs` | hts.c `hts_idx_init/push/finish`, `insert_to_b/l`, `update_loff`, `compress_binning`, `idx_save_core`; `hts_itr_query`, `hts_itr_off` |
+| `index.rs` | hts.c `hts_idx_init/push/finish`, `insert_to_b/l`, `update_loff`, `compress_binning`, `idx_save_core`; `hts_itr_query`, `hts_itr_off`; `hts_idx_check_local` (the index file lookup, BAM/SAM and VCF/BCF) and `hts_idx_load3`'s check of the index's age |
 | `khash.rs` | klib khash.h (int keys), needed for the BAI bin order |
 | `region.rs` | hts.c `hts_parse_region` (braces `{name}`, whole-name-with-colon check), `hts_parse_decimal` |
 | `expr.rs` | hts_expr.c (whole grammar, NULL vs empty kstrings, undef/is_true rules, `hts_str2dbl`, regex cache) and sam.c `bam_sym_lookup`, `sam_passes_filter`, `bam_get_library` |
@@ -374,6 +374,16 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   its own verbose flag, 0 or 1 only (1, the default, prints "Checking the headers and starting positions of N files"
   and "Concatenating FILE" with the seconds each took, so its stderr is not comparable). At bcftools levels above 3, the `[I::hts_idx_check_local]` lines of the VCF/BCF
   index lookups (synced reader, index -n/-s, sort, call) are not printed yet; mpileup's BAM index lookup prints its own.
+- An index older than its file: before htslib reads an index it was given (`idxstats -X`, `mpileup -X`) or found
+  (sam_index_load, tbx_index_load2, bcf_index_load2), hts_idx_load3 warns "[W::hts_idx_load3] The index file is older
+  than the data file: INDEX" when the index's st_mtime, in whole seconds, is before the file's. The port does it at the
+  same loads: view, idxstats, coverage and mpileup on BAM and BGZF SAM, bcftools mpileup, view and query with `-r`,
+  consensus, and index `-n`/`-s`. vcf_hdr_read's silent lookup and a CRAM's .crai have no such check, in the C or here.
+  The index is the one hts_idx_check_local finds: FILE.csi, FILE with its last extension replaced by .csi, then
+  FILE.bai (FILE.tbi for a VCF) and the replaced one; a BCF has only its CSI. A BAM's CSI is not read by the port; a
+  .bai beside it is loaded instead, which gives the same reads. For a VCF read with `-r`, bcftools view and query read
+  the header before the index, and the C reads the index first. So if the header also gave a warning, the two would
+  come out in the other order.
 - idxstats and quickcheck read stdin (`-`). idxstats finds no index for it (idx_find_and_load's error, then "reverting
   to slow method"), and reads on from where the header ended; a file is reopened (for the decoding threads), stdin
   cannot be. An unsorted BAM there ends with "failed to process" after "file is not position sorted", as
