@@ -59,6 +59,19 @@ fn deflate_block(lvl: i32, src: &[u8], dst: &mut Vec<u8>) -> io::Result<usize> {
     })
 }
 
+/// `data` as htslib writes it with bgzf_write and then bgzf_flush on a BGZF file opened "w" (bam_hdr_write and the
+/// rest of an input's block in bam_cat and bam_reheader): blocks of at most BGZF_BLOCK_SIZE at the default level, the
+/// last one short, no EOF block; nothing for no data.
+pub fn bgzf_blocks(data: &[u8]) -> io::Result<Vec<u8>> {
+    let lvl = i32::from(htslib_level(None));
+    let (mut out, mut block) = (Vec::new(), Vec::new());
+    for chunk in data.chunks(BLOCK) {
+        let n = deflate_block(lvl, chunk, &mut block)?;
+        out.extend_from_slice(&block[..n]);
+    }
+    Ok(out)
+}
+
 /// (sink, data to compress, a buffer for the block)
 type DJob = (usize, Vec<u8>, Vec<u8>);
 /// (sink, the data buffer back, the block, its length)
