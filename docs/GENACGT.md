@@ -353,8 +353,9 @@ CPU (2,046 calls of 32.7 M on chr20).
 
 The mapping runs in two passes per batch. The first maps each read up to the base alignment and runs the alignment
 once on copies of its hits, writing down each `ksw_extd2` call instead of computing it (it stands in as "no Z-drop,
-no CIGAR", which leaves the later calls of the hit as they will be); the GPU computes the batch's calls as one job
-(small jobs use it poorly: 5,400 calls take 0.84 µs each, a million 0.45 µs) while the next batch's first pass runs;
+no CIGAR", which leaves the later calls of the hit as they will be); the GPU computes the batch's calls (in chunks
+since 0.2.3, below; small jobs use it poorly: 5,400 calls take 0.84 µs each, a million 0.45 µs) while the next
+batch's first pass runs;
 the second pass finishes the reads, and a call takes the GPU's answer when its inputs and both sequences are the
 recorded call's, byte for byte, and is computed on the CPU otherwise. Pairing follows the second pass. The reads wait
 between the passes, so up to two batches are held: about 2.4 GB more at `-K 50m`.
@@ -388,6 +389,44 @@ same in every mode). On an M5 Pro (18 cores, 24 GB, `-t 16`, 100 M pairs) the se
 behind the next batch's extension job, which this port does not). On an M1 Pro (10 cores, 16 GB, `-t 8`, 1 M pairs)
 the seed extension lost, 21.0 s against 15.1 and 49.8 s against 19.8 on the two kits, and rescue was even. So these
 modes are per Mac for now: `gpu-extd2` on an M5-class Mac, none on an M1.
+
+### A slow GPU (since 0.2.3)
+
+Up to 0.2.2 a batch's extension calls went to the GPU as one job, and the threads waited for all of it however slow
+the GPU was: on an M1 Pro the seed extension was up to 2.5 times slower than the CPU. Since 0.2.3:
+
+- **Chunks.** The job goes to the GPU in chunks of about 200 ms of GPU time (`SAMTOOLS_RS_GPU_CHUNK_MS`), the
+  costliest calls first, two chunks on the GPU at a time (a command buffer costs the GPU about 8 ms however big it
+  is, so smaller chunks lose time). When the threads need the answers the job is closed: they wait only for the
+  chunks already on the GPU and compute the rest themselves, as without the GPU. With mate rescue on the GPU too
+  (`gpu`) the job is still sent whole: rescue jobs between its chunks made the GPU take 45% longer on it.
+- **Back to the CPU.** Each batch is scored by the share of its calls' work the GPU did, times the share of the
+  batch's time the threads did not spend waiting for it. When the average over three batches or more falls below
+  0.7 (`SAMTOOLS_RS_GPU_MIN_SHARE`), the next batches map on the CPU as without the GPU, and the GPU is tried again
+  after 16 of them (then 32, up to 256). The first two batches after each decision do not count.
+
+The SAM is the same in every case: a call the GPU did not get to is computed on the CPU, as before. The C port
+(gecube/minibwa apple-gpu 2fb00e0) has the chunks and judges by the work share alone; that missed a slow GPU which
+finishes most of each job while the threads wait (0.73 of the work below, 43% slower than the CPU).
+
+Measured on an Apple M4 Pro (14 cores, 24 GB; other work running, load 25-35), the chr20 index of GRCh38, 8 million
+HG002 pairs (2 million, four times over; 49 batches), `map -t 14 -Y -K 50m`, `SAMTOOLS_RS_ACCEL=all,...`. A slow GPU
+is this one held to 40 threadgroups of 640 (`SAMTOOLS_RS_GPU_GROUPS=40`, for measurements: one job of 0.2.2's kind
+then takes 2.2 times the CPU's wall time, as GenACGT saw on the M1 Pro). Wall / CPU time:
+
+| | 0.2.2 | 0.2.3 |
+|---|---|---|
+| CPU | 39.6 s / 389 s | 40.2 s / 388 s |
+| `gpu-extd2` | 53.5 s / 346 s | 43.5 s / 331 s |
+| `gpu` (both) | 46.5 s / 266 s | 43.7 s / 269 s |
+| `gpu-extd2`, slow GPU | 72.3 s / 321 s (one job a batch) | 41.5 s / 370 s (37 of 49 batches on the CPU) |
+| `gpu`, slow GPU | 91.7 s / 247 s (one job a batch) | 48.4 s / 304 s (the extension: 37 of 49 batches on the CPU) |
+
+On a slow GPU the chunks alone gave 50.8 s; the score took it back to the CPU's time. The first batches, before the
+score has three, and each later try pay the GPU's price: on 2 million pairs (13 batches) the slow GPU took 11.0 s
+against 9.7 s for the CPU. With mate rescue on a slow GPU, rescue itself stays there (48.4 s): use neither mode on
+such a Mac. `SAMTOOLS_RS_GPU_STATS=1` prints, at the end, the GPU's share of the work and the batches mapped
+without it.
 
 ### Memory and speed settings
 
@@ -468,7 +507,8 @@ the index files can be compared the same way.
 
 - macOS on Apple silicon only. (minibwa's x86-64 SSE4.1 code compiles but has not been run.)
 - The GPU modes (`SAMTOOLS_RS_ACCEL=gpu`, `gpu-rescue`, `gpu-extd2`) are experimental and depend on the Mac: on an
-  M1 Pro the seed extension was up to 2.5 times slower than the CPU (see "The seed extension on the GPU").
+  M1 Pro the seed extension was up to 2.5 times slower than the CPU in 0.2.2. Since 0.2.3 a slow GPU takes the
+  extension back to the CPU after a few batches ("A slow GPU"); mate rescue (`gpu-rescue`) has no such guard.
 - minibwa `index -l` on a genome of under 8 bases or of exactly 9 fails as the C's does (exit 1 or a crash), after
   writing the .l2b.
 - CRAM is written by `view`, `import`, `markdup` and `sort` only (and by `cat`, which copies its inputs' containers), and merge and reheader take BAM only. The reference is never fetched over the network:
