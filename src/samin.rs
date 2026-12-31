@@ -84,6 +84,14 @@ impl AlnIn {
         }
     }
 
+    /// CRAM_OPT_REQUIRED_FIELDS, with CRAM_OPT_DECODE_MD 0 (NM and MD are not computed): nothing for other inputs.
+    pub fn set_cram_fields(&mut self, rf: u32) {
+        if let AlnIn::Cram(c) = self {
+            c.set_required_fields(rf);
+            c.decode_md = 0;
+        }
+    }
+
     /// sam_hdr_read.
     pub fn read_header(&mut self) -> Result<Header, ()> {
         match self {

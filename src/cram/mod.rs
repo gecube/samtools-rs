@@ -57,7 +57,9 @@ pub fn find_byte(s: &[u8], c: u8) -> Option<usize> {
     if p.is_null() { None } else { Some(p as usize - s.as_ptr() as usize) }
 }
 
-pub use slice::{ALL_FIELDS, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_QUAL, SAM_RNAME, SAM_RNEXT, SAM_SEQ};
+pub use slice::{
+    ALL_FIELDS, SAM_AUX, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_QUAL, SAM_RGAUX, SAM_RNAME, SAM_RNEXT, SAM_SEQ,
+};
 
 /// fd->ooc: why cram_next_slice stopped reading containers. With threads it reads ahead of the decoders, so it
 /// keeps returning the slices it queued before it says why it stopped.
