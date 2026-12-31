@@ -80,7 +80,8 @@ and the region's reads encoded again (`-f` copies those whole instead); `-p N/M`
 `-r '#:A-B'` containers by number, and `-q` counts them.
 
 Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge and reheader), SAM text or FASTQ/FASTA, CRAM
-output only from `view`, `import`, `markdup` and `sort`, and BAM indexes are BAI only (no CSI). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
+output only from `view`, `import`, `markdup` and `sort`; BAM indexes are read as BAI or CSI, but `index` writes only
+BAI for a BAM (`--write-index` writes both). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
 besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
 (`STATUS.md` in hts-conformance).
 
@@ -144,7 +145,7 @@ twin is [samtools-go](https://github.com/gecube/samtools-go). Nearby projects do
 |---|---|---|
 | [htslib](https://github.com/samtools/htslib), [samtools](https://github.com/samtools/samtools), [bcftools](https://github.com/samtools/bcftools) | the C library and tools | the originals: samtools-rs takes their command-line interface and output as its specification (1.25) |
 | [minibwa](https://github.com/lh3/minibwa) | Heng Li's short-read aligner, bwa-mem's successor, in C | the original of samtools-rs's `minibwa` (r429): its index and SAM are the specification |
-| [noodles](https://github.com/zaeleus/noodles) | Rust libraries for bioinformatics formats (BAM, SAM, BGZF, CSI, VCF, BCF, CRAM, …) | libraries, no samtools/bcftools commands; samtools-rs uses its BAM, SAM, BGZF and CSI crates for part of its input and output |
+| [noodles](https://github.com/zaeleus/noodles) | Rust libraries for bioinformatics formats (BAM, SAM, BGZF, CSI, VCF, BCF, CRAM, …) | libraries, no samtools/bcftools commands; samtools-rs uses its BGZF crate for part of its input and output |
 | [rust-htslib](https://github.com/rust-bio/rust-htslib) | Rust bindings to the C htslib (through [hts-sys](https://github.com/rust-bio/hts-sys), which builds htslib from source) with a Rust API for BAM and BCF | the code that runs is htslib's C, with its speed and its quirks; samtools' and bcftools' own algorithms (sort, markdup, collate, mpileup, call, …) are not in htslib, so not in it |
 | [rust-bio-tools](https://github.com/rust-bio/rust-bio-tools) | command-line tools on rust-bio and rust-htslib: `vcf-match`, `vcf-to-txt`, `fastq-split`, `bam-depth`, `collapse-reads-to-fragments`, HTML reports | other tools with their own interfaces, not samtools/bcftools commands; its last release is 0.42.2 (April 2024) |
 | [opaqs-rusty-samtools](https://github.com/OpaqWorks/opaqs-rusty-samtools) | samtools 1.25 in pure Rust with no `unsafe` of its own, for Windows and Linux (not run on macOS); all of samtools' commands, no bcftools or minibwa; December 2026 | the nearest to this port, with another rule: where samtools loses data and still ends as a success, it keeps the data or stops, and samtools-rs gives samtools' bytes. Of 13,441 runs of hts-conformance, 2,139 of its release 1.25-R7 differed from samtools 1.25 (in those we looked at, its own name in @PG and the texts of errors) and none of samtools-rs 0.2.3's. Comparing the two turned up ten defects of samtools and htslib, all reported ([hts-conformance](https://github.com/gecube/hts-conformance/blob/main/KNOWN_DISCREPANCIES.md), rows 30-39) |

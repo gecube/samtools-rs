@@ -7,7 +7,7 @@ use crate::bam::{Header, ReadErr, Record, skip_aux};
 use crate::expr::Filter;
 use crate::getopt::{GetoptError, HasArg::*, getopt_long_quiet, lo, longopt, parse_int};
 use crate::hts::Bgzf;
-use crate::index::Index;
+use crate::idxload::Index;
 use crate::out::{BgzfOut, TextOut, open_out};
 use crate::parsam::ParSam;
 use crate::region::parse_region;
@@ -1064,18 +1064,8 @@ pub enum Iter {
 /// sam_itr_querys
 pub fn query_region(idx: &Index, h: &mut Header, reg: &[u8]) -> Option<Iter> {
     if reg == b"." {
-        let mut off0 = u64::MAX;
-        for r in &idx.refs {
-            if let Some(m) = r.meta
-                && off0 > m[0].0
-            {
-                off0 = m[0].0;
-            }
-        }
-        if off0 == u64::MAX && idx.n_no_coor != 0 {
-            off0 = 0;
-        }
-        return if off0 == u64::MAX { None } else { Some(Iter::Rest(off0)) };
+        let off = idx.start_off();
+        return if off == u64::MAX { None } else { Some(Iter::Rest(off)) };
     }
     if reg == b"*" {
         let off = idx.nocoor_off();
