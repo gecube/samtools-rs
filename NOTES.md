@@ -391,6 +391,10 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   its own verbose flag, 0 or 1 only (1, the default, prints "Checking the headers and starting positions of N files"
   and "Concatenating FILE" with the seconds each took, so its stderr is not comparable). At bcftools levels above 3, the `[I::hts_idx_check_local]` lines of the VCF/BCF
   index lookups (synced reader, index -n/-s, sort, call) are not printed yet; mpileup's BAM index lookup prints its own.
+- view with a -q or -m that is no number stops with samtools' message and its exit status, 0 (`goto view_end` with ret
+  still 0), and after a -c prints the count 0 as it does. Where -c and -o both come before it samtools writes the count
+  to a file it has not opened and crashes; the port exits with 1 and makes no file
+  ([samtools#2460](https://github.com/samtools/samtools/issues/2460)).
 - An index older than its file: before htslib reads an index it was given (`idxstats -X`, `mpileup -X`) or found
   (sam_index_load, tbx_index_load2, bcf_index_load2), hts_idx_load3 warns "[W::hts_idx_load3] The index file is older
   than the data file: INDEX" when the index's st_mtime, in whole seconds, is before the file's. The port does it at the
