@@ -3,7 +3,7 @@
 
 use crate::bam::{Header, Record, cigar_type};
 use crate::getopt::{GetoptError, HasArg, getopt_long_quiet, lo};
-use crate::index::Index;
+use crate::idxload::Index;
 use crate::numfmt::c_fmt;
 use crate::region::{HTS_POS_MAX, parse_region};
 use crate::vcf::mpileup::{InFile, ItState, itr_querys};
@@ -663,11 +663,11 @@ pub fn coverage_main(args: &[Vec<u8>]) -> i32 {
                     String::from_utf8_lossy(r)
                 ));
             };
-            let no_index = || err(&format!("Failed to load index for \"{name}\": No such file or directory"));
+            let no_index = |errno| err(&format!("Failed to load index for \"{name}\": {}", errstr(errno)));
             let it_pos;
             if let Rd::Cram(c) = &mut f.rd {
                 if !c.load_index(name, None) {
-                    no_index();
+                    no_index(ENOENT);
                     return 1;
                 }
                 // cram_itr_query keeps the parsed tid/beg/end (the special regions too)
@@ -686,9 +686,12 @@ pub fn coverage_main(args: &[Vec<u8>]) -> i32 {
                 }
                 it_pos = p.unwrap_or((0, 0, 0));
             } else {
-                let Some(idx) = Index::load_for_logged(name) else {
-                    no_index();
-                    return 1;
+                let idx = match Index::load_for(name) {
+                    Ok(idx) => idx,
+                    Err(errno) => {
+                        no_index(errno);
+                        return 1;
+                    }
                 };
                 let p = match r.as_slice() {
                     b"." | b"*" => (0, 0, 0),

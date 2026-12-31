@@ -1,6 +1,5 @@
 //! htslib's binning index (hts.c): building (hts_idx_push / hts_idx_finish, incl. khash bin order),
-//! the BAI writer (idx_save_core), and region queries (hts_itr_query / hts_itr_next) over a BAI
-//! read with noodles-bam.
+//! the BAI writer (idx_save_core) and the search for a file's index. idxload.rs reads an index and queries it.
 //!
 //! findings/noodles-bai-bin-order.md: noodles' indexer writes bins in descending id order, htslib
 //! in khash bucket order, so the builder and writer are ported rather than taken from noodles.
@@ -8,6 +7,7 @@
 use crate::bam::reg2bin;
 use crate::khash::KHash;
 
+/// min_shift and n_lvls of a BAI; a CSI has its own.
 pub const MIN_SHIFT: i32 = 14;
 pub const N_LVLS: i32 = 5;
 pub const N_BINS: u32 = ((1 << (3 * N_LVLS + 3)) - 1) / 7;
@@ -52,11 +52,11 @@ pub struct IdxBuilder {
 }
 
 #[inline]
-fn bin_first(l: i32) -> u32 {
+pub fn bin_first(l: i32) -> u32 {
     (((1u32 << ((l << 1) + l)) - 1) / 7) as u32
 }
 #[inline]
-fn bin_parent(b: u32) -> u32 {
+pub fn bin_parent(b: u32) -> u32 {
     (b - 1) >> 3
 }
 #[inline]
@@ -246,7 +246,7 @@ impl IdxBuilder {
             if bidx.exists(k) {
                 let key = bidx.keys[k as usize];
                 bidx.vals[k as usize].loff = if key < N_BINS {
-                    let bot = bin_bot(key);
+                    let bot = bin_bot(key, N_LVLS);
                     if (bot as i64) < lidx.n { lidx.offset[bot as usize] } else { 0 }
                 } else {
                     0
@@ -347,7 +347,7 @@ impl IdxBuilder {
 }
 
 #[inline]
-fn bin_level(bin: u32) -> i32 {
+pub fn bin_level(bin: u32) -> i32 {
     let mut l = 0;
     let mut b = bin;
     while b > 0 {
@@ -357,10 +357,11 @@ fn bin_level(bin: u32) -> i32 {
     l
 }
 
+/// hts_bin_bot: the leftmost bin of the lowest level under `bin`, counted from that level's first.
 #[inline]
-fn bin_bot(bin: u32) -> u32 {
+pub fn bin_bot(bin: u32, n_lvls: i32) -> u32 {
     let l = bin_level(bin);
-    (bin - bin_first(l)) << ((N_LVLS - l) * 3)
+    (bin - bin_first(l)) << ((n_lvls - l) * 3)
 }
 
 /// hts_idx_check_local's search for a local file's index, the first name that stat finds: FN.csi, then FN with its
@@ -400,243 +401,6 @@ fn idx_older(fname: &str, fnidx: &str) -> bool {
     match (std::fs::metadata(fname), std::fs::metadata(fnidx)) {
         (Ok(m), Ok(i)) => i.mtime() < m.mtime(),
         _ => false,
-    }
-}
-
-/// A loaded BAI, as hts_idx_load keeps it.
-pub struct Index {
-    pub refs: Vec<RefIdx>,
-    pub n_no_coor: u64,
-}
-
-pub struct RefIdx {
-    /// bin id -> chunks; the meta bin is kept separately.
-    pub bins: std::collections::HashMap<u32, Vec<(u64, u64)>>,
-    /// (off_beg, off_end), (n_mapped, n_unmapped) of the pseudo-bin.
-    pub meta: Option<[(u64, u64); 2]>,
-    pub linear: Vec<u64>,
-    pub n_bins_total: usize,
-}
-
-impl Index {
-    /// Loads `<bam>.bai` (or `<bam minus .bam>.bai`) with noodles-bam.
-    pub fn load_for(bam_path: &str) -> Option<Index> {
-        let mut cands = vec![format!("{bam_path}.bai")];
-        if let Some(stem) = bam_path.strip_suffix(".bam") {
-            cands.push(format!("{stem}.bai"));
-        }
-        for c in cands {
-            if std::path::Path::new(&c).exists() {
-                return Self::load(&c);
-            }
-        }
-        None
-    }
-
-    /// sam_index_load: load_for, with htslib's error when no index file is found (idx_find_and_load), and
-    /// hts_idx_load3's warning when the one it finds is older than the file.
-    pub fn load_for_logged(path: &str) -> Option<Index> {
-        hts_info!("[I::hts_idx_check_local] Using alignment file '{path}'");
-        let found = if path == "-" { None } else { idx_check_local(path, Some(".bai")) };
-        let Some(fnidx) = found else {
-            hts_err!("[E::idx_find_and_load] Could not retrieve index file for '{path}'");
-            return None;
-        };
-        idx_stale_check(path, &fnidx);
-        // the BAI htslib found; for a CSI (which this port does not read) a BAI beside it, as before
-        if fnidx.ends_with(".bai") { Self::load(&fnidx) } else { Self::load_for(path) }
-    }
-
-    /// sam_index_load2 with the index named: hts_idx_load3's warning when it is older than the file, then load.
-    pub fn load_named(path: &str, fnidx: &str) -> Option<Index> {
-        idx_stale_check(path, fnidx);
-        Self::load(fnidx)
-    }
-
-    pub fn load(path: &str) -> Option<Index> {
-        let idx = noodles_bam::bai::fs::read(path).ok()?;
-        use noodles_csi::binning_index::{BinningIndex, ReferenceSequence as _};
-        let mut refs = Vec::new();
-        for rs in idx.reference_sequences() {
-            let mut bins = std::collections::HashMap::new();
-            for (id, bin) in rs.bins() {
-                let chunks = bin.chunks().iter().map(|c| (u64::from(c.start()), u64::from(c.end()))).collect();
-                bins.insert(*id as u32, chunks);
-            }
-            let meta = rs.metadata().map(|m| {
-                [
-                    (u64::from(m.start_position()), u64::from(m.end_position())),
-                    (m.mapped_record_count(), m.unmapped_record_count()),
-                ]
-            });
-            let linear = rs.index().iter().map(|&v| u64::from(v)).collect();
-            let n_bins_total = bins.len() + meta.is_some() as usize;
-            refs.push(RefIdx { bins, meta, linear, n_bins_total });
-        }
-        let n_no_coor = idx.unplaced_unmapped_record_count().unwrap_or(0);
-        Some(Index { refs, n_no_coor })
-    }
-
-    /// hts_idx_get_stat
-    pub fn stat(&self, tid: usize) -> (u64, u64) {
-        match self.refs.get(tid).and_then(|r| r.meta) {
-            Some(m) => m[1],
-            None => (0, 0),
-        }
-    }
-
-    /// hts_itr_off(idx, HTS_IDX_NOCOOR): u64::MAX when there is nothing to read.
-    pub fn nocoor_off(&self) -> u64 {
-        let mut off0 = u64::MAX;
-        for r in &self.refs {
-            if let Some(m) = r.meta
-                && (off0 == u64::MAX || off0 < m[0].1)
-            {
-                off0 = m[0].1;
-            }
-        }
-        if off0 == u64::MAX && self.n_no_coor != 0 {
-            off0 = 0;
-        }
-        off0
-    }
-
-    /// The chunk list of hts_itr_query for tid:[beg,end); None means "finished" (no chunks).
-    pub fn query(&self, tid: i32, mut beg: i64, end: i64) -> Option<Vec<(u64, u64)>> {
-        let r = self.refs.get(tid as usize)?;
-        if beg < 0 {
-            beg = 0;
-        }
-        let unmapped = match r.meta {
-            Some(m) => m[1].1 != 0,
-            None => true,
-        };
-        if r.n_bins_total == 0 {
-            return None;
-        }
-        let idx_maxpos = bin_maxpos();
-        if beg >= idx_maxpos {
-            return None;
-        }
-        let get = |b: u32| -> Option<&Vec<(u64, u64)>> { r.bins.get(&b) };
-        // loff of a bin: the linear index entry at its bottom-left (update_loff).
-        let loff = |b: u32| -> u64 {
-            let bot = bin_bot(b) as usize;
-            if bot < r.linear.len() { r.linear[bot] } else { 0 }
-        };
-        let rel_off = (beg >> MIN_SHIFT) as u32;
-        let mut bin = bin_first(N_LVLS) + rel_off;
-        loop {
-            if get(bin).is_some() {
-                break;
-            }
-            let first = (bin_parent(bin) << 3) + 1;
-            if bin > first {
-                bin -= 1;
-            } else {
-                bin = bin_parent(bin);
-            }
-            if bin == 0 {
-                break;
-            }
-        }
-        let found = get(bin).is_some();
-        let mut min_off = if found { loff(bin) } else { 0 };
-        if (rel_off as usize) < r.linear.len() {
-            if min_off < r.linear[rel_off as usize] {
-                min_off = r.linear[rel_off as usize];
-            }
-            if unmapped {
-                let mut tmp_off: i64 = rel_off as i64 - 1;
-                while tmp_off >= 0 {
-                    if r.linear[tmp_off as usize] < min_off {
-                        min_off = r.linear[tmp_off as usize];
-                        break;
-                    }
-                    tmp_off -= 1;
-                }
-                if found && (min_off < loff(bin) || tmp_off < 0) {
-                    min_off = loff(bin);
-                }
-            }
-        } else if unmapped && found {
-            min_off = loff(bin);
-        }
-        let max_off: u64 = if end <= idx_maxpos {
-            let mut b = bin_first(N_LVLS) as i64 + ((end - 1) >> MIN_SHIFT) + 1;
-            if b >= N_BINS as i64 {
-                b = 0;
-            }
-            let mut b = b as u32;
-            loop {
-                while b % 8 == 1 {
-                    b = bin_parent(b);
-                }
-                if b == 0 {
-                    break u64::MAX;
-                }
-                if let Some(c) = get(b)
-                    && !c.is_empty()
-                {
-                    break c[0].0;
-                }
-                b += 1;
-            }
-        } else {
-            u64::MAX
-        };
-        // reg2bins: every existing bin overlapping [beg, end).
-        let mut off: Vec<(u64, u64)> = Vec::new();
-        let s0 = MIN_SHIFT + (N_LVLS << 1) + N_LVLS;
-        let mut e = end;
-        if e >= 1i64 << s0 {
-            e = 1i64 << s0;
-        }
-        if beg < e {
-            let e1 = e - 1;
-            let mut s = s0;
-            for l in 0..=N_LVLS {
-                let t = bin_first(l) as i64;
-                for b in (t + (beg >> s))..=(t + (e1 >> s)) {
-                    if let Some(c) = get(b as u32) {
-                        for &(u, v) in c {
-                            if v > min_off && u < max_off {
-                                off.push((u.max(min_off), v.min(max_off)));
-                            }
-                        }
-                    }
-                }
-                s -= 3;
-            }
-        }
-        if off.is_empty() {
-            return None;
-        }
-        off.sort();
-        let mut l = 0;
-        for i in 1..off.len() {
-            if off[l].1 < off[i].1 {
-                l += 1;
-                off[l] = off[i];
-            }
-        }
-        off.truncate(l + 1);
-        for i in 1..off.len() {
-            if off[i - 1].1 >= off[i].0 {
-                off[i - 1].1 = off[i].0;
-            }
-        }
-        let mut l = 0;
-        for i in 1..off.len() {
-            if off[l].1 >> 16 == off[i].0 >> 16 {
-                off[l].1 = off[i].1;
-            } else {
-                l += 1;
-                off[l] = off[i];
-            }
-        }
-        off.truncate(l + 1);
-        Some(off)
     }
 }
 

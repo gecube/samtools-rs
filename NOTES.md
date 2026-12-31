@@ -4,8 +4,7 @@ Rust port of samtools 1.25, slices 1 and 2 (`view` incl. `-N`/`-e`/@PG, `index`,
 `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`), BAM input only; later slices add SAM, FASTQ and (slice 6) CRAM
 input, the latter through a port of htslib's own CRAM decoder (src/cram). noodles is used for reading BGZF
 (noodles-bgzf with its `libdeflate` feature, single- and multi-threaded reader, virtual offsets, seeks; the BGZF
-blocks written are the port's own, out.rs) and for reading BAI files (noodles-bam `bai::fs::read`). Everything whose
-bytes the contract compares is ported from the C.
+blocks written are the port's own, out.rs). Everything whose bytes the contract compares is ported from the C.
 
 ## What ports what
 
@@ -15,7 +14,8 @@ bytes the contract compares is ported from the C.
 | `hrecs.rs` | header.c `sam_hrecs_*` (parse, `update_hashes`, `vadd`/`vupdate`, global/type line order, @SQ stubs from targets, `rebuild_text`), `sam_hdr_link_pg`, `sam_hdr_pg_id`, `sam_hdr_add_pg`; samtools `samtools_add_pg_line`, `stringify_argv` |
 | `samfmt.rs` | sam.c `sam_format1_append`, sam.h `sam_format_aux1` |
 | `numfmt.rs` | kstring.c `kputd` (B:f elements); `%g` / `%.2f` through libc `snprintf` |
-| `index.rs` | hts.c `hts_idx_init/push/finish`, `insert_to_b/l`, `update_loff`, `compress_binning`, `idx_save_core`; `hts_itr_query`, `hts_itr_off`; `hts_idx_check_local` (the index file lookup, BAM/SAM and VCF/BCF) and `hts_idx_load3`'s check of the index's age |
+| `index.rs` | hts.c `hts_idx_init/push/finish`, `insert_to_b/l`, `update_loff`, `compress_binning`, `idx_save_core`; `hts_idx_check_local` (the index file lookup, BAM/SAM and VCF/BCF) and `hts_idx_load3`'s check of the index's age |
+| `idxload.rs` | hts.c `idx_read`, `idx_read_core` (BAI and CSI), `hts_idx_load3`, `hts_idx_get_stat`, `hts_itr_query`, `reg2bins`, `hts_itr_off` |
 | `khash.rs` | klib khash.h (int keys), needed for the BAI bin order |
 | `region.rs` | hts.c `hts_parse_region` (braces `{name}`, whole-name-with-colon check), `hts_parse_decimal` |
 | `expr.rs` | hts_expr.c (whole grammar, NULL vs empty kstrings, undef/is_true rules, `hts_str2dbl`, regex cache) and sam.c `bam_sym_lookup`, `sam_passes_filter`, `bam_get_library` |
@@ -423,10 +423,16 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   same loads: view, idxstats, coverage and mpileup on BAM and BGZF SAM, bcftools mpileup, view and query with `-r`,
   consensus, and index `-n`/`-s`. vcf_hdr_read's silent lookup and a CRAM's .crai have no such check, in the C or here.
   The index is the one hts_idx_check_local finds: FILE.csi, FILE with its last extension replaced by .csi, then
-  FILE.bai (FILE.tbi for a VCF) and the replaced one; a BCF has only its CSI. A BAM's CSI is not read by the port; a
-  .bai beside it is loaded instead, which gives the same reads. For a VCF read with `-r`, bcftools view and query read
-  the header before the index, and the C reads the index first. So if the header also gave a warning, the two would
-  come out in the other order.
+  FILE.bai (FILE.tbi for a VCF) and the replaced one; a BCF has only its CSI. For a VCF read with `-r`, bcftools view
+  and query read the header before the index, and the C reads the index first. So if the header also gave a warning, the
+  two would come out in the other order.
+- The index of a BAM or a BGZF SAM is a BAI or a CSI (since 0.2.4; before, a file with only a CSI had no index for the
+  port). The first four bytes tell which, not the name, and the file may be plain, gzip or BGZF, as in idx_read. A CSI
+  brings its own bin size and depth, and with them positions past 2^29. An index that cannot be read gives
+  "[E::hts_idx_load3] Could not load local index file 'INDEX' : REASON" and then the command's own message. REASON is
+  errno: for an index cut short, where htslib leaves it as it was ("No such file or directory" on macOS), the port
+  always says "Invalid argument", as for a damaged CRAM header (htslib#2240). A CSI of more than 9 levels is refused,
+  since htslib's bin numbers overflow there.
 - idxstats and quickcheck read stdin (`-`). idxstats finds no index for it (idx_find_and_load's error, then "reverting
   to slow method"), and reads on from where the header ended; a file is reopened (for the decoding threads), stdin
   cannot be. An unsorted BAM there ends with "failed to process" after "file is not position sorted", as

@@ -31,6 +31,7 @@ mod getopt;
 mod hrecs;
 mod hts;
 mod htslog;
+mod idxload;
 mod import;
 mod index;
 mod khash;
@@ -122,7 +123,7 @@ fn main() {
         b"version" | b"--version" => {
             println!(
                 "samtools 1.25 (samtools-rs {})\nA Rust port of samtools 1.25's command-line interface, its output checked against \
-                 samtools 1.25 (https://github.com/gecube/hts-conformance).\nNo htslib inside: BAM and BGZF through noodles and \
+                 samtools 1.25 (https://github.com/gecube/hts-conformance).\nNo htslib inside: BGZF through noodles and \
                  libdeflate 1.27.\nLicense: MIT (https://github.com/gecube/samtools-rs).\nExtensions: markdup sort --rs-also-output",
                 env!("CARGO_PKG_VERSION")
             );

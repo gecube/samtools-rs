@@ -6,7 +6,7 @@
 use crate::bam::{BAM_FDUP, BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FQCFAIL, BAM_FREVERSE, BAM_FSECONDARY, BAM_FUNMAP, Header, Record};
 use crate::faidx::Reference;
 use crate::getopt::{HasArg::*, getopt_long, lo};
-use crate::index::Index;
+use crate::idxload::Index;
 use crate::vcf::baq::{Realn, RealnJob, SEQ_NT16_TABLE, realn_finish, realn_prepare, sam_cap_mapq, sam_prob_realn};
 use crate::vcf::mpileup::{BaqBatch, InFile, ItState, itr_querys};
 use crate::vcf::plp::{Feeder, Mplp, Pileup1};

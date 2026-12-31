@@ -21,10 +21,6 @@ path = "src/minibwa/main.rs"
 
 [dependencies]
 noodles-bgzf = { version = "0.54", features = ["libdeflate"] }
-noodles-bam = "0.100"
-noodles-sam = "0.95"
-noodles-csi = "0.64"
-noodles-core = "0.21"
 libdeflater = "1.27"
 
 [target.'cfg(shuttle)'.dev-dependencies]

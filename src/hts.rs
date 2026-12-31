@@ -37,6 +37,7 @@ unsafe extern "C" {
 }
 
 pub const ENOEXEC: i32 = 8;
+pub const ENOENT: i32 = 2;
 pub const EINVAL: i32 = 22;
 
 /// strerror as the platform's libc words it.

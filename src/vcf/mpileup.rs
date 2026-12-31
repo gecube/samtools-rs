@@ -12,7 +12,7 @@ use super::plp::{CD_INDEL, CD_REALN, CD_SOFT_CLIP, Feeder, Mplp, Node, Pileup1, 
 use super::rec::{BT_CHAR, BT_NULL, Record as VRec, enc_int1, enc_size, enc_vchar, enc_vfloat, enc_vint};
 use crate::bam::{BAM_FDUP, BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FQCFAIL, BAM_FSECONDARY, BAM_FUNMAP, Header, Record};
 use crate::view::Rd;
-use crate::index::Index;
+use crate::idxload::Index;
 use std::collections::HashMap;
 use std::rc::Rc;
 
