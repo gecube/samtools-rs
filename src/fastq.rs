@@ -465,16 +465,21 @@ fn parse_opts(args: &[Vec<u8>]) -> Result<Opts, i32> {
                     return Err(1);
                 }
             },
-            2002 | 2005 => {
-                if let Some(r) = crate::alnout::in_reference(c, &a) {
-                    o.reference = Some(r);
+            2002 => match crate::alnout::input_fmt_option(if o.fasta { "fasta" } else { "fastq" }, &a, &mut o.reference) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => {
+                    usage(&cmd);
+                    return Err(1);
                 }
-            }
+                Err(crate::alnout::InOptErr::Unsupported) => return Err(1),
+            },
+            2005 => o.reference = Some(String::from_utf8_lossy(&a).into_owned()),
             2008 if !crate::hts::parse_verbosity(&a) => {
                 usage(&cmd);
                 return Err(1);
             }
-            2001 | 2003 | 2004 | 2007 | 2008 => {}
+            2007 | 2008 => {}
+            // --input-fmt, --output-fmt and --output-fmt-option too: '-' in SAM_OPT_GLOBAL_OPTIONS, getopt_long's '?'
             _ => {
                 usage(&cmd);
                 return Err(1);

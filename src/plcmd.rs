@@ -955,6 +955,10 @@ fn mpileup(conf: &Conf, files: &[String], idx_files: Option<&[String]>) -> i32 {
                 eprintln!("[mpileup] failed to open {fname}: {e}");
                 return exit_fail();
             }
+            Err((2, _)) if conf.fai_fname.is_none() => {
+                eprintln!("[mpileup] failed to open {fname}: {}", crate::hts::strerror_text(crate::hts::bad_reference(fname)));
+                return exit_fail();
+            }
             Err((2, _)) => {
                 eprintln!("[mpileup] failed to process {}: No such file or directory", cram_ref.as_deref().unwrap_or(""));
                 return exit_fail();
@@ -1558,9 +1562,10 @@ pub fn mpileup_main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             c if c == b'a' as i32 => conf.all += 1,
-            1001 => match a.strip_prefix(b"reference=") {
-                Some(r) => conf.in_reference = Some(lossy(r)),
-                None => return not_supported(&format!("--input-fmt-option {s}")),
+            1001 => match crate::alnout::input_fmt_option("mpileup", &a, &mut conf.in_reference) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => return usage(&conf),
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
             },
             1002 => {
                 ga_reference = Some(s.clone());

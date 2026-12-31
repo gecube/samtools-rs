@@ -1160,20 +1160,13 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 usage();
                 return 1;
             }
-            1005 if crate::alnout::OutOpts::default().output_fmt_option(&a).is_err() => {
-                // hts_opt_add's checks ("Unknown option", a bad value) are those of the output options.
-                usage();
-                return 1;
-            }
-            1005 => match a.strip_prefix(b"reference=") {
-                Some(r) => reference = Some(String::from_utf8_lossy(r).into_owned()),
-                None => {
-                    eprintln!(
-                        "samtools sort: input format option \"{}\" not supported by this port",
-                        String::from_utf8_lossy(&a)
-                    );
+            1005 => match crate::alnout::input_fmt_option("sort", &a, &mut reference) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => {
+                    usage();
                     return 1;
                 }
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
             },
             1002 => write_index = true,
             1003 => {
@@ -1237,6 +1230,10 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         Ok(x) => x,
         Err((0, e)) => {
             eprintln!("samtools sort: can't open \"{fn_in}\": {e}");
+            return 1;
+        }
+        Err((2, _)) => {
+            eprintln!("samtools sort: can't open \"{fn_in}\": {}", crate::hts::strerror_text(crate::hts::bad_reference(&fn_in)));
             return 1;
         }
         Err(_) => {

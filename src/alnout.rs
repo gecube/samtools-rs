@@ -420,13 +420,50 @@ pub fn global_longs(threads: i32, out_fmt: i32) -> Vec<crate::getopt::LongOpt> {
     v
 }
 
-/// --reference FILE (2005) and --input-fmt-option reference=FILE (2002): the input's reference, if this option
-/// names one.
-pub fn in_reference(c: i32, a: &[u8]) -> Option<String> {
-    match c {
-        2005 => Some(String::from_utf8_lossy(a).into_owned()),
-        2002 => a.strip_prefix(b"reference=").map(|r| String::from_utf8_lossy(r).into_owned()),
-        _ => None,
+/// Why --input-fmt-option was not taken.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InOptErr {
+    /// hts_opt_add refuses it (its message is printed): the command's usage, as in samtools.
+    Bad,
+    /// samtools takes it and this port does not (said on stderr): exit status 1.
+    Unsupported,
+}
+
+/// --input-fmt-option OPT[=VAL] of the command `cmd` (parse_sam_global_opt, hts_opt_add on ga->in): `reference=FILE`
+/// becomes the input's reference. The other options change what samtools reads (`filter=` drops records), so they are
+/// refused here and never ignored.
+pub fn input_fmt_option(cmd: &str, a: &[u8], reference: &mut Option<String>) -> Result<(), InOptErr> {
+    input_fmt_option_rf(cmd, a, reference, None)
+}
+
+/// input_fmt_option for a command that also takes `required_fields=N` (CRAM_OPT_REQUIRED_FIELDS), kept in `rf`.
+pub fn input_fmt_option_rf(
+    cmd: &str,
+    a: &[u8],
+    reference: &mut Option<String>,
+    rf: Option<&mut Option<u32>>,
+) -> Result<(), InOptErr> {
+    let mut o = OutOpts::default();
+    o.output_fmt_option(a).map_err(|()| InOptErr::Bad)?;
+    match o.list.pop() {
+        Some((k, v)) if k == b"reference" => {
+            *reference = Some(String::from_utf8_lossy(&v).into_owned());
+            Ok(())
+        }
+        // opt_add has checked the number: decimal digits, 0 to 0x1fff (htslib 1.25 reads base 10 only)
+        Some((k, v)) if k == b"required_fields" && rf.is_some() => {
+            if let Some(rf) = rf {
+                *rf = Some(crate::getopt::strtol(&v, 10).0 as u32);
+            }
+            Ok(())
+        }
+        _ => {
+            eprintln!(
+                "samtools {cmd}: input format option \"{}\" not supported by this port",
+                String::from_utf8_lossy(a)
+            );
+            Err(InOptErr::Unsupported)
+        }
     }
 }
 
@@ -496,7 +533,7 @@ impl OutOpts {
         };
         let is = |n: &str| key == n.as_bytes() || key == n.to_ascii_uppercase().as_bytes();
         // the CRAM options' get_int ranges
-        const RANGES: [(&str, i64, i64); 15] = [
+        const RANGES: [(&str, i64, i64); 16] = [
             ("decode_md", 0, 1),
             ("seqs_per_slice", 1, i32::MAX as i64 / 512),
             ("bases_per_slice", 1, i32::MAX as i64),
@@ -512,6 +549,7 @@ impl OutOpts {
             ("use_fqz", 0, 1),
             ("use_arith", 0, 1),
             ("multi_seq_per_slice", -1, 1),
+            ("required_fields", 0, 0x1fff),
         ];
         for (n, lo, hi) in RANGES {
             if is(n) {
@@ -887,5 +925,62 @@ impl AlsoOut {
             return self.fail("failed writing the index of");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// --input-fmt-option: reference= is kept, an option samtools refuses is its usage error, and one samtools takes
+    /// but this port does not (filter= above all) is refused, never ignored.
+    #[test]
+    fn input_fmt_option_is_taken_or_refused() {
+        let mut r = None;
+        assert_eq!(input_fmt_option("coverage", b"reference=a.fa", &mut r), Ok(()));
+        assert_eq!(r.as_deref(), Some("a.fa"));
+        for bad in [&b"nonsense=1"[..], b"required_fields=0x1FF", b"required_fields=8192", b"required_fields=-1"] {
+            assert_eq!(input_fmt_option("coverage", bad, &mut r), Err(InOptErr::Bad), "{}", String::from_utf8_lossy(bad));
+        }
+        for no in [&b"filter=mapq>20"[..], b"FILTER=mapq>20", b"required_fields=511", b"decode_md=0", b"nthreads=2", b"level=1"] {
+            assert_eq!(input_fmt_option("coverage", no, &mut r), Err(InOptErr::Unsupported), "{}", String::from_utf8_lossy(no));
+        }
+        assert_eq!(r.as_deref(), Some("a.fa"));
+        let mut rf = None;
+        assert_eq!(input_fmt_option_rf("view", b"required_fields=511", &mut r, Some(&mut rf)), Ok(()));
+        assert_eq!(rf, Some(0x1ff));
+        assert_eq!(input_fmt_option_rf("view", b"filter=mapq>20", &mut r, Some(&mut rf)), Err(InOptErr::Unsupported));
+    }
+
+    /// Every command that takes --input-fmt-option refuses a filter instead of reading every record: exit status 1.
+    #[test]
+    fn commands_refuse_a_filter() {
+        let d = std::env::temp_dir().join(format!("samtools-rs-inopt-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let sam = d.join("a.sam");
+        std::fs::write(&sam, "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:100\nr\t0\tc\t1\t10\t4M\t*\t0\t0\tACGT\tIIII\n").unwrap();
+        let (sam, out) = (sam.to_str().unwrap(), d.join("o.bam"));
+        type Main = fn(&[Vec<u8>]) -> i32;
+        let cmds: [(&str, Main, bool); 9] = [
+            ("coverage", crate::coverage::coverage_main, false),
+            ("fastq", crate::fastq::fastq_main, false),
+            ("collate", crate::collate::collate_main, false),
+            ("fixmate", crate::fixmate::fixmate_main, true),
+            ("markdup", crate::markdup::markdup_main, true),
+            ("import", crate::import::import_main, false),
+            ("sort", crate::sort::sort_main, false),
+            ("flagstat", crate::cmds::flagstat, false),
+            ("idxstats", crate::cmds::idxstats, false),
+        ];
+        for (name, main, two) in cmds {
+            let mut a = vec![name, "--input-fmt-option", "filter=mapq>20", sam];
+            if two {
+                a.push(out.to_str().unwrap());
+            }
+            let a: Vec<Vec<u8>> = a.iter().map(|s| s.as_bytes().to_vec()).collect();
+            assert_eq!(main(&a), 1, "{name}");
+            assert!(!out.exists(), "{name} wrote an output");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

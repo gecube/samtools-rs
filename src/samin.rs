@@ -62,9 +62,8 @@ impl AlnIn {
             Kind::Bam => Ok(AlnIn::Bam(Bgzf::new(src, threads))),
             Kind::Cram => {
                 let mut c = crate::cram::CramReader::open(src, path).map_err(|e| OpenErr::Io(io::Error::from_raw_os_error(e)))?;
-                let bad = || OpenErr::Io(io::Error::from_raw_os_error(8));
                 if let Some(r) = reference {
-                    c.set_reference(r).map_err(|_| bad())?;
+                    c.set_reference(r).map_err(|_| OpenErr::Io(io::Error::from_raw_os_error(crate::hts::bad_reference(path))))?;
                 }
                 Ok(AlnIn::Cram(Box::new(c)))
             }

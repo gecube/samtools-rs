@@ -71,16 +71,21 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
                 eprintln!("samtools fixmate: -M is not supported by this port");
                 return 1;
             }
-            2002 | 2005 => {
-                if let Some(r) = crate::alnout::in_reference(c, &a) {
-                    reference = Some(r);
+            2002 => match crate::alnout::input_fmt_option("fixmate", &a, &mut reference) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => {
+                    usage();
+                    return 1;
                 }
-            }
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
+            },
+            2005 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
             2008 if !crate::hts::parse_verbosity(&a) => {
                 usage();
                 return 1;
             }
-            2007 | 2008 | 2001 | 2004 => {}
+            2007 | 2008 | 2004 => {}
+            // --input-fmt too: '-' in SAM_OPT_GLOBAL_OPTIONS, getopt_long's '?'
             _ => {
                 usage();
                 return 1;

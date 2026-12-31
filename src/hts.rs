@@ -51,6 +51,13 @@ pub fn log_hopen_failure(path: &str, errno: i32) {
     hts_err!("[E::hts_open_format] Failed to open file \"{path}\" : {}", strerror_text(errno));
 }
 
+/// A CRAM input whose reference (--reference, --input-fmt-option reference=) cannot be read: hts_opt_apply fails in
+/// hts_open_format. Its line, and the errno the command goes on to print.
+pub fn bad_reference(path: &str) -> i32 {
+    hts_err!("[E::hts_open_format] Failed to open file \"{path}\" : {}", strerror_text(EINVAL));
+    EINVAL
+}
+
 /// hts_detect_format2 for data that is neither compressed nor of a known format: text_format when its first 1024
 /// bytes are text (is_text_only: no control character but TAB, CR and LF), else unknown_format, which hts_hopen
 /// refuses with EFTYPE (ENOEXEC where the platform has no EFTYPE, as htslib is built on Linux and macOS).
