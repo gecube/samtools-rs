@@ -584,6 +584,21 @@ pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
     if o.nthreads > 0 {
         rd.set_cram_threads(o.nthreads, o.nthreads * 2);
     }
+    // init_state's required fields. Without CRAM_OPT_DECODE_MD the tags are those stored in the file: no NM or MD
+    // computed from the reference, for -T and -d.
+    {
+        use crate::cram::{SAM_AUX, SAM_FLAG, SAM_QNAME, SAM_QUAL, SAM_RGAUX, SAM_SEQ};
+        let mut rf = SAM_QNAME | SAM_FLAG | SAM_SEQ | SAM_QUAL;
+        if o.use_oq || o.extra_tags.is_some() || o.index_file[0].is_some() || o.illumina_tag || o.copy_tags {
+            rf |= SAM_AUX;
+        }
+        match &o.filter_tag {
+            Some(t) if t == b"RG" => rf |= SAM_RGAUX,
+            Some(_) => rf |= SAM_AUX,
+            None => {}
+        }
+        rd.set_cram_fields(rf);
+    }
     let mut st = State { fpse: None, fpr: [0; 3], fpi: [None, None], outs: Vec::new() };
     let fail_open = |what: String| {
         eprintln!("samtools bam2fq: {what}");

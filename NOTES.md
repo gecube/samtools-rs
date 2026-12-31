@@ -316,8 +316,11 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
 - What CRAM decoding does by default is htslib's: `hts_open` sets CRAM_OPT_DECODE_MD to -1, which CHECK_RANGE
   rejects after the assignment, so MD and NM are regenerated for every mapped read with a reference (and placed as
   the C places them); generated read names are `<file basename>:<record number>`; the RG tag is appended last.
-- Commands set required fields as samtools does (view -c, flagstat, idxstats, index), so they decode only the data
-  series (and blocks) they need and do not load a reference for them.
+- Commands set required fields as samtools does (view -c, flagstat, idxstats, index, fastq/fasta), so they decode only
+  the data series (and blocks) they need and do not load a reference for them. fastq and fasta also turn off
+  CRAM_OPT_DECODE_MD as bam_fastq.c does: `-T NM,MD`, `-T '*'` and `-d NM:0` see the tags stored in the file, not an NM
+  and MD computed from the reference (0.2.3 and earlier wrote and matched the computed ones). They do not decode the
+  position or the CIGAR, so a file whose alignments run past the reference's end still gives its reads.
 - idxstats on a CRAM is samtools' slow_idxstats (the C never uses the .crai: every record is read, with required
   fields RNAME|FLAG, so BF, RI and what shares blocks with them, and RL, which brings in cram_decode_seq for mapped
   reads; `hts_set_threads` with -@). The port reads each record's tid and flag from the decoded slice
