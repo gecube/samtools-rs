@@ -160,6 +160,9 @@ pub struct CramWriter {
     record_counter: i64,
     last_slice: i32,
     last_ri_count: i32,
+    /// For each reference, none first: the last container with a record on it (count_refs), as `ref_stamp` numbers them.
+    ref_seen: Vec<u64>,
+    ref_stamp: u64,
     last_mapped: i32,
     multi_seq_user: i32,
     unsorted: bool,
@@ -431,10 +434,8 @@ struct Flight {
     pending: usize,
 }
 
-/// What the writer thread tells the caller: the containers written, the last one's RI count, a failure.
+/// What the threads tell the caller: a failure, the containers encoded.
 struct PipeState {
-    done: Mutex<(u64, i32)>,
-    cv: Condvar,
     failed: AtomicBool,
     /// The containers whose records are encoded.
     encoded: Mutex<u64>,
@@ -472,8 +473,6 @@ impl Pipe {
         let (jtx, jrx) = sync_channel::<Job>(1);
         let jrx = Arc::new(Mutex::new(jrx));
         let state = Arc::new(PipeState {
-            done: Mutex::new((0, 0)),
-            cv: Condvar::new(),
             failed: AtomicBool::new(false),
             encoded: Mutex::new(0),
             encoded_cv: Condvar::new(),
@@ -520,8 +519,6 @@ impl Pipe {
         let jrx = Arc::new(Mutex::new(jrx));
         let (rtx, rrx) = sync_channel::<(u64, Result<Container, ()>, bool)>(1);
         let state = Arc::new(PipeState {
-            done: Mutex::new((0, 0)),
-            cv: Condvar::new(),
             failed: AtomicBool::new(false),
             encoded: Mutex::new(0),
             encoded_cv: Condvar::new(),
@@ -557,25 +554,19 @@ impl Pipe {
                 held.insert(seq, (r, reset));
                 while let Some((r, reset)) = held.remove(&next) {
                     let ok = !st.failed.load(Ordering::Relaxed);
-                    let ri = match r {
+                    match r {
                         Ok(c) if ok => {
-                            let ri = c.ri_count;
                             if sink.finish(c, reset).is_err() {
                                 st.failed.store(true, Ordering::Relaxed);
                             }
-                            ri
                         }
                         Err(()) if ok => {
                             sink.encode_failed();
                             st.failed.store(true, Ordering::Relaxed);
-                            0
                         }
-                        _ => 0,
-                    };
+                        _ => {}
+                    }
                     next += 1;
-                    let mut d = st.done.lock().unwrap();
-                    *d = (next, ri);
-                    st.cv.notify_all();
                 }
             }
             sink
@@ -598,15 +589,6 @@ impl Pipe {
         while *e < self.submitted && !self.state.failed.load(Ordering::Relaxed) {
             e = self.state.encoded_cv.wait(e).unwrap();
         }
-    }
-
-    /// Waits for every container submitted to be written: the last one's RI count, Err after a failure.
-    fn drain(&self) -> Result<i32, ()> {
-        let mut d = self.state.done.lock().unwrap();
-        while d.0 < self.submitted && !self.state.failed.load(Ordering::Relaxed) {
-            d = self.state.cv.wait(d).unwrap();
-        }
-        if self.state.failed.load(Ordering::Relaxed) { Err(()) } else { Ok(d.1) }
     }
 
     /// Ends the threads: the sink back, and whether everything was written.
@@ -751,7 +733,6 @@ fn unplan(f: &mut Flight) {
 /// The container first in file order, its blocks all back: written when they came out as the metrics assumed,
 /// else compressed again from the state before it, and the ones after it compressed ahead again from there.
 fn land(sink: &mut Sink, st: &PipeState, ab: &Ahead2, mut f: Flight, fl: &mut VecDeque<Flight>) {
-    let mut ri = 0;
     if !st.failed.load(Ordering::Relaxed) {
         match &mut f.c {
             Err(()) => {
@@ -759,7 +740,6 @@ fn land(sink: &mut Sink, st: &PipeState, ab: &Ahead2, mut f: Flight, fl: &mut Ve
                 st.failed.store(true, Ordering::Relaxed);
             }
             Ok(c) => {
-                ri = c.ri_count;
                 let mut ok = !f.plan_err;
                 if ok {
                     for (i, a) in f.ahead.iter().enumerate() {
@@ -821,10 +801,6 @@ fn land(sink: &mut Sink, st: &PipeState, ab: &Ahead2, mut f: Flight, fl: &mut Ve
             }
         }
     }
-    drop(f);
-    let mut d = st.done.lock().unwrap();
-    *d = (d.0 + 1, ri);
-    st.cv.notify_all();
 }
 
 /// full_path: an absolute name for a reference given as relative (getcwd + "/").
@@ -870,6 +846,8 @@ impl CramWriter {
             record_counter: 0,
             last_slice: 0,
             last_ri_count: 0,
+            ref_seen: Vec::new(),
+            ref_stamp: 0,
             last_mapped: 0,
             unsorted: false,
             nref: 0,
@@ -1111,19 +1089,6 @@ impl CramWriter {
                 (c.slice_rec, c.curr_rec, if c.has_slice { c.curr_ref } else { b.tid })
             };
             let mut multi_seq = self.o.multi_seq == 1;
-            if self.o.multi_seq == 1
-                && self.multi_seq_user != 1
-                && let Some(p) = &self.pipe
-            {
-                // fd->last_RI_count: the last container's, once it has been encoded
-                match p.drain() {
-                    Ok(ri) => self.last_ri_count = ri,
-                    Err(()) => {
-                        self.failed = true;
-                        return Err(());
-                    }
-                }
-            }
             {
                 let c = self.ctr.as_ref().unwrap();
                 if self.o.multi_seq == -1
@@ -1270,6 +1235,7 @@ impl CramWriter {
         let reset = (c.n_mapped as f64) < 0.3 * c.curr_rec as f64 && self.last_mapped as f64 > 0.7 * c.max_rec as f64;
         self.last_mapped = (c.n_mapped as i64 * (c.max_rec as i64 + 1) / (c.curr_rec as i64 + 1)) as i32;
         if self.threads >= 1 {
+            self.last_ri_count = self.count_refs(&c);
             if self.pipe.is_none() {
                 let sink = self.sink.take().unwrap();
                 self.pipe = Some(Pipe::start(self.threads, self.shared.clone(), sink));
@@ -1306,6 +1272,24 @@ impl CramWriter {
             return Err(());
         }
         Ok(())
+    }
+
+    /// The references a container's records are on, no reference being one. That is the number of its RI values
+    /// (fd->last_RI_count), known here before a thread has encoded it. htslib's threads set it as they encode, so there
+    /// the next container may go by an older one's, and the bytes differ from run to run.
+    fn count_refs(&mut self, c: &Container) -> i32 {
+        self.ref_seen.resize(self.nref + 1, 0);
+        self.ref_stamp += 1;
+        let (mut n, mut last) = (0, -2);
+        for b in &c.bams {
+            if b.tid != last {
+                last = b.tid;
+                let seen = &mut self.ref_seen[(b.tid + 1) as usize];
+                n += (*seen != self.ref_stamp) as i32;
+                *seen = self.ref_stamp;
+            }
+        }
+        n
     }
 
     /// cram_flush: the container being filled encoded and written now, the next record starting another (samtools
@@ -1431,6 +1415,105 @@ pub fn strerror(e: &std::io::Error) -> String {
         // SAFETY: strerror returns a NUL-terminated string, copied at once.
         Some(n) => unsafe { std::ffi::CStr::from_ptr(strerror(n)) }.to_string_lossy().into_owned(),
         None => e.to_string(),
+    }
+}
+
+#[cfg(all(test, not(shuttle)))]
+mod tests {
+    use super::{CramOpts, CramWriter};
+    use crate::bam::{Header, Record};
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 6,000 reads in runs that differ in length, qualities, names and tags, so that the metrics start new trials,
+    /// change methods and meet blocks no method makes smaller; on 5 references, sorted or not, the unmapped last.
+    fn input(seed: u64, sorted: bool) -> (Header, Vec<Record>) {
+        let mut x = seed;
+        let mut rnd = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let mut sam = String::from(if sorted { "@HD\tVN:1.6\tSO:coordinate\n" } else { "@HD\tVN:1.6\tSO:unsorted\n" });
+        for r in 0..5 {
+            sam += &format!("@SQ\tSN:c{r}\tLN:1000000\n");
+        }
+        let (mut len, mut quals, mut tag) = (50, 40, 0);
+        for i in 0..6000u64 {
+            if i % 250 == 0 {
+                (len, quals, tag) = ([20, 50, 150, 400][rnd(4) as usize], [1, 4, 40, 90][rnd(4) as usize], rnd(4));
+            }
+            let seq: String = (0..len).map(|_| b"ACGT"[rnd(4) as usize] as char).collect();
+            let qual: String = (0..len).map(|_| (33 + rnd(quals)) as u8 as char).collect();
+            let place = if i >= 5000 {
+                "4\t*\t0\t0\t*".to_string()
+            } else if sorted {
+                format!("0\tc{}\t{}\t60\t{len}M", i / 1000, i % 1000 * 90 + 1)
+            } else {
+                format!("16\tc{}\t{}\t{}\t{len}M", rnd(5), rnd(900_000) + 1, rnd(61))
+            };
+            sam += &format!("r{}\t{place}\t*\t0\t0\t{seq}\t{qual}", if tag == 1 { rnd(1 << 40) } else { i });
+            if tag >= 2 {
+                sam += &format!("\tXA:Z:{}\tXB:i:{}", rnd(1 << 50), rnd(9));
+            }
+            sam += "\n";
+        }
+        let p = std::env::temp_dir().join(format!("srs-cramw-{}-{seed}-{sorted}.sam", std::process::id()));
+        std::fs::write(&p, sam).unwrap();
+        let mut a = crate::samin::AlnIn::open_ref(p.to_str().unwrap(), 0, None).ok().unwrap();
+        let h = a.read_header().unwrap();
+        let mut recs = Vec::new();
+        loop {
+            let mut b = Record::default();
+            match a.read(&h, &mut b) {
+                Ok(true) => recs.push(b),
+                _ => break,
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(recs.len(), 6000);
+        (h, recs)
+    }
+
+    fn write(h: &Header, recs: &[Record], threads: usize, level: i32, index: bool) -> (Vec<u8>, Option<Vec<u8>>) {
+        let o = CramOpts { no_ref: 1, seqs_per_slice: 40, level, ..CramOpts::default() };
+        let sink = Sink(Arc::default());
+        let mut w = CramWriter::new(Box::new(sink.clone()), "t.cram", o);
+        w.set_threads(threads);
+        if index {
+            w.enable_index().unwrap();
+        }
+        w.write_header(h, None).unwrap();
+        for r in recs {
+            w.put(r).unwrap();
+        }
+        w.close().unwrap();
+        let v = sink.0.lock().unwrap().clone();
+        (v, w.take_index())
+    }
+
+    #[test]
+    fn threads_do_not_change_the_bytes() {
+        for (seed, sorted, level) in [(1, true, 5), (2, false, 5), (3, true, 7), (4, false, 1), (5, false, 9), (6, true, 3)] {
+            let (h, recs) = input(seed, sorted);
+            let want = write(&h, &recs, 0, level, sorted);
+            assert!(want.0.len() > 100_000 && want.1.is_some() == sorted);
+            for threads in [1, 2, 4, 7] {
+                let got = write(&h, &recs, threads, level, sorted);
+                assert!(got == want, "seed {seed}, {threads} threads: {} bytes against {}", got.0.len(), want.0.len());
+            }
+        }
     }
 }
 

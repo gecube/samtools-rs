@@ -473,7 +473,7 @@ pub fn compress_block(o: &CompOpts, b: &mut Blk, metrics: Option<&mut Metrics>, 
 
 /// Blocks at least this large whose method the metrics have settled (no trial) are compressed later, on the
 /// threads, when the containers are compressed ahead (see Spec).
-pub const SPEC_MIN: i32 = 4096;
+pub const SPEC_MIN: i32 = if cfg!(test) { 256 } else { 4096 };
 
 /// Compressing a container ahead of the ones before it are written: a block whose method is settled is left for
 /// later (`deferred`: method, level, strategy), and the metrics go on as if it came out smaller than it is, which
@@ -946,6 +946,8 @@ pub struct Slice {
     md5: [u8; 16],
     last_apos: i64,
     crecs: Vec<CRec>,
+    /// A multi-ref slice's lines of the index, once it is encoded; None when it is unsorted.
+    multi_ranges: Option<Vec<(i32, i64, i64)>>,
     features: Vec<Feature>,
     seqs: Vec<u8>,
     qual: Vec<u8>,
@@ -1043,6 +1045,7 @@ impl Slice {
             md5: [0; 16],
             last_apos,
             crecs: Vec::new(),
+            multi_ranges: None,
             features: Vec::new(),
             seqs: Vec::new(),
             qual: Vec::new(),
@@ -1060,18 +1063,25 @@ impl Slice {
     }
 
     /// The (ref, start, span) lines cram_index_slice writes for this slice; several for a multi-ref slice
-    /// (cram_index_build_multiref), Err(-2) when it is unsorted.
-    pub fn index_ranges(&self) -> Result<Vec<(i32, i64, i64)>, i32> {
+    /// (cram_index_build_multiref), Err after the message when it is unsorted.
+    pub fn index_ranges(&self) -> Result<Vec<(i32, i64, i64)>, ()> {
         if self.ref_seq_id != -2 {
             return Ok(vec![(self.ref_seq_id, self.ref_seq_start, self.ref_seq_span)]);
         }
+        if self.multi_ranges.is_none() {
+            hts_err!("[E::cram_index_build_multiref] CRAM file is not sorted by chromosome / position");
+        }
+        self.multi_ranges.clone().ok_or(())
+    }
+
+    /// cram_index_build_multiref for the slice's records, None when they are not sorted.
+    fn build_multi_ranges(&self) -> Option<Vec<(i32, i64, i64)>> {
         let mut v = Vec::new();
         let (mut rf, mut ref_start, mut ref_end) = (-2i32, 0i64, i32::MIN as i64);
         let (mut last_ref, mut last_pos) = (-9i32, -9i32);
         for c in &self.crecs {
             if c.ref_id == last_ref && (c.apos as i32) < last_pos {
-                hts_err!("[E::cram_index_build_multiref] CRAM file is not sorted by chromosome / position");
-                return Err(-2);
+                return None;
             }
             last_ref = c.ref_id;
             last_pos = c.apos as i32;
@@ -1091,7 +1101,7 @@ impl Slice {
         if rf != -2 {
             v.push((rf, ref_start, ref_end - ref_start + 1));
         }
-        Ok(v)
+        Some(v)
     }
 }
 
@@ -2586,6 +2596,10 @@ impl Container {
         for sl in self.slices.iter_mut() {
             sl.built = None;
         }
+        self.stats = Vec::new();
+        self.tag_maps = Vec::new();
+        self.td_hash = FxMap::default();
+        self.td_blk = Vec::new();
         Ok(())
     }
 
@@ -2812,7 +2826,11 @@ impl Container {
         s.hdr_block = Some(hb);
         s.blocks = list;
         s.tag_keys = tag_keys;
-        // the records are kept for the index of a multi-ref slice; their bulk is not
+        // of the records only the index of a multi-ref slice is kept until the container is written
+        if s.ref_seq_id == -2 {
+            s.multi_ranges = s.build_multi_ranges();
+        }
+        s.crecs = Vec::new();
         s.seqs = Vec::new();
         s.features = Vec::new();
         s.pair = [PairMap::default(), PairMap::default()];
