@@ -383,6 +383,22 @@ pub fn sam_read1(r: &mut Bgzf, h: &Header, b: &mut Record) -> Result<bool, ReadE
     Ok(ok)
 }
 
+/// main_samview's `goto view_end` on a -q or -m that is no number: ret is still 0, so the exit status is 0, and a -c
+/// seen before it prints its count, 0. With -o seen before it too, samtools writes to a file it has not opened (a
+/// segmentation fault): here that is a failure, exit status 1.
+fn bad_number(is_count: bool, has_out: bool) -> i32 {
+    if !is_count {
+        return 0;
+    }
+    if has_out {
+        return 1;
+    }
+    match open_out(None).and_then(|mut w| w.write_all(b"0\n").and_then(|()| w.flush())) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
 pub fn main(args: &[Vec<u8>]) -> i32 {
     if args.len() == 1 && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         return crate::usage::print(&crate::usage::view_short(), true, 0);
@@ -544,7 +560,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 }
                 None => {
                     eprintln!("samtools view: Incorrect min_mapQ \"{}\"", String::from_utf8_lossy(&a));
-                    return 0;
+                    return bad_number(s.is_count, fn_out.is_some());
                 }
             },
             c if c == b'm' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
@@ -554,7 +570,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 }
                 None => {
                     eprintln!("samtools view: Incorrect min_qlen \"{}\"", String::from_utf8_lossy(&a));
-                    return 0;
+                    return bad_number(s.is_count, fn_out.is_some());
                 }
             },
             c if c == b'u' as i32 => compress_level = 0,
@@ -1414,5 +1430,23 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, it: Iter, b: &mut 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A -q or -m that is no number: exit status 0 as in samtools, but 1 where samtools would write the count to an
+    /// output it has not opened (-c and -o before it), and that output is not made.
+    #[test]
+    fn bad_number_exit_status() {
+        let out = std::env::temp_dir().join(format!("samtools-rs-badnum-{}.txt", std::process::id()));
+        let o = out.to_str().unwrap();
+        let run = |a: &[&str]| super::main(&a.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>());
+        for opt in ["-q", "-m"] {
+            assert_eq!(run(&["view", opt, "X", "none.bam"]), 0);
+            assert_eq!(run(&["view", "-c", opt, "X", "none.bam"]), 0);
+            assert_eq!(run(&["view", "-c", "-o", o, opt, "X", "none.bam"]), 1);
+        }
+        assert!(!out.exists());
     }
 }
