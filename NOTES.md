@@ -358,6 +358,10 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
 - bzip2 goes through the platform libbz2 (as the oracle links it), like zlib for gzip text: no new crates.
 - The .crai is gzip from the platform zlib's deflate (level 6, BGZF_BLOCK_SIZE pieces with Z_PARTIAL_FLUSH, then
   Z_FINISH), as bgzf "wg" writes it, so it is byte-identical to `samtools index`.
+- CRAM written with threads is the CRAM written without them, whatever the timing. htslib's is not when a container holds
+  several references (unsorted input, many short contigs): whether the next one may (cram_put_bam_seq) goes by
+  fd->last_RI_count, which the encoding threads set, so by the count of a container that depends on timing, and four
+  runs of `view -@ 4 -C` give four files. The port counts the references itself before it hands the container over.
 - CRAM decoding with threads is htslib's thread pool on the input. Each command gives its CRAM input threads where
   samtools does, with htslib's results-queue size: view, collate, fixmate, markdup (a pool of `-@ N`, qsize N*1.3+1),
   sort (only past `-@ 1`), fastq (qsize 2N), flagstat, idxstats and index (`hts_set_threads`, 2N); quickcheck and
