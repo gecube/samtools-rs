@@ -103,9 +103,14 @@ fn percent(n: i64, total: i64) -> String {
 
 pub fn flagstat(args: &[Vec<u8>]) -> i32 {
     let longs = [
-        lo("threads", Required, b'@' as i32),
+        // SAM_OPT_GLOBAL_OPTIONS('-', 0, 'O', '-', '-', '@')
+        lo("input-fmt", Required, b'?' as i32),
+        lo("input-fmt-option", Required, 1002),
         lo("output-fmt", Required, b'O' as i32),
-        lo("input-fmt", Required, 1000),
+        lo("output-fmt-option", Required, b'?' as i32),
+        lo("reference", Required, b'?' as i32),
+        lo("threads", Required, b'@' as i32),
+        lo("write-index", No, 1003),
         lo("verbosity", Required, 1001),
     ];
     let p = match getopt_long(args, "@:O:", &longs) {
@@ -114,6 +119,7 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
     };
     let mut nthreads = 0;
     let mut fmt = b"default".to_vec();
+    let mut reference = None;
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         if c == b'@' as i32 {
@@ -126,7 +132,13 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
             }
         } else if c == b'O' as i32 {
             fmt = a;
-        } else if c == 1001 && !crate::hts::parse_verbosity(&a) {
+        } else if c == 1002 {
+            match crate::alnout::input_fmt_option("flagstat", &a, &mut reference) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => return crate::usage::print(&crate::usage::flagstat(), false, 1),
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
+            }
+        } else if c == b'?' as i32 || c == 1001 && !crate::hts::parse_verbosity(&a) {
             return crate::usage::print(&crate::usage::flagstat(), false, 1);
         }
     }
@@ -136,8 +148,13 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
         return crate::usage::print(&crate::usage::flagstat(), none, if none { 0 } else { 1 });
     }
     let fname = arg_str(&p.operands[0]);
-    let (mut rd, h) = match open_bam_or_cram(&fname, nthreads, None) {
+    let (mut rd, h) = match open_bam_or_cram(&fname, nthreads, reference.as_deref()) {
         Ok(x) => x,
+        Err((2, _)) => {
+            let e = crate::hts::strerror_text(crate::hts::bad_reference(&fname));
+            eprintln!("samtools flagstat: Cannot open input file \"{fname}\": {e}");
+            return 1;
+        }
         Err((0, e)) => {
             eprintln!("samtools flagstat: Cannot open input file \"{fname}\": {e}");
             return 1;
@@ -266,13 +283,24 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
 }
 
 pub fn idxstats(args: &[Vec<u8>]) -> i32 {
-    let longs = [lo("threads", Required, b'@' as i32), lo("input-fmt", Required, 1000), lo("verbosity", Required, 1001)];
+    let longs = [
+        // SAM_OPT_GLOBAL_OPTIONS('-', 0, '-', '-', '-', '@')
+        lo("input-fmt", Required, b'?' as i32),
+        lo("input-fmt-option", Required, 1002),
+        lo("output-fmt", Required, b'?' as i32),
+        lo("output-fmt-option", Required, b'?' as i32),
+        lo("reference", Required, b'?' as i32),
+        lo("threads", Required, b'@' as i32),
+        lo("write-index", No, 1003),
+        lo("verbosity", Required, 1001),
+    ];
     let p = match getopt_long(args, "@:X", &longs) {
         Ok(p) => p,
         Err(_) => return crate::usage::print(&crate::usage::idxstats(), false, 1),
     };
     let mut nthreads = 0;
     let mut has_index_file = false;
+    let mut reference = None;
     for (c, a) in p.opts {
         if c == b'@' as i32 {
             match threads_arg(&a.unwrap_or_default()) {
@@ -281,7 +309,13 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
             }
         } else if c == b'X' as i32 {
             has_index_file = true;
-        } else if c == 1001 && !crate::hts::parse_verbosity(&a.unwrap_or_default()) {
+        } else if c == 1002 {
+            match crate::alnout::input_fmt_option("idxstats", &a.unwrap_or_default(), &mut reference) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => return crate::usage::print(&crate::usage::idxstats(), false, 1),
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
+            }
+        } else if c == b'?' as i32 || c == 1001 && !crate::hts::parse_verbosity(&a.unwrap_or_default()) {
             return crate::usage::print(&crate::usage::idxstats(), false, 1);
         }
     }
@@ -291,8 +325,13 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
         return crate::usage::print(&crate::usage::idxstats(), none, if none { 0 } else { 1 });
     }
     let fname = arg_str(&p.operands[0]);
-    let (rd0, h) = match open_bam_or_cram(&fname, 0, None) {
+    let (rd0, h) = match open_bam_or_cram(&fname, 0, reference.as_deref()) {
         Ok(x) => x,
+        Err((2, _)) => {
+            let e = crate::hts::strerror_text(crate::hts::bad_reference(&fname));
+            eprintln!("samtools idxstats: failed to open \"{fname}\": {e}");
+            return 1;
+        }
         Err((0, e)) => {
             eprintln!("samtools idxstats: failed to open \"{fname}\": {e}");
             return 1;

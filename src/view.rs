@@ -464,6 +464,8 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         multi_region: false,
     };
     let mut reference: Option<String> = None;
+    // --input-fmt-option required_fields=: the fields a CRAM input is decoded for
+    let mut required_fields: Option<u32> = None;
     let mut fn_fai: Option<String> = None;
     let mut ga_reference: Option<String> = None;
     let mut no_pg = false;
@@ -617,12 +619,10 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 reference = Some(String::from_utf8_lossy(&a).into_owned());
                 ga_reference = reference.clone();
             }
-            1001 => match a.strip_prefix(b"reference=") {
-                Some(r) => reference = Some(String::from_utf8_lossy(r).into_owned()),
-                None => {
-                    eprintln!("samtools view: input format option \"{}\" not supported by this port", String::from_utf8_lossy(&a));
-                    return 1;
-                }
+            1001 => match crate::alnout::input_fmt_option_rf("view", &a, &mut reference, Some(&mut required_fields)) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => return usage_err(),
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
             },
             c if c == b'@' as i32 => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
                 Some(v) => nthreads = v.max(0) as usize,
@@ -653,6 +653,8 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             1003 => write_index = true,
+            // --input-fmt: '-' in SAM_OPT_GLOBAL_OPTIONS, getopt_long's '?'
+            c if c == longopt(b'-') + 1000 => return usage_err(),
             _ => {
                 eprintln!("samtools view: option not supported by this port");
                 return 1;
@@ -739,6 +741,10 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             eprintln!("samtools view: failed to open \"{fn_in}\" for reading: {e}");
             return 1;
         }
+        Err((2, _)) if fai_ref.is_none() => {
+            eprintln!("samtools view: failed to open \"{fn_in}\" for reading: {}", crate::hts::strerror_text(crate::hts::bad_reference(&fn_in)));
+            return 1;
+        }
         Err((2, _)) => {
             eprintln!("[main_samview] failed to use reference \"{}\".", fn_fai.clone().unwrap_or_else(|| format!("{}.fai", reference.as_deref().unwrap_or(""))));
             return 1;
@@ -748,6 +754,10 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    // hts_opt_apply as the file opens; -c sets its own fields later (count_rf)
+    if let (Some(rf), Rd::Cram(c)) = (required_fields, &mut rd) {
+        c.set_required_fields(rf);
+    }
     if nthreads > 0 {
         rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
     }

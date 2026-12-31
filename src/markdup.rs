@@ -1298,19 +1298,21 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             2004 if oo.output_fmt_option(&a).is_err() => return usage(),
-            2002 | 2005 => {
-                if let Some(r) = crate::alnout::in_reference(c, &a) {
-                    reference = Some(r);
-                }
-                if c == 2005 {
-                    out_ref = Some(s(&a));
-                }
+            2002 => match crate::alnout::input_fmt_option("markdup", &a, &mut reference) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => return usage(),
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
+            },
+            2005 => {
+                reference = Some(s(&a));
+                out_ref = Some(s(&a));
             }
             2008 if !crate::hts::parse_verbosity(&a) => return usage(),
             3001..=3003 => {
                 also_opts.take(c, &a);
             }
-            2001 | 2004 | 2008 => {}
+            2004 | 2008 => {}
+            // --input-fmt too: '-' in SAM_OPT_GLOBAL_OPTIONS, getopt_long's '?'
             _ => return usage(),
         }
     }

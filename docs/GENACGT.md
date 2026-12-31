@@ -54,6 +54,11 @@ Outside the covered commands and arguments the port refuses with "not supported 
 guess. So it does not replace the stock tools: use it where it is checked and where it pays, and keep samtools and
 bcftools for the rest.
 
+AlignmentStats reads a CRAM whose reference is missing with `view --input-fmt-option required_fields=0x1FF`. Since
+0.2.4 the port's view takes `required_fields=`, but in base 10 only, because samtools 1.25 does (htslib 1.24 took hex
+too): with 0x1FF both print `Unrecognised suffix 'x1FF'` and fail. `required_fields=511` is the same mask and works in
+1.24, 1.25 and the port.
+
 ## The mitochondrion's sequence: `bcftools consensus` (since 0.2.0)
 
 Haplogroups.findMT's `bcftools consensus -f ref.fa [-m thin.bed] -o chrM.fa chrM.vcf.gz`, which GenACGT ran on the stock

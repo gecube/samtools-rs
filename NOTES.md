@@ -177,6 +177,16 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   default, 10, 12. A bad value prints get_int_kmg's error, an unknown key hts_opt_add's, and the command's usage. SAM
   output stays text, except that `-O sam` with a level option (and `-O sam.gz`) is BGZF SAM (parse_sam_global_opt);
   view writes its header for -b (out_mode 'b') even when -O makes the output SAM.
+- `--input-fmt-option OPT[=VAL]` (alnout::input_fmt_option, for view, sort, collate, fixmate, markdup, fastq/fasta,
+  import, coverage, mpileup, flagstat, idxstats): `reference=FILE` is the CRAM input's reference, and view also takes
+  `required_fields=N` (CRAM_OPT_REQUIRED_FIELDS; with -c view sets its own fields, as in the C). An option hts_opt_add
+  refuses (an unknown name, a bad value) prints its error and the command's usage. Every other option samtools takes is
+  refused with "not supported by this port" and exit status 1, never ignored: `filter=` chooses the records, so
+  ignoring it, as coverage, fastq, collate, fixmate, markdup and import did up to 0.2.3, gives a wrong result with exit
+  status 0. `--input-fmt` is the usage in all of them, as in the C (SAM_OPT_GLOBAL_OPTIONS declares it '-',
+  getopt_long's '?'). merge does not take `--input-fmt-option` here. htslib 1.25 reads the number of
+  `required_fields=` in base 10 only (1.24 took 0x1FF too, [htslib#2263](https://github.com/samtools/htslib/issues/2263)),
+  and so does the port: 511, not 0x1FF.
 - Records keep htslib's in-memory layout (`bam1_t`: qname padded to 4, cigar, seq, qual, aux), so the C
   logic (fix-ups, tag removal, formatting) ports line for line; noodles' record types are not used.
 - The header is parsed into a port of htslib's hrecs only where samtools does (@PG, sort order, merge, cat,

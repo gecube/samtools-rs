@@ -234,17 +234,19 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             2004 if oo.output_fmt_option(&a).is_err() => return usage(n_files, store),
-            2002 | 2005 => {
-                if let Some(r) = crate::alnout::in_reference(c, &a) {
-                    reference = Some(r);
-                }
-            }
+            2002 => match crate::alnout::input_fmt_option("collate", &a, &mut reference) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => return usage(n_files, store),
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
+            },
+            2005 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
             2008 => {
                 if !crate::hts::parse_verbosity(&a) {
                     return usage(n_files, store);
                 }
             }
-            2001 | 2004 | 2007 => {}
+            2004 | 2007 => {}
+            // --input-fmt too: '-' in SAM_OPT_GLOBAL_OPTIONS, getopt_long's '?'
             _ => return usage(n_files, store),
         }
     }

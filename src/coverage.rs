@@ -563,11 +563,12 @@ pub fn coverage_main(args: &[Vec<u8>]) -> i32 {
             }
             0x48 => print_header = false,
             0x68 => return usage(),
-            2002 | 2005 => {
-                if let Some(r) = crate::alnout::in_reference(c, &a) {
-                    reference = Some(r);
-                }
-            }
+            2002 => match crate::alnout::input_fmt_option("coverage", &a, &mut reference) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => return usage(),
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
+            },
+            2005 => reference = Some(String::from_utf8_lossy(&a).into_owned()),
             2007 => {}
             2008 => {
                 if !crate::hts::parse_verbosity(&a) {

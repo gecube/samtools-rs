@@ -483,7 +483,14 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
             // --reference: parse_sam_global_opt fails on it here (usage)
             2005 => return usage(1),
             2008 if !crate::hts::parse_verbosity(&a) => return usage(1),
-            2001 | 2002 | 2004 | 2007 | 2008 => {}
+            // the FASTQ inputs take no reference
+            2002 => match crate::alnout::input_fmt_option("import", &a, &mut None) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => return usage(1),
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
+            },
+            2004 | 2007 | 2008 => {}
+            // --input-fmt too: '-' in SAM_OPT_GLOBAL_OPTIONS, getopt_long's '?'
             _ => return usage(1),
         }
     }
