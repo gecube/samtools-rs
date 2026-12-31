@@ -2326,6 +2326,9 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         usage();
         return 1;
     }
+    if crate::alnout::output_is_input("merge", &fnout, operands.iter().map(String::as_str)) {
+        return 1;
+    }
     let n = operands.len();
     let mut merged = Merged {
         hdr: Header::empty(),
