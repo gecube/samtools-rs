@@ -319,6 +319,45 @@ impl Metrics {
         self.revised_method = 0;
         self.sz = [0; 32];
     }
+
+    /// cram_compress_block3's choice for a block of `us` bytes: the methods to try out of `method`, or None when the
+    /// metrics' own method is to be used. It goes by the sizes of the blocks so far, and by how they compressed only
+    /// once a trial has ended.
+    fn begin(&mut self, us: i32, mut method: i32) -> Option<i32> {
+        if self.input_avg_sz != 0
+            && (us / 4 - 750 > self.input_avg_sz || us < self.input_avg_sz / 4 - 750)
+            && (us - self.input_avg_sz).abs() / 10 > self.input_avg_delta
+        {
+            self.next_trial = 0;
+        }
+        let trial = self.trial > 0 || {
+            self.next_trial -= 1;
+            self.next_trial <= 0
+        };
+        self.input_avg_delta = (0.9 * (self.input_avg_delta + (us - self.input_avg_sz).abs()) as f64) as i32;
+        self.input_avg_sz = (self.input_avg_sz as f64 + us as f64 * 0.2) as i32;
+        self.input_avg_sz = (self.input_avg_sz as f64 * 0.8) as i32;
+        if !trial {
+            return None;
+        }
+        if self.revised_method != 0 {
+            method = self.revised_method;
+        } else {
+            self.revised_method = method;
+        }
+        if self.next_trial <= 0 {
+            self.next_trial = TRIAL_SPAN;
+            self.trial = NTRIALS;
+            for v in self.sz.iter_mut() {
+                *v /= 2;
+            }
+        }
+        // HAVE_LIBDEFLATE: no Z_RLE, level 1 instead unless GZIP_1 is tried too
+        if method & (1 << GZIP_RLE) != 0 && method & (1 << GZIP_1) != 0 {
+            method &= !(1 << GZIP_RLE);
+        }
+        Some(method)
+    }
 }
 
 impl Default for Metrics {
@@ -419,19 +458,48 @@ pub struct CompOpts {
 /// A block this small is tried method by method on one thread.
 const PAR_TRIAL_MIN: usize = 64 << 10;
 
-/// The trial's compression by every method in `method` (index: the method), in parallel on a large block.
-fn try_methods(o: &CompOpts, data: &[u8], method: i32, level: i32) -> Vec<Option<Vec<u8>>> {
-    let ks: Vec<i32> = (0..32).filter(|&k| method as u32 & (1u32 << k) != 0).collect();
-    let run = |k: i32| compress_by_method(data, k, if k == GZIP_1 { 1 } else { level }, strat_of(k, o.major));
-    let mut out: Vec<Option<Vec<u8>>> = vec![None; 32];
+/// What the methods of a trial made of a block: every size, and the smallest itself.
+pub struct Tried {
+    /// By method; u32::MAX for one not tried, or that failed.
+    sz: [usize; 32],
+    /// The smallest, of equal ones the first method's.
+    best: Option<(i32, Vec<u8>)>,
+}
+
+impl Tried {
+    pub fn new() -> Tried {
+        Tried { sz: [u32::MAX as usize; 32], best: None }
+    }
+
+    /// One method's outcome (None: it failed), in any order.
+    pub fn add(&mut self, k: i32, c: Option<Vec<u8>>) {
+        let Some(c) = c else { return };
+        self.sz[k as usize] = c.len();
+        if self.best.as_ref().is_none_or(|(bk, b)| (c.len(), k) < (b.len(), *bk)) {
+            self.best = Some((k, c));
+        }
+    }
+}
+
+/// The method, level and strategy of each compression of a trial of the methods in `method`.
+pub fn trial_jobs(major: i32, method: i32, level: i32) -> impl Iterator<Item = (i32, i32, i32)> {
+    (0..32)
+        .filter(move |&k| method as u32 & (1u32 << k) != 0)
+        .map(move |k| (k, if k == GZIP_1 { 1 } else { level }, strat_of(k, major)))
+}
+
+/// The trial's compression by every method in `method`, in parallel on a large block.
+fn try_methods(o: &CompOpts, data: &[u8], method: i32, level: i32) -> Tried {
+    let ks: Vec<(i32, i32, i32)> = trial_jobs(o.major, method, level).collect();
+    let mut out = Tried::new();
     if o.threads > 1 && data.len() >= PAR_TRIAL_MIN && ks.len() > 1 {
-        let res = par_run(o.threads, ks.iter().map(|&k| move || run(k)).collect());
-        for (k, r) in ks.iter().zip(res) {
-            out[*k as usize] = r;
+        let res = par_run(o.threads, ks.iter().map(|&(k, l, s)| move || compress_by_method(data, k, l, s)).collect());
+        for (&(k, ..), r) in ks.iter().zip(res) {
+            out.add(k, r);
         }
     } else {
-        for &k in &ks {
-            out[k as usize] = run(k);
+        for (k, l, s) in ks {
+            out.add(k, compress_by_method(data, k, l, s));
         }
     }
     out
@@ -477,11 +545,23 @@ pub const SPEC_MIN: i32 = if cfg!(test) { 256 } else { 4096 };
 
 /// Compressing a container ahead of the ones before it are written: a block whose method is settled is left for
 /// later (`deferred`: method, level, strategy), and the metrics go on as if it came out smaller than it is, which
-/// is checked when it has been compressed. `orig`: the data of a block compressed here, kept to start over.
+/// is checked when it has been compressed. `orig`: the data of a block compressed here, kept to start over. `trial`:
+/// the block's trial, when it was guessed that there would be one and of which methods (guess_trials).
 #[derive(Default)]
 pub struct Spec {
     pub deferred: Option<(i32, i32, i32)>,
     pub orig: Option<Vec<u8>>,
+    pub trial: Option<Trial>,
+}
+
+/// A block's trial compressed on the threads before its turn. The turn uses it only when it comes to the same methods
+/// and level; so a wrong guess costs time and never changes what is written.
+pub struct Trial {
+    pub slice: usize,
+    pub blk: usize,
+    pub method: i32,
+    pub level: i32,
+    pub tried: Tried,
 }
 
 /// The data of a block compressed here replaces its own, kept in `spec` when there is one.
@@ -537,63 +617,20 @@ fn compress_block3(
     let us = b.uncomp;
     match metrics {
         Some(m) => {
-            if m.input_avg_sz != 0
-                && (us / 4 - 750 > m.input_avg_sz || us < m.input_avg_sz / 4 - 750)
-                && (us - m.input_avg_sz).abs() / 10 > m.input_avg_delta
-            {
-                m.next_trial = 0;
-            }
-            let trial = m.trial > 0 || {
-                m.next_trial -= 1;
-                m.next_trial <= 0
-            };
-            if trial {
-                let mut sz_best = us as usize;
-                let mut sz = [0usize; 32];
-                let mut method_best = 0;
-                let mut c_best: Option<Vec<u8>> = None;
-                m.input_avg_delta = (0.9 * (m.input_avg_delta + (us - m.input_avg_sz).abs()) as f64) as i32;
-                m.input_avg_sz = (m.input_avg_sz as f64 + us as f64 * 0.2) as i32;
-                m.input_avg_sz = (m.input_avg_sz as f64 * 0.8) as i32;
-                if m.revised_method != 0 {
-                    method = m.revised_method;
-                } else {
-                    m.revised_method = method;
-                }
-                if m.next_trial <= 0 {
-                    m.next_trial = TRIAL_SPAN;
-                    m.trial = NTRIALS;
-                    for v in m.sz.iter_mut() {
-                        *v /= 2;
-                    }
-                }
-                // HAVE_LIBDEFLATE: no Z_RLE, level 1 instead unless GZIP_1 is tried too
-                if method & (1 << GZIP_RLE) != 0 && method & (1 << GZIP_1) != 0 {
-                    method &= !(1 << GZIP_RLE);
-                }
-                let data = &b.data[..us as usize];
-                let mut tried = try_methods(o, data, method, level);
-                for k in 0..32 {
-                    if method as u32 & (1u32 << k) != 0 {
-                        match tried[k as usize].take() {
-                            Some(c) => {
-                                sz[k as usize] = c.len();
-                                if sz_best > c.len() {
-                                    sz_best = c.len();
-                                    method_best = k;
-                                    c_best = Some(c);
-                                }
-                            }
-                            None => sz[k as usize] = u32::MAX as usize,
-                        }
-                    } else {
-                        sz[k as usize] = u32::MAX as usize;
-                    }
-                }
-                if let Some(c) = c_best {
+            if let Some(tried_methods) = m.begin(us, method) {
+                method = tried_methods;
+                let ahead = spec.as_deref_mut().and_then(|sp| sp.trial.take()).filter(|t| t.method == method && t.level == level);
+                let tried = match ahead {
+                    Some(t) => t.tried,
+                    None => try_methods(o, &b.data[..us as usize], method, level),
+                };
+                let sz = tried.sz;
+                if let Some((k, c)) = tried.best
+                    && c.len() < us as usize
+                {
+                    b.method = k;
+                    b.comp = c.len() as i32;
                     set_data(b, c, &mut spec);
-                    b.method = method_best;
-                    b.comp = sz_best as i32;
                 }
                 for k in 0..32 {
                     m.sz[k] = (m.sz[k] as i64 as u64).wrapping_add(sz[k] as u64 + 2000) as u32 as i32;
@@ -662,9 +699,6 @@ fn compress_block3(
                     m.revised_method = method;
                 }
             } else {
-                m.input_avg_delta = (0.9 * (m.input_avg_delta + (us - m.input_avg_sz).abs()) as f64) as i32;
-                m.input_avg_sz = (m.input_avg_sz as f64 + us as f64 * 0.2) as i32;
-                m.input_avg_sz = (m.input_avg_sz as f64 * 0.8) as i32;
                 let strat = m.strat;
                 let meth = m.method;
                 if us >= SPEC_MIN
@@ -2606,13 +2640,13 @@ impl Container {
     /// The rest of cram_encode_container, the containers taken in file order: the tags it used first into
     /// fd->tags_used, its blocks compressed (cram_compress_slice), the landmarks.
     pub fn compress(&mut self, cx: &mut CompCtx) -> Result<(), ()> {
-        self.compress_blocks(cx, None)?;
+        self.compress_blocks(cx, Mode::Now)?;
         self.layout(cx);
         Ok(())
     }
 
-    /// The blocks' compression, with `ahead` (see Spec): the blocks left for later and the data replaced.
-    pub fn compress_blocks(&mut self, cx: &mut CompCtx, mut ahead: Option<&mut Vec<Ahead>>) -> Result<(), ()> {
+    /// The blocks' compression, or what `mode` asks for in its place.
+    pub fn compress_blocks(&mut self, cx: &mut CompCtx, mut mode: Mode) -> Result<(), ()> {
         let mut has_metrics: HashMap<u32, bool> = HashMap::new();
         for &key in &self.new_tags {
             cx.tag_metrics.entry(key).or_default();
@@ -2622,7 +2656,7 @@ impl Container {
         }
         let nslices = self.curr_slice as usize;
         for i in 0..nslices {
-            compress_slice(&mut self.slices[i], cx, &has_metrics, ahead.as_deref_mut().map(|a| (i, a)))?;
+            compress_slice(&mut self.slices[i], cx, &has_metrics, i, &mut mode)?;
         }
         Ok(())
     }
@@ -2869,7 +2903,17 @@ pub struct Ahead {
     pub orig: Option<Vec<u8>>,
 }
 
-fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bool>, ahead: Option<(usize, &mut Vec<Ahead>)>) -> Result<(), ()> {
+/// What compress_blocks is to do with the blocks.
+pub enum Mode<'a> {
+    /// Compress them.
+    Now,
+    /// Leave those with a settled method for later (Spec), noted here, and use these trials.
+    Ahead(&'a mut Vec<Ahead>, &'a mut Vec<Trial>),
+    /// Compress nothing: only take the metrics on by the blocks' sizes, and note the trials there would be.
+    Guess(&'a mut Vec<Trial>),
+}
+
+fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bool>, si: usize, mode: &mut Mode) -> Result<(), ()> {
     let o = cx.o;
     let level = o.level;
     let v31 = (o.major << 8 | cx.minor) >= 0x301;
@@ -2947,17 +2991,36 @@ fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bo
             }
         }
     }
-    let spec = ahead.is_some();
+    if let Mode::Guess(out) = mode {
+        for (bi, b, m, passes) in jobs {
+            let (Some(m), Some(&(meth, level))) = (m, passes.first()) else { continue };
+            if b.uncomp == 0 || level == 0 {
+                continue;
+            }
+            if let Some(method) = m.begin(b.uncomp, meth) {
+                m.trial -= 1;
+                if b.uncomp >= SPEC_MIN {
+                    out.push(Trial { slice: si, blk: bi, method, level, tried: Tried::new() });
+                }
+            }
+        }
+        return Ok(());
+    }
+    let spec = matches!(mode, Mode::Ahead(..));
+    let mut trials: HashMap<usize, Trial> = match mode {
+        Mode::Ahead(_, t) => t.extract_if(.., |t| t.slice == si).map(|t| (t.blk, t)).collect(),
+        _ => HashMap::new(),
+    };
     // Ok(Some(..)) when compressed ahead: what was left for later, and the data replaced
     type Done = Option<(usize, Option<(i32, i32, i32, bool)>, Option<Vec<u8>>)>;
-    let run = |(bi, b, mut m, passes): Job| -> Result<Done, ()> {
+    let run = |((bi, b, mut m, passes), trial): (Job, Option<Trial>)| -> Result<Done, ()> {
         if !spec {
             for (meth, lvl) in passes {
                 compress_block(&o, b, m.as_deref_mut(), meth, lvl)?;
             }
             return Ok(None);
         }
-        let mut sp = Spec::default();
+        let mut sp = Spec { trial, ..Spec::default() };
         let n = passes.len();
         for (k, (meth, lvl)) in passes.into_iter().enumerate() {
             compress_block3(&o, b, m.as_deref_mut(), meth, lvl, false, Some(&mut sp))?;
@@ -2970,12 +3033,12 @@ fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bo
     let done: Vec<Done> = if o.threads > 1 && !spec {
         // the largest first, so that a big block does not start last
         jobs.sort_by_key(|j| std::cmp::Reverse(j.1.uncomp));
-        let fs: Vec<_> = jobs.into_iter().map(|j| move || run(j)).collect();
+        let fs: Vec<_> = jobs.into_iter().map(|j| move || run((j, None))).collect();
         par_run(o.threads, fs).into_iter().collect::<Result<Vec<Done>, ()>>()?
     } else {
-        jobs.into_iter().map(run).collect::<Result<Vec<Done>, ()>>()?
+        jobs.into_iter().map(|j| (trials.remove(&j.0), j)).map(|(t, j)| run((j, t))).collect::<Result<Vec<Done>, ()>>()?
     };
-    if let Some((si, out)) = ahead {
+    if let Mode::Ahead(out, _) = mode {
         for (blk, deferred, orig) in done.into_iter().flatten() {
             if deferred.is_some() || orig.is_some() {
                 out.push(Ahead { slice: si, blk, deferred, orig });
@@ -2988,6 +3051,32 @@ fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trial_guessed_wrong_is_not_used() {
+        let data: Vec<u8> = (0..20_000u32).map(|i| b"ACGTN"[(i * i % 7 % 5) as usize]).collect();
+        let o = CompOpts { level: 5, major: 3, use_bz2: false, use_lzma: false, threads: 0 };
+        let (all, some) = (1 << GZIP | 1 << RANS0 | 1 << RANS_PR1, 1 << GZIP);
+        let compress = |trial: Option<Trial>| {
+            let mut b = Blk::new(EXTERNAL, DS_BA as i32);
+            b.data = data.clone();
+            b.uplen();
+            let mut m = Metrics::new();
+            let mut sp = Spec { trial, ..Spec::default() };
+            compress_block3(&o, &mut b, Some(&mut m), all, 5, false, Some(&mut sp)).unwrap();
+            (b.method, b.data, m.sz)
+        };
+        let want = compress(None);
+        assert!(want.1.len() < data.len());
+        // the right methods: used as it is
+        let tried = try_methods(&o, &data, all, 5);
+        assert!(compress(Some(Trial { slice: 0, blk: 0, method: all, level: 5, tried })) == want);
+        // other methods, or another level: tried again
+        for (method, level) in [(some, 5), (all, 9)] {
+            let tried = try_methods(&o, &data, method, level);
+            assert!(compress(Some(Trial { slice: 0, blk: 0, method, level, tried })) == want);
+        }
+    }
 
     #[test]
     fn pair_map_keeps_every_name() {

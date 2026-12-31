@@ -362,6 +362,13 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   several references (unsorted input, many short contigs): whether the next one may (cram_put_bam_seq) goes by
   fd->last_RI_count, which the encoding threads set, so by the count of a container that depends on timing, and four
   runs of `view -@ 4 -C` give four files. The port counts the references itself before it hands the container over.
+- CRAM written with threads: the records are encoded on `-@` threads, and the blocks compressed on as many others, for up
+  to `-@` + 2 containers at once. Which method a block gets depends on the blocks before it (cram_metrics: every so
+  often a trial of all the methods on three blocks in a row), so one thread decides, in file order. It does not wait
+  to learn the outcome: a settled method's compression is assumed to make the block smaller, and is checked before the
+  container is written; the trials of a container are started when it arrives, guessed from the sizes of the blocks
+  still ahead of it. A wrong guess is dropped and the block compressed in its turn. (Until 0.2.4 the deciding thread
+  ran the trials itself, block by block, and the others were idle for most of a short file.)
 - CRAM decoding with threads is htslib's thread pool on the input. Each command gives its CRAM input threads where
   samtools does, with htslib's results-queue size: view, collate, fixmate, markdup (a pool of `-@ N`, qsize N*1.3+1),
   sort (only past `-@ 1`), fastq (qsize 2N), flagstat, idxstats and index (`hts_set_threads`, 2N); quickcheck and
