@@ -629,6 +629,24 @@ impl OutOpts {
     }
 }
 
+/// Whether the output `out` (perhaps FILE##idx##INDEX) is one of `inputs`: the same regular file by device and inode,
+/// so another spelling of the path, a symbolic link or a hard link counts. Said on stderr for `samtools CMD`, whose
+/// caller exits with 1 before it opens the output. samtools opens it, which empties the input it is still to read.
+pub fn output_is_input<'a>(cmd: &str, out: &str, inputs: impl IntoIterator<Item = &'a str>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let file = |p: &str| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| (m.dev(), m.ino()));
+    let out = split_idx(out).0;
+    if out == "-" {
+        return false;
+    }
+    let Some(o) = file(out) else { return false };
+    let same = inputs.into_iter().any(|i| i != "-" && file(i) == Some(o));
+    if same {
+        eprintln!("samtools {cmd}: output file \"{out}\" is also an input file; nothing was written");
+    }
+    same
+}
+
 /// Records for an AlnOut written as `AlnOut::write` one by one would, a BAM output's records written by a thread of
 /// their own while the caller goes on: the BGZF writer moves to that thread, which turns each part of QUEUE_PART
 /// records into BAM bytes and cuts its blocks from them with the same code (the blocks compressed on the -@ threads

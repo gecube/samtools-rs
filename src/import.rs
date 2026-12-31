@@ -559,6 +559,9 @@ pub fn import_main(args: &[Vec<u8>]) -> i32 {
         read_str.extend_from_slice(b" -U --UMI-tag ");
         read_str.extend_from_slice(&umi_tag);
     }
+    if crate::alnout::output_is_input("import", &fn_out, fns.iter().flatten().map(String::as_str)) {
+        return 1;
+    }
     // out_mode "w" [+ level digit] + sam_open_mode(extension): only a .bam name (or -O bam) gives BAM.
     let ext = ext_is_bam(&fn_out);
     let bam = out_fmt.unwrap_or(ext == Some(true));

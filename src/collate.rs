@@ -333,6 +333,9 @@ fn bamshuf(
     } else {
         ("-".to_string(), out_fmt.unwrap_or(true))
     };
+    if crate::alnout::output_is_input("collate", &path, [fn_in]) {
+        return Err(());
+    }
     let mut fpw = AlnOut::open_opts(&path, bam, Some(level), nthreads, oo).map_err(|e| {
         if is_stdout {
             eprintln!("samtools collate: Cannot open standard output: {e}");

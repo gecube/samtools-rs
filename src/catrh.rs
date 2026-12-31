@@ -189,6 +189,9 @@ pub fn cat_main(args: &[Vec<u8>]) -> i32 {
         usage();
         return 1;
     }
+    if !query && crate::alnout::output_is_input("cat", &outfn, infns.iter().map(String::as_str)) {
+        return 1;
+    }
     let first = match sam_open(&infns[0]) {
         Ok(x) => x,
         Err(errno) => {
@@ -612,4 +615,53 @@ pub fn reheader_main(args: &[Vec<u8>]) -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    /// An output that is also an input is refused before it is opened, whatever name it goes by, and the input keeps
+    /// its bytes; sort, which reads everything first, still sorts a file in place.
+    #[test]
+    fn output_that_is_an_input_is_refused() {
+        type Main = fn(&[Vec<u8>]) -> i32;
+        let run = |main: Main, a: &[&str]| main(&a.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>());
+        let d = std::env::temp_dir().join(format!("samtools-rs-inout-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+        let sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:100\nr\t0\tc\t1\t10\t4M\t*\t0\t0\tACGT\tIIII\n";
+        std::fs::write(p("a.sam"), sam).unwrap();
+        std::fs::write(p("a.fq"), "@r\nACGT\n+\nIIII\n").unwrap();
+        let (x, link, hard, other) = (p("x.bam"), p("link.bam"), p("hard.bam"), p("other.bam"));
+        for f in [&x, &other] {
+            assert_eq!(run(crate::view::main, &["view", "-b", "--no-PG", "-o", f, &p("a.sam")]), 0);
+        }
+        std::os::unix::fs::symlink(&x, &link).unwrap();
+        std::fs::hard_link(&x, &hard).unwrap();
+        let bytes = std::fs::read(&x).unwrap();
+        let idx = format!("{x}##idx##{}", p("x.csi"));
+        for o in [&x, &link, &hard, &idx] {
+            let cases: [(Main, Vec<&str>); 9] = [
+                (super::cat_main, vec!["cat", "-o", o, &other, &x]),
+                (crate::sort::merge_main, vec!["merge", "-f", "-o", o, &x, &other]),
+                (crate::sort::merge_main, vec!["merge", "-f", o, &other, &x]),
+                (crate::view::main, vec!["view", "-b", "-o", o, &x]),
+                (crate::collate::collate_main, vec!["collate", "-o", o, &x]),
+                (crate::fixmate::fixmate_main, vec!["fixmate", &x, o]),
+                (crate::markdup::markdup_main, vec!["markdup", &x, o]),
+                (crate::markdup::markdup_main, vec!["markdup", "--rs-also-output", o, &x, "/dev/null"]),
+                (crate::fastq::fastq_main, vec!["fastq", "-0", o, &x]),
+            ];
+            for (main, a) in cases {
+                assert_eq!(run(main, &a), 1, "{a:?}");
+                assert_eq!(std::fs::read(&x).unwrap(), bytes, "{a:?}");
+            }
+        }
+        assert_eq!(run(crate::collate::collate_main, &["collate", &x, &p("x")]), 1, "PREFIX.bam is the input");
+        assert_eq!(run(crate::import::import_main, &["import", "-0", &p("a.fq"), "-o", &p("a.fq")]), 1);
+        assert_eq!(std::fs::read(&x).unwrap(), bytes);
+        assert_eq!(std::fs::read(p("a.fq")).unwrap(), b"@r\nACGT\n+\nIIII\n");
+        assert_eq!(run(super::cat_main, &["cat", "-o", &p("new.bam"), &x, &x]), 0, "an input twice is no output");
+        assert_eq!(run(crate::sort::sort_main, &["sort", "--no-PG", "-o", &x, &x]), 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

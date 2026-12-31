@@ -90,6 +90,15 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   without changing what one means. `samtools --version` ends with `Extensions: markdup sort --rs-also-output`.
   hts-conformance's `also_*` cases compare every file with two samtools runs.
 
+- An output that is also an input is refused before it is opened: `samtools cat: output file "x.bam" is also an input
+  file; nothing was written`, exit status 1 (alnout.rs `output_is_input`, by device and inode, so links and other
+  spellings of the path count; cat, merge, view, collate, fixmate, markdup with `--rs-also-output`, fastq/fasta and
+  import). samtools opens the output, which empties the input it is still reading: `cat -o x.bam x.bam y.bam` ends with
+  exit status 0 and an unreadable x.bam, view, collate, fixmate and markdup with 1 and the input gone
+  ([samtools#2462](https://github.com/samtools/samtools/issues/2462)). `sort -o x.bam x.bam` reads everything before it
+  opens the output and works in both. A shell redirection (`> x.bam`) empties the file before the program starts, and
+  nothing here can see it.
+
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
   definition or the header container, nothing after the file definition, a major version above 4, a bad container
   or block CRC, no blocks, an unknown block compression method, a SAM header longer than its block, a container

@@ -578,6 +578,10 @@ pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
         Err(code) => return code,
     };
     let prg = if o.fasta { "fasta" } else { "fastq" };
+    let outs = o.fnr.iter().chain(&o.index_file).chain([&o.fnse]).flatten();
+    if outs.into_iter().any(|f| crate::alnout::output_is_input(prg, f, [o.fn_input.as_str()])) {
+        return 1;
+    }
     let mut rd = match AlnIn::open_ref(&o.fn_input, o.nthreads, o.reference.as_deref()) {
         Ok(r) => r,
         Err(e) => {

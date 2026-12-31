@@ -98,6 +98,9 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
     }
     let fn_in = String::from_utf8_lossy(&p.operands[0]).into_owned();
     let fn_out = String::from_utf8_lossy(&p.operands[1]).into_owned();
+    if crate::alnout::output_is_input("fixmate", &fn_out, [fn_in.as_str()]) {
+        return 1;
+    }
     let mut rd = match AlnIn::open_ref(&fn_in, nthreads, reference.as_deref()) {
         Ok(r) => r,
         Err(crate::samin::OpenErr::Io(e)) => {

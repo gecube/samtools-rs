@@ -748,6 +748,9 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
 
     let operands = parsed.operands;
     let fn_in = operands.first().map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_else(|| "-".to_string());
+    if crate::alnout::output_is_input("view", fn_out.as_deref().unwrap_or("-"), [fn_in.as_str()]) {
+        return 1;
+    }
     // hts_set_fai_filename on the input: a CRAM's reference is the .fai's FASTA (cram_load_reference drops ".fai").
     let fai_ref = fn_fai.as_deref().map(|f| f.strip_suffix(".fai").unwrap_or(f).to_string());
     let in_ref = fai_ref.clone().or_else(|| reference.clone());

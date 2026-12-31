@@ -1372,6 +1372,10 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     }
     let fn_in = s(&p.operands[0]);
     let fn_out = s(&p.operands[1]);
+    let also_out = also_opts.path.as_deref().unwrap_or("-");
+    if [fn_out.as_str(), also_out].iter().any(|o| crate::alnout::output_is_input("markdup", o, [fn_in.as_str()])) {
+        return 1;
+    }
     let mut rd = match AlnIn::open_ref(&fn_in, nthreads, reference.as_deref()) {
         Ok(r) => r,
         Err(e) => {
