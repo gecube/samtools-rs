@@ -400,18 +400,26 @@ struct Snap {
     tags_global: crate::khash::KHash<u8>,
 }
 
-/// A block left for the compressing threads: container number, its index in the container's `ahead`, the data,
-/// method, level, strategy.
-type CJob = (u64, usize, Vec<u8>, i32, i32, i32);
+/// A compression for the compressing threads: container number, which of its blocks, the data, method, level, strategy.
+type CJob = (u64, Which, Arc<Vec<u8>>, i32, i32, i32);
+
+/// A block given to the compressing threads: its index among the container's trials, or in its `ahead`.
+#[derive(Clone, Copy)]
+enum Which {
+    Trial(usize),
+    Settled(usize),
+}
 
 /// What the encoders and the compressing threads hand the writer thread (with more than one thread).
 struct Inbox {
     encoded: BTreeMap<u64, (Result<Container, ()>, bool)>,
-    /// Compressed blocks: container number, index, the data given, the compressed data (None: failed).
-    results: Vec<(u64, usize, Vec<u8>, Option<Vec<u8>>)>,
+    /// Compressed blocks: container number, which block, the method, the compressed data (None: failed).
+    results: Vec<Compressed>,
     /// The encoders are done.
     closed: bool,
 }
+
+type Compressed = (u64, Which, i32, Option<Vec<u8>>);
 
 struct Ahead2 {
     inbox: Mutex<Inbox>,
@@ -425,12 +433,17 @@ struct Flight {
     seq: u64,
     c: Result<Container, ()>,
     reset: bool,
+    /// The trials guessed for it, each with the block's data while the threads have it; `planned` once they are back
+    /// and used.
+    trials: Vec<(encode::Trial, Arc<Vec<u8>>)>,
+    planned: bool,
     snap: Option<Snap>,
     /// Compressing it ahead failed: it is compressed again in turn, as without threads.
     plan_err: bool,
     ahead: Vec<encode::Ahead>,
-    /// For each of `ahead` left for later: the data given back, and its compression.
-    res: Vec<Option<(Vec<u8>, Option<Vec<u8>>)>>,
+    /// For each of `ahead` left for later: the data, and its compression.
+    res: Vec<Option<(Arc<Vec<u8>>, Option<Vec<u8>>)>>,
+    /// Compressions on the threads.
     pending: usize,
 }
 
@@ -625,9 +638,11 @@ fn run_ahead(mut sink: Box<Sink>, st: Arc<PipeState>, ab: Arc<Ahead2>, threads: 
                             q = ab.jcv.wait(q).unwrap();
                         }
                     };
-                    let Some((seq, idx, data, m, l, s)) = job else { break };
+                    let Some((seq, which, data, m, l, s)) = job else { break };
                     let c = encode::compress_deferred(&data, m, l, s);
-                    ab.inbox.lock().unwrap().results.push((seq, idx, data, c));
+                    // the data is the writer thread's alone again when it has the last result
+                    drop(data);
+                    ab.inbox.lock().unwrap().results.push((seq, which, m, c));
                     ab.cv.notify_all();
                 }
             })
@@ -637,8 +652,15 @@ fn run_ahead(mut sink: Box<Sink>, st: Arc<PipeState>, ab: Arc<Ahead2>, threads: 
     let mut fl: VecDeque<Flight> = VecDeque::new();
     let mut next_plan = 0u64;
     loop {
+        // the next container to plan, when its trials are back
+        if let Some(f) = fl.iter_mut().find(|f| !f.planned)
+            && f.pending == 0
+        {
+            plan(&mut sink, &st, &ab, f);
+            continue;
+        }
         // write the containers whose blocks are all back, in order
-        while fl.front().is_some_and(|f| f.pending == 0) {
+        while fl.front().is_some_and(|f| f.planned && f.pending == 0) {
             let f = fl.pop_front().unwrap();
             land(&mut sink, &st, &ab, f, &mut fl);
         }
@@ -656,10 +678,22 @@ fn run_ahead(mut sink: Box<Sink>, st: Arc<PipeState>, ab: Arc<Ahead2>, threads: 
         {
             drop(g);
             ab.cv.notify_all();
-            let mut f = Flight { seq: next_plan, c, reset, snap: None, plan_err: false, ahead: Vec::new(), res: Vec::new(), pending: 0 };
+            fl.push_back(Flight {
+                seq: next_plan,
+                c,
+                reset,
+                trials: Vec::new(),
+                planned: false,
+                snap: None,
+                plan_err: false,
+                ahead: Vec::new(),
+                res: Vec::new(),
+                pending: 0,
+            });
             next_plan += 1;
-            plan(&mut sink, &st, &ab, &mut f);
-            fl.push_back(f);
+            if !st.failed.load(Ordering::Relaxed) {
+                guess_trials(&mut sink, &ab, &mut fl);
+            }
             continue;
         }
         if g.closed && g.encoded.is_empty() && fl.is_empty() {
@@ -675,19 +709,69 @@ fn run_ahead(mut sink: Box<Sink>, st: Arc<PipeState>, ab: Arc<Ahead2>, threads: 
     sink
 }
 
-fn take_result(fl: &mut VecDeque<Flight>, (seq, idx, data, c): (u64, usize, Vec<u8>, Option<Vec<u8>>)) {
+fn take_result(fl: &mut VecDeque<Flight>, (seq, which, m, c): Compressed) {
     if let Some(f) = fl.iter_mut().find(|f| f.seq == seq) {
-        f.res[idx] = Some((data, c));
+        match which {
+            Which::Trial(i) => f.trials[i].0.tried.add(m, c),
+            Which::Settled(i) => f.res[i].as_mut().unwrap().1 = c,
+        }
         f.pending -= 1;
     }
 }
 
+/// The trials there will be in the container just taken, the last of `fl`, given to the threads: guessed from the
+/// metrics as the containers planned so far left them, taken on by the sizes of the blocks of those not planned yet.
+/// How a trial that has yet to end comes out is not known, which can make the guess wrong (see encode::Trial).
+fn guess_trials(sink: &mut Sink, ab: &Ahead2, fl: &mut VecDeque<Flight>) {
+    let snap = sink.snapshot();
+    let mut trials = Vec::new();
+    for f in fl.iter_mut().filter(|f| !f.planned) {
+        let Ok(c) = &mut f.c else { continue };
+        if f.reset {
+            sink.metrics.iter_mut().for_each(|m| m.reset());
+        }
+        trials.clear();
+        // nothing is compressed, so nothing can fail
+        let _ = c.compress_blocks(&mut sink.cx(), encode::Mode::Guess(&mut trials));
+    }
+    sink.restore(&snap);
+    let f = fl.back_mut().unwrap();
+    let Ok(c) = &mut f.c else { return };
+    if trials.is_empty() {
+        return;
+    }
+    // the largest blocks first, so that the longest compressions do not start last
+    trials.sort_by_key(|t| std::cmp::Reverse(c.block_mut(t.slice, t.blk).uncomp));
+    let mut q = ab.jobs.lock().unwrap();
+    for (i, t) in trials.into_iter().enumerate() {
+        let data = Arc::new(std::mem::take(&mut c.block_mut(t.slice, t.blk).data));
+        for (m, l, s) in encode::trial_jobs(sink.o.major, t.method, t.level) {
+            q.0.push_back((f.seq, Which::Trial(i), data.clone(), m, l, s));
+            f.pending += 1;
+        }
+        f.trials.push((t, data));
+    }
+    drop(q);
+    ab.jcv.notify_all();
+}
+
+/// The data of a block back from the threads, which are done with it.
+fn take_data(a: Arc<Vec<u8>>) -> Vec<u8> {
+    Arc::try_unwrap(a).unwrap_or_else(|a| a.to_vec())
+}
+
 /// Compresses a container ahead: the metrics reset, their state kept, the blocks compressed or left to the threads.
 fn plan(sink: &mut Sink, st: &PipeState, ab: &Ahead2, f: &mut Flight) {
+    f.planned = true;
     if st.failed.load(Ordering::Relaxed) {
         return;
     }
     let Ok(c) = &mut f.c else { return };
+    let mut trials = Vec::new();
+    for (t, data) in f.trials.drain(..) {
+        c.block_mut(t.slice, t.blk).data = take_data(data);
+        trials.push(t);
+    }
     if f.reset {
         for m in sink.metrics.iter_mut() {
             m.reset();
@@ -695,15 +779,16 @@ fn plan(sink: &mut Sink, st: &PipeState, ab: &Ahead2, f: &mut Flight) {
     }
     f.snap = Some(sink.snapshot());
     f.ahead.clear();
-    if c.compress_blocks(&mut sink.cx(), Some(&mut f.ahead)).is_err() {
+    if c.compress_blocks(&mut sink.cx(), encode::Mode::Ahead(&mut f.ahead, &mut trials)).is_err() {
         f.plan_err = true;
     }
     f.res = (0..f.ahead.len()).map(|_| None).collect();
     let mut q = ab.jobs.lock().unwrap();
     for (i, a) in f.ahead.iter().enumerate() {
         if let Some((m, l, s, _)) = a.deferred {
-            let data = std::mem::take(&mut c.block_mut(a.slice, a.blk).data);
-            q.0.push_back((f.seq, i, data, m, l, s));
+            let data = Arc::new(std::mem::take(&mut c.block_mut(a.slice, a.blk).data));
+            f.res[i] = Some((data.clone(), None));
+            q.0.push_back((f.seq, Which::Settled(i), data, m, l, s));
             f.pending += 1;
         }
     }
@@ -718,7 +803,7 @@ fn unplan(f: &mut Flight) {
         let b = c.block_mut(a.slice, a.blk);
         if a.deferred.is_some() {
             if let Some((data, _)) = f.res[i].take() {
-                b.data = data;
+                b.data = take_data(data);
             }
         } else if let Some(o) = a.orig {
             b.data = o;
@@ -762,7 +847,7 @@ fn land(sink: &mut Sink, st: &PipeState, ab: &Ahead2, mut f: Flight, fl: &mut Ve
                                 b.data = v;
                                 b.method = encode::methmap(m);
                             }
-                            _ => b.data = data,
+                            _ => b.data = take_data(data),
                         }
                     }
                     c.layout(&sink.cx());
@@ -793,7 +878,7 @@ fn land(sink: &mut Sink, st: &PipeState, ab: &Ahead2, mut f: Flight, fl: &mut Ve
                     } else if sink.write_container(c).is_err() {
                         st.failed.store(true, Ordering::Relaxed);
                     }
-                    for g in fl.iter_mut() {
+                    for g in fl.iter_mut().filter(|g| g.planned) {
                         unplan(g);
                         plan(sink, st, ab, g);
                     }
