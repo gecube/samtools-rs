@@ -127,15 +127,31 @@ impl Back {
     /// rANS_word.h RansEncPutSymbol (the C's branch-free form: always store, step back only on renormalisation).
     #[inline(always)]
     fn put16(&mut self, r: &mut u32, s: &Sym) {
+        assert!(self.p >= 2);
+        // SAFETY: p >= 2 (checked) and p <= buf.len().
+        unsafe { self.put16_unchecked(r, s) }
+    }
+    /// SAFETY: 2 <= p, which Back::new's size gives while symbols are written.
+    #[inline(always)]
+    unsafe fn put16_unchecked(&mut self, r: &mut u32, s: &Sym) {
         let x = *r;
         let c = x > s.x_max;
-        assert!(self.p >= 2);
-        // SAFETY: Back::new's size keeps 2 <= p <= buf.len() while symbols are written.
+        // SAFETY: the caller's.
         unsafe {
             (self.buf.as_mut_ptr().add(self.p - 2) as *mut [u8; 2]).write_unaligned((x as u16).to_le_bytes());
         }
         self.p -= (c as usize) * 2;
         *r = advance(if c { x >> 16 } else { x }, s);
+    }
+    /// One symbol for each state, the last state first: `sym(z)` is the one of state z. A single check covers them.
+    #[inline(always)]
+    fn put16_all<const N: usize>(&mut self, r: &mut [u32; N], mut sym: impl FnMut(usize) -> Sym) {
+        assert!(self.p >= 2 * N);
+        for z in (0..N).rev() {
+            let s = sym(z);
+            // SAFETY: p >= 2N before the loop, and each symbol takes at most 2 bytes.
+            unsafe { self.put16_unchecked(&mut r[z], &s) }
+        }
     }
     fn flush(&mut self, r: u32) {
         self.p -= 4;
@@ -736,18 +752,14 @@ fn o0_nx(inp: &[u8], nx: usize, cap: u32) -> Option<Vec<u8>> {
     if nx == 4 {
         let r: &mut [u32; 4] = r.try_into().unwrap();
         for c in inp[..n - tail].chunks_exact(4).rev() {
-            b.put16(&mut r[3], &syms[c[3] as usize]);
-            b.put16(&mut r[2], &syms[c[2] as usize]);
-            b.put16(&mut r[1], &syms[c[1] as usize]);
-            b.put16(&mut r[0], &syms[c[0] as usize]);
+            let c: &[u8; 4] = c.try_into().unwrap();
+            b.put16_all(r, |z| syms[c[z] as usize]);
         }
     } else {
         let r: &mut [u32; 32] = r.try_into().unwrap();
         for c in inp[..n - tail].chunks_exact(32).rev() {
             let c: &[u8; 32] = c.try_into().unwrap();
-            for z in (0..32).rev() {
-                b.put16(&mut r[z], &syms[c[z] as usize]);
-            }
+            b.put16_all(r, |z| syms[c[z] as usize]);
         }
     }
     for z in (0..nx).rev() {
@@ -817,8 +829,9 @@ fn encode_freq1(inp: &[u8], nway: usize, syms: &mut [Sym], out: &mut Vec<u8>) ->
     shift
 }
 
-/// rans_compress_O1_4x16 / _32x16.
-fn o1_nx(inp: &[u8], nx: usize, cap: u32) -> Option<Vec<u8>> {
+/// rans_compress_O1_4x16 / _32x16 (NX = 4 or 32).
+fn o1_nx<const NX: usize>(inp: &[u8], cap: u32) -> Option<Vec<u8>> {
+    let nx = NX;
     let n = inp.len();
     if nx == 32 && n < 32 {
         return None;
@@ -830,43 +843,34 @@ fn o1_nx(inp: &[u8], nx: usize, cap: u32) -> Option<Vec<u8>> {
     let mut syms = syms_take();
     encode_freq1(inp, nx, &mut syms, &mut out);
 
+    let tab: &[Sym; 1 << 16] = syms[..].try_into().unwrap();
+    let sym = |prev: u8, c: u8| tab[(prev as usize) << 8 | c as usize];
+
     let mut b = Back::new(n, nx);
-    let mut r = [1u32 << 15; 32];
-    let r = &mut r[..nx];
-    let isz = (n / nx) as isize;
-    let mut idx = [0isize; 32];
-    let mut l = [0usize; 32];
-    for z in 0..nx {
-        idx[z] = (z as isize + 1) * isz - 2;
-        l[z] = inp[(idx[z] + 1) as usize] as usize;
+    let mut r = [1u32 << 15; NX];
+    // Each state codes a piece of isz bytes, the last one the rest of the input too, from its end.
+    let isz = n / NX;
+    let mut l = [0u8; NX];
+    for z in 0..NX {
+        l[z] = inp[(z + 1) * isz - 1];
     }
-    let z = nx - 1;
-    l[z] = inp[n - 1] as usize;
-    idx[z] = n as isize - 2;
-    while idx[z] > nx as isize * isz - 2 {
-        let c = inp[idx[z] as usize] as usize;
-        b.put16(&mut r[z], &syms[c * 256 + l[z]]);
-        l[z] = c;
-        idx[z] -= 1;
+    l[NX - 1] = inp[n - 1];
+    for i in (NX * isz - 1..n - 1).rev() {
+        let c = inp[i];
+        b.put16(&mut r[NX - 1], &sym(c, l[NX - 1]));
+        l[NX - 1] = c;
     }
-    // idx[k] - idx[0] is fixed from here on: walk them together.
-    let mut off = [0usize; 32];
-    for z in 0..nx {
-        off[z] = (idx[z] - idx[0]) as usize;
-    }
-    let mut i0 = idx[0];
-    while i0 >= 0 {
-        let base = i0 as usize;
-        for z in (0..nx).rev() {
-            let c = inp[base + off[z]] as usize;
-            b.put16(&mut r[z], &syms[c * 256 + l[z]]);
+    let pieces: [&[u8]; NX] = std::array::from_fn(|z| &inp[z * isz..(z + 1) * isz]);
+    for i in (0..isz - 1).rev() {
+        b.put16_all(&mut r, |z| {
+            // SAFETY: each piece is isz bytes long and i < isz.
+            let c = unsafe { *pieces[z].get_unchecked(i) };
+            let s = sym(c, l[z]);
             l[z] = c;
-        }
-        i0 -= 1;
+            s
+        });
     }
-    for z in (0..nx).rev() {
-        b.put16(&mut r[z], &syms[l[z]]);
-    }
+    b.put16_all(&mut r, |z| sym(0, l[z]));
     for z in (0..nx).rev() {
         b.flush(r[z]);
     }
@@ -877,7 +881,11 @@ fn o1_nx(inp: &[u8], nx: usize, cap: u32) -> Option<Vec<u8>> {
 
 fn enc_func(simd: bool, order: u32, inp: &[u8], cap: u32) -> Option<Vec<u8>> {
     let nx = if simd { 32 } else { 4 };
-    if order & 1 != 0 { o1_nx(inp, nx, cap) } else { o0_nx(inp, nx, cap) }
+    match (order & 1 != 0, simd) {
+        (true, true) => o1_nx::<32>(inp, cap),
+        (true, false) => o1_nx::<4>(inp, cap),
+        _ => o0_nx(inp, nx, cap),
+    }
 }
 
 /// pack.c hts_pack: (meta = nsym + symbols, packed) or None for more than 16 symbols.
@@ -926,34 +934,48 @@ pub(crate) fn hts_pack(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 
 /// rle.c hts_rle_encode with rle_find_syms: (literals, run lengths, rle symbols).
 fn hts_rle_encode(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let mut saved = [0i64; 256];
-    let mut last = -1i32;
-    for &c in data {
-        if c as i32 == last {
-            saved[c as usize] += 1;
-        } else {
-            saved[c as usize] -= 1;
-            last = c as i32;
-        }
+    // +1 for each byte that repeats the one before it, -1 for each that does not; without a branch, and in four
+    // interleaved tables, so that runs of one symbol do not wait on one counter.
+    let mut count = [[0i32; 256]; 4];
+    if let Some(&c) = data.first() {
+        count[0][c as usize] = -1;
     }
-    let syms: Vec<u8> = (0..256).filter(|&i| saved[i] > 0).map(|i| i as u8).collect();
-    let mut lit = Vec::with_capacity(data.len());
+    let step = |prev: u8, c: u8| ((prev == c) as i32) * 2 - 1;
+    let mut w = data.windows(5).step_by(4);
+    let mut done = 1;
+    for p in &mut w {
+        for k in 0..4 {
+            count[k][p[k + 1] as usize] += step(p[k], p[k + 1]);
+        }
+        done += 4;
+    }
+    for i in done..data.len() {
+        count[0][data[i] as usize] += step(data[i - 1], data[i]);
+    }
+    let mut runs = [false; 256];
+    for (i, r) in runs.iter_mut().enumerate() {
+        *r = count.iter().map(|c| c[i] as i64).sum::<i64>() > 0;
+    }
+    let syms: Vec<u8> = (0..=255u8).filter(|&i| runs[i as usize]).collect();
+    let mut lit = vec![0u8; data.len()];
+    let mut n_lit = 0;
     let mut run = Vec::new();
     let mut i = 0;
     let n = data.len();
     while i < n {
         let c = data[i];
-        lit.push(c);
-        if saved[c as usize] > 0 {
+        lit[n_lit] = c;
+        n_lit += 1;
+        i += 1;
+        if runs[c as usize] {
             let st = i;
             while i < n && data[i] == c {
                 i += 1;
             }
-            i -= 1;
             put_u32(&mut run, (i - st) as u32);
         }
-        i += 1;
     }
+    lit.truncate(n_lit);
     (lit, run, syms)
 }
 
@@ -1219,6 +1241,57 @@ mod tests {
             }
             let e = nx16_encode(inp, RANS_ORDER_NOSZ | 1);
             assert_eq!(nx16_decode(&e, Some(inp.len())).as_deref(), Some(&inp[..]));
+        }
+    }
+
+    #[test]
+    fn nx16_order1_short_inputs() {
+        // every length around the pieces' borders, for both numbers of states
+        for n in (8..140).chain([1000, 1001, 1031]) {
+            let d = qual_like(n);
+            for o in [1, 1 | RANS_ORDER_X32] {
+                let e = nx16_encode(&d, o);
+                assert_eq!(nx16_decode(&e, None).as_deref(), Some(&d[..]), "n={n} o={o:#x}");
+            }
+            if n >= 32 {
+                assert!(o1_nx::<32>(&d, u32::MAX).is_some());
+            }
+        }
+    }
+
+    /// rle.c hts_rle_encode as written there: one counter for each symbol, a symbol at a time.
+    fn rle_plain(data: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut saved = [0i64; 256];
+        let mut last = -1i32;
+        for &c in data {
+            saved[c as usize] += if c as i32 == last { 1 } else { -1 };
+            last = c as i32;
+        }
+        let syms = (0..=255u8).filter(|&i| saved[i as usize] > 0).collect();
+        let (mut lit, mut run) = (Vec::new(), Vec::new());
+        let mut i = 0;
+        while i < data.len() {
+            let c = data[i];
+            lit.push(c);
+            i += 1;
+            if saved[c as usize] > 0 {
+                let n = data[i..].iter().take_while(|&&x| x == c).count();
+                put_u32(&mut run, n as u32);
+                i += n;
+            }
+        }
+        (lit, run, syms)
+    }
+
+    #[test]
+    fn rle_matches_the_plain_loop() {
+        let d = qual_like(5000);
+        for n in (0..40).chain([4999, 5000]) {
+            assert_eq!(hts_rle_encode(&d[..n]), rle_plain(&d[..n]), "n={n}");
+        }
+        // symbol 0 first (it repeats nothing), a tie (+1 -1: not a run symbol), one long run, no runs at all
+        for d in [&[0, 0, 0, 1][..], &[7, 7, 9, 9, 9], &[5; 1000], &[1, 2, 3, 1, 2, 3, 1, 2, 3]] {
+            assert_eq!(hts_rle_encode(d), rle_plain(d), "{d:?}");
         }
     }
 

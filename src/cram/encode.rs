@@ -952,7 +952,7 @@ pub struct Slice {
     base_blk: Vec<u8>,
     soft_blk: Vec<u8>,
     name_blk: Vec<u8>,
-    pair: [FxMap<Vec<u8>, u32>; 2],
+    pair: [PairMap; 2],
     aux_blocks: Vec<(u32, Vec<u8>)>,
     /// The blocks written: CORE first.
     pub blocks: Vec<Blk>,
@@ -963,6 +963,72 @@ pub struct Slice {
     built: Option<(std::sync::Arc<Vec<u8>>, i64)>,
     /// c->ref_end for it.
     built_end: i64,
+}
+
+/// The m_s2i of a slice's reads by name (s->pair): the names one after another in one buffer, an entry for each, and
+/// an open-addressed table of entry numbers, so that a new name takes no allocation of its own.
+#[derive(Default)]
+struct PairMap {
+    /// 1 + the entry's number, 0 where free; a power of two long and at most half full.
+    table: Vec<u32>,
+    entries: Vec<PairEntry>,
+    names: Vec<u8>,
+}
+
+struct PairEntry {
+    hash: u32,
+    end: u32,
+    value: u32,
+}
+
+impl PairMap {
+    fn name(&self, e: usize) -> &[u8] {
+        let start = if e == 0 { 0 } else { self.entries[e - 1].end as usize };
+        &self.names[start..self.entries[e].end as usize]
+    }
+
+    /// The entry of `name` and its value, or a new entry with `value` and None.
+    fn get_or_insert(&mut self, name: &[u8], value: u32) -> (usize, Option<u32>) {
+        use std::hash::Hasher;
+        if self.entries.len() * 2 >= self.table.len() {
+            self.grow();
+        }
+        let mut h = FxHasher::default();
+        h.write(name);
+        // the product's high bits depend on every byte of the name
+        let hash = (h.finish() >> 32) as u32;
+        let mask = self.table.len() - 1;
+        let mut i = hash as usize & mask;
+        while self.table[i] != 0 {
+            let e = self.table[i] as usize - 1;
+            if self.entries[e].hash == hash && self.name(e) == name {
+                return (e, Some(self.entries[e].value));
+            }
+            i = (i + 1) & mask;
+        }
+        self.names.extend_from_slice(name);
+        self.entries.push(PairEntry { hash, end: self.names.len() as u32, value });
+        self.table[i] = self.entries.len() as u32;
+        (self.entries.len() - 1, None)
+    }
+
+    fn set(&mut self, e: usize, value: u32) {
+        self.entries[e].value = value;
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let n = (self.table.len() * 2).max(1 << 10);
+        self.table.clear();
+        self.table.resize(n, 0);
+        for (e, x) in self.entries.iter().enumerate() {
+            let mut i = x.hash as usize & (n - 1);
+            while self.table[i] != 0 {
+                i = (i + 1) & (n - 1);
+            }
+            self.table[i] = e as u32 + 1;
+        }
+    }
 }
 
 impl Slice {
@@ -983,7 +1049,7 @@ impl Slice {
             base_blk: Vec::new(),
             soft_blk: Vec::new(),
             name_blk: Vec::new(),
-            pair: [FxMap::default(), FxMap::default()],
+            pair: [PairMap::default(), PairMap::default()],
             aux_blocks: Vec::new(),
             blocks: Vec::new(),
             tag_keys: Vec::new(),
@@ -1221,15 +1287,30 @@ impl Container {
     }
 }
 
-/// nibble2base
+/// The two bases of each packed byte (nibble2base's code2base).
+static BASE_PAIRS: [[u8; 2]; 256] = {
+    let nt = b"=ACMGRSVTWYHKDBN";
+    let mut t = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = [nt[i >> 4], nt[i & 15]];
+        i += 1;
+    }
+    t
+};
+
+/// nibble2base, two bases at a time
 fn seq_bases(b: &Record, out: &mut Vec<u8>) {
-    const T: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
-    let off = b.seq_off();
     let n = b.l_qseq.max(0) as usize;
-    out.reserve(n);
-    for i in 0..n {
-        let c = b.data[off + i / 2];
-        out.push(T[if i & 1 == 0 { (c >> 4) as usize } else { (c & 15) as usize }]);
+    let packed = &b.data[b.seq_off()..][..n.div_ceil(2)];
+    let start = out.len();
+    out.resize(start + n, 0);
+    let mut dst = out[start..].chunks_exact_mut(2);
+    for (d, &c) in (&mut dst).zip(packed) {
+        d.copy_from_slice(&BASE_PAIRS[c as usize]);
+    }
+    if let [d] = dst.into_remainder() {
+        *d = BASE_PAIRS[packed[n / 2] as usize][0];
     }
 }
 
@@ -1646,14 +1727,12 @@ fn process_one_read(
     let sec = (cr.flags & BAM_FSECONDARY != 0) as usize;
     let name = b.qname();
     let mut paired: Option<u32> = None;
+    let mut pair_at = 0;
     if cr.flags & BAM_FPAIRED != 0 {
-        match s.pair[sec].get(name) {
-            Some(&v) => paired = Some(v),
-            None => {
-                let v = rnum as u32 | (((cr.flags & BAM_FREAD1 != 0) as u32) << 30) | (((cr.flags & BAM_FREAD2 != 0) as u32) << 31);
-                s.pair[sec].insert(name.to_vec(), v);
-            }
-        }
+        let v = rnum as u32 | (((cr.flags & BAM_FREAD1 != 0) as u32) << 30) | (((cr.flags & BAM_FREAD2 != 0) as u32) << 31);
+        let (at, found) = s.pair[sec].get_or_insert(name, v);
+        pair_at = at;
+        paired = found;
     }
     let mut attached = false;
     if let Some(kv) = paired {
@@ -1716,7 +1795,7 @@ fn process_one_read(
             st[DS_NF].add(p.mate_line as i64);
             let r12 = kv & (3u32 << 30);
             let nv = rnum as u32 | r12 | (((cr.flags & BAM_FREAD1 != 0) as u32) << 30) | (((cr.flags & BAM_FREAD2 != 0) as u32) << 31);
-            *s.pair[sec].get_mut(name).unwrap() = nv;
+            s.pair[sec].set(pair_at, nv);
         }
     }
     if !attached && (cr.flags & BAM_FPAIRED == 0 || paired.is_some() || true) {
@@ -2736,7 +2815,7 @@ impl Container {
         // the records are kept for the index of a multi-ref slice; their bulk is not
         s.seqs = Vec::new();
         s.features = Vec::new();
-        s.pair = [FxMap::default(), FxMap::default()];
+        s.pair = [PairMap::default(), PairMap::default()];
         Ok(())
     }
 }
@@ -2886,4 +2965,44 @@ fn compress_slice(s: &mut Slice, cx: &mut CompCtx, has_metrics: &HashMap<u32, bo
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_map_keeps_every_name() {
+        // enough names to grow the table several times; prefixes of each other and the empty name among them
+        let mut names: Vec<Vec<u8>> = (0..5000).map(|i| format!("HSQ1004:134:C0D8DACXX:1:1101:{}", i * 7).into_bytes()).collect();
+        names.extend([b"".to_vec(), b"a".to_vec(), b"a\0".to_vec(), b"aaaaaaaa".to_vec(), b"aaaaaaaaa".to_vec()]);
+        let mut m = PairMap::default();
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(m.get_or_insert(n, i as u32), (i, None));
+        }
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(m.get_or_insert(n, 9), (i, Some(i as u32)));
+            m.set(i, !(i as u32));
+        }
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(m.get_or_insert(n, 9), (i, Some(!(i as u32))));
+        }
+        assert_eq!(m.entries.len(), names.len());
+    }
+
+    #[test]
+    fn seq_bases_unpacks_every_nibble() {
+        let packed: Vec<u8> = (0..=255).collect();
+        let nt = b"=ACMGRSVTWYHKDBN";
+        let want: Vec<u8> = packed.iter().flat_map(|&c| [nt[c as usize >> 4], nt[c as usize & 15]]).collect();
+        for n in [0, 1, 2, 3, 511, 512] {
+            let mut b = Record { l_qname: 4, l_extranul: 2, l_qseq: n, ..Default::default() };
+            b.data = b"r\0\0\0".to_vec();
+            b.data.extend_from_slice(&packed[..(n as usize).div_ceil(2)]);
+            let mut out = b"kept".to_vec();
+            seq_bases(&b, &mut out);
+            assert_eq!(out[..4], *b"kept");
+            assert_eq!(out[4..], want[..n as usize], "n={n}");
+        }
+    }
 }
