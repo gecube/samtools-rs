@@ -1321,7 +1321,11 @@ impl Header {
                         first = false;
                         let sz = f.size();
                         if gt_i == Some(i) {
-                            format_gt(s, Some(self), f, j);
+                            if !format_gt(s, Some(self), f, j) {
+                                // the C names the field's place among the FORMAT fields as the sample
+                                warn(&format!("[E::vcf_format] Failed to format GT value for sample {i}, returned -2"));
+                                return Err(());
+                            }
                         } else if f.n == 1 {
                             fmt_array1(s, f.typ, &f.data[j * sz..]);
                         } else {
@@ -1451,8 +1455,8 @@ fn raw_missing(t: u8) -> i64 {
     }
 }
 
-/// bcf_format_gt_v2.
-pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usize) {
+/// bcf_format_gt_v2. False for a type no genotype has, which is reported.
+pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usize) -> bool {
     if h.is_none()
         && f.typ == BT_INT8
         && f.n == 2
@@ -1463,7 +1467,7 @@ pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usi
         // the usual one: two alleles of one digit, or missing
         let digit = |v: u8| b".0123456789"[(v >> 1) as usize];
         s.extend_from_slice(&[digit(a), b"/|"[(b & 1) as usize], digit(b)]);
-        return;
+        return true;
     }
     let pos = s.len();
     let mut ploidy = 1usize;
@@ -1501,7 +1505,7 @@ pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usi
         BT_NULL => s.push(b'.'),
         _ => {
             warn(&format!("[E::bcf_format_gt_v2] Unexpected type {}", f.typ));
-            return;
+            return false;
         }
     }
     if let Some(h) = h {
@@ -1516,6 +1520,7 @@ pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usi
             }
         }
     }
+    true
 }
 
 #[cfg(test)]

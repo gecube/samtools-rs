@@ -298,6 +298,7 @@ pub struct Reader {
     err: Option<io::ErrorKind>,
     pending: Option<Vec<u8>>,
     line: Vec<u8>,
+    known: Known,
 }
 
 fn trim_cr(l: &mut Vec<u8>) {
@@ -361,6 +362,7 @@ impl Reader {
             err: None,
             pending: None,
             line: Vec::new(),
+            known: Known::NONE,
         };
         match comp {
             Comp::Bgzf => {
@@ -758,7 +760,8 @@ impl Reader {
         }
         // a fresh record, but the buffers of the old one (and its unpacked fields' allocations) are reused
         rec.rid = u(8) as i32;
-        rec.pos = u(12) as i32 as i64;
+        // unsigned, but for the telomere's -1
+        rec.pos = if u(12) == u32::MAX { -1 } else { u(12) as i64 };
         rec.rlen = u(16) as i32 as i64;
         rec.qual = u(20);
         let a = u(24);
@@ -766,7 +769,8 @@ impl Reader {
         rec.n_allele = (a >> 16) as usize;
         let b = u(28);
         rec.n_sample = (b & 0xffffff) as usize;
-        rec.n_fmt = (b >> 24) as usize;
+        // no fields without samples: htslib's silent repair of what an early bcf_subset wrote
+        rec.n_fmt = if l_indiv == 0 || rec.n_sample == 0 { 0 } else { (b >> 24) as usize };
         rec.errcode = 0;
         rec.is_64bit = false;
         rec.unpacked = false;
@@ -786,15 +790,8 @@ impl Reader {
                 _ => return Err(()),
             }
         }
-        if rec.rid < 0 || rec.rid as usize >= self.header.ctgs.len() {
-            warn(&format!(
-                "[E::bcf_record_check] Bad BCF record at ?:{}: Invalid CONTIG id {}",
-                rec.pos + 1,
-                rec.rid
-            ));
-            return Err(());
-        }
-        Ok(true)
+        self.known.update(&self.header);
+        rec.check(&self.header, &self.known).map(|()| true)
     }
 
     /// read_full handing the bytes to `f` without a copy when they are in the current block: Ok(false) at EOF.

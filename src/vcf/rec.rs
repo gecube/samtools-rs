@@ -440,3 +440,368 @@ impl Record {
         dst.extend_from_slice(&self.indiv);
     }
 }
+
+/// bcf_dec_typed_int1_safe: one integer with its type byte, None past the end or of another type.
+fn take_int1(p: &mut &[u8]) -> Option<i32> {
+    let (&t, d) = p.split_first()?;
+    let (v, n) = match t & 0xf {
+        BT_INT8 => (*d.first()? as i8 as i32, 1),
+        BT_INT16 => (i16::from_le_bytes(d.get(..2)?.try_into().unwrap()) as i32, 2),
+        BT_INT32 => (i32::from_le_bytes(d.get(..4)?.try_into().unwrap()), 4),
+        _ => return None,
+    };
+    *p = &d[n..];
+    Some(v)
+}
+
+/// bcf_dec_size_safe: a field's number of values and their type.
+#[inline(always)]
+fn take_size(p: &mut &[u8]) -> Option<(usize, u8)> {
+    let (&b, d) = p.split_first()?;
+    *p = d;
+    let n = if b >> 4 == 15 { usize::try_from(take_int1(p)?).ok()? } else { (b >> 4) as usize };
+    Some((n, b & 0xf))
+}
+
+/// What `Record::check` asks of a header, kept from one record to the next.
+pub struct Known {
+    /// how many tags the header had
+    n_ids: usize,
+    /// GT's number, -1 from VCF 4.4 on and when there is none
+    gt: i32,
+    /// the tags below 128 that are defined, one bit each
+    low: u128,
+}
+
+impl Known {
+    pub const NONE: Known = Known { n_ids: 0, gt: -1, low: 0 };
+
+    pub fn update(&mut self, h: &super::hdr::Header) {
+        if self.n_ids != h.ids.len() {
+            let gt = if h.version < super::hdr::VCF44 { h.id(b"GT") } else { -1 };
+            *self = Known { n_ids: h.ids.len(), gt, low: (0..128).fold(0, |m, i| m | (h.id_defined(i) as u128) << i) };
+        }
+    }
+
+    /// Takes an INFO or FORMAT field there is nothing to say about, as nearly all are: a key of one byte that is
+    /// defined, of a usual type with fewer than 15 values, all there. Its key, type, number of values and data's length.
+    #[inline(always)]
+    fn take_usual(&self, p: &mut &[u8], n_sample: usize) -> Option<(i32, usize, u8, usize)> {
+        let &[0x11, k, b, ref rest @ ..] = *p else { return None };
+        let (n, t) = ((b >> 4) as usize, b & 0xf);
+        let bytes = (n * n_sample) << type_shift(t);
+        if b >= 15 << 4 || k >= 128 || self.low >> k & 1 == 0 || !is_field_type(t, n) || bytes > rest.len() {
+            return None;
+        }
+        *p = &rest[bytes..];
+        Some((k as i32, n, t, bytes))
+    }
+}
+
+#[inline(always)]
+fn take_bytes<'a>(p: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (a, b) = p.split_at_checked(n)?;
+    *p = b;
+    Some(a)
+}
+
+/// bcf_type_shift, for the types there are not too.
+#[inline(always)]
+fn type_shift(t: u8) -> u32 {
+    // two bits for each type
+    0xb90 >> (2 * (t & 0xf)) & 3
+}
+
+const fn is_int_type(t: u8) -> bool {
+    matches!(t, BT_INT8 | BT_INT16 | BT_INT32)
+}
+
+/// A type a field may have: no values are of no type (BT_NULL).
+const fn is_field_type(t: u8, n: usize) -> bool {
+    const ALL: u32 = 1 << BT_INT8 | 1 << BT_INT16 | 1 << BT_INT32 | 1 << BT_FLOAT | 1 << BT_CHAR;
+    ALL >> t & 1 != 0 || t == BT_NULL && n == 0
+}
+
+fn type_name(t: u8) -> &'static str {
+    match t {
+        BT_NULL => "null",
+        BT_INT8 => "int (8-bit)",
+        BT_INT16 => "int (16 bit)",
+        BT_INT32 => "int (32 bit)",
+        BT_FLOAT => "float",
+        BT_CHAR => "char",
+        _ => "unknown",
+    }
+}
+
+/// updatephasing: the first allele of each genotype is phased when it is the only one and called, or when all the
+/// others are. Only the lowest byte of a value holds the bit.
+fn update_phasing(gt: &mut [u8], n: usize, typ: u8) {
+    let w = 1usize << type_shift(typ);
+    match n {
+        0 => {}
+        1 => gt.iter_mut().step_by(w).for_each(|a| *a |= (*a != 0) as u8),
+        2 => gt.chunks_exact_mut(2 * w).for_each(|g| g[0] |= g[w] & 1),
+        _ => gt.chunks_exact_mut(n * w).for_each(|g| g[0] |= g.iter().skip(w).step_by(w).fold(1, |a, &b| a & b)),
+    }
+}
+
+impl Record {
+    /// bcf_record_check, for a record as it was read from a BCF: its contig and tags are in the header, its fields
+    /// have types they may have and end inside it; else it is reported and the read fails. Genotypes of a file older
+    /// than VCF 4.4 get the first allele's phasing as the C sets it, and a negative rlen is made again.
+    /// `known` is of this header.
+    pub fn check(&mut self, h: &super::hdr::Header, known: &Known) -> Result<(), ()> {
+        use crate::hts::{hts_log_warning, log_enabled};
+        let place = |r: &Record| {
+            let name = h.ctg_name(r.rid);
+            let name = if name.is_empty() { "(unknown)".into() } else { String::from_utf8_lossy(name) };
+            format!("Bad BCF record at {name}:{}", r.pos + 1)
+        };
+        let say = |m: String| hts_log_warning(if m.contains(": Invalid FORMAT ") { "bcf_record_check_err" } else { "bcf_record_check" }, &m);
+        let mut ok = true;
+        // the first of a kind is reported
+        let report = |reports: &mut u32, m: &dyn Fn() -> String| {
+            if *reports == 0 || log_enabled(5) {
+                say(m());
+            }
+            *reports += 1;
+        };
+        if h.ctg_name(self.rid).is_empty() {
+            say(format!("Bad BCF record at {}: Invalid CONTIG id {}", self.pos + 1, self.rid));
+            ok = false;
+        }
+        let shared = || -> Option<()> {
+            let p = &mut &self.shared[..];
+            let (n, t) = take_size(p)?;
+            if t != BT_CHAR {
+                say(format!("{}: Invalid ID type {t} ({})", place(self), type_name(t)));
+                ok = false;
+            }
+            take_bytes(p, n << type_shift(t))?;
+            if self.n_allele < 1 {
+                say(format!("{}: No REF allele", place(self)));
+                ok = false;
+            }
+            let mut reports = 0;
+            for _ in 0..self.n_allele {
+                let (n, t) = take_size(p)?;
+                if t != BT_CHAR {
+                    report(&mut reports, &|| format!("{}: Invalid REF/ALT type {t} ({})", place(self), type_name(t)));
+                    ok = false;
+                }
+                take_bytes(p, n << type_shift(t))?;
+            }
+            let (n, t) = take_size(p)?;
+            let d = if n > 0 && !is_int_type(t) {
+                say(format!("{}: Invalid FILTER type {t} ({})", place(self), type_name(t)));
+                ok = false;
+                take_bytes(p, n << type_shift(t))?;
+                &[][..]
+            } else {
+                take_bytes(p, n << type_shift(t))?
+            };
+            let mut reports = 0;
+            for v in d.chunks_exact(1 << type_shift(t)) {
+                let key = match t {
+                    BT_INT8 => v[0] as i8 as i32,
+                    BT_INT16 => i16::from_le_bytes([v[0], v[1]]) as i32,
+                    _ => i32::from_le_bytes(v.try_into().unwrap()),
+                };
+                if !h.id_defined(key) {
+                    report(&mut reports, &|| format!("{}: Invalid FILTER id {key}", place(self)));
+                    ok = false;
+                }
+            }
+            let mut reports = 0;
+            for _ in 0..self.n_info {
+                if known.take_usual(p, 1).is_some() {
+                    continue;
+                }
+                let key = take_int1(p)?;
+                if !h.id_defined(key) {
+                    report(&mut reports, &|| format!("{}: Invalid INFO id {key}", place(self)));
+                    ok = false;
+                }
+                let (n, t) = take_size(p)?;
+                if !is_field_type(t, n) {
+                    report(&mut reports, &|| format!("{}: Invalid INFO type {t} ({})", place(self), type_name(t)));
+                    ok = false;
+                }
+                take_bytes(p, n << type_shift(t))?;
+            }
+            Some(())
+        }();
+        let bad = |r: &Record, what: &str| {
+            hts_err!("[E::bcf_record_check] {} - {what}", place(r));
+            Err(())
+        };
+        if shared.is_none() {
+            return bad(self, "shared section malformed or too short");
+        }
+        let (mut at, mut reports) = (0, 0);
+        for _ in 0..self.n_fmt {
+            let p = &mut &self.indiv[at..];
+            if let Some((key, n, t, bytes)) = known.take_usual(p, self.n_sample) {
+                let end = self.indiv.len() - p.len();
+                if key == known.gt {
+                    update_phasing(&mut self.indiv[end - bytes..end], n, t);
+                }
+                at = end;
+                continue;
+            }
+            let Some(key) = take_int1(p) else { return bad(self, "individuals section malformed or too short") };
+            if !h.id_defined(key) {
+                report(&mut reports, &|| format!("{}: Invalid FORMAT id {key}", place(self)));
+                ok = false;
+            }
+            let Some((n, t)) = take_size(p) else { return bad(self, "individuals section malformed or too short") };
+            if !is_field_type(t, n) {
+                report(&mut reports, &|| format!("{}: Invalid FORMAT type {t}", place(self)));
+                ok = false;
+            }
+            let n_data = n as u64 * self.n_sample as u64;
+            if n_data > i32::MAX as u64 >> type_shift(t) {
+                return bad(self, "individuals section data too large");
+            }
+            let bytes = (n_data as usize) << type_shift(t);
+            at = self.indiv.len() - p.len();
+            if p.len() < bytes {
+                return bad(self, "individuals section malformed or too short");
+            }
+            if key == known.gt && key >= 0 {
+                update_phasing(&mut self.indiv[at..at + bytes], n, t);
+            }
+            at += bytes;
+        }
+        if !ok {
+            return Err(());
+        }
+        if self.rlen < 0 {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let at = place(self).replacen("Bad BCF", "BCF", 1);
+                say(format!("{at} has invalid RLEN ({}). Only one invalid RLEN will be reported.", self.rlen));
+            }
+            self.rlen = h.get_rlen(self).max(0);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::hdr::Header;
+    use super::*;
+
+    fn header(version: &str) -> Header {
+        let t = format!(
+            "##fileformat=VCFv{version}\n##contig=<ID=c>\n##INFO=<ID=N,Number=.,Type=Integer,Description=\"n\">\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\tc\td\n"
+        );
+        Header::parse(t.as_bytes()).unwrap()
+    }
+
+    fn known(h: &Header) -> Known {
+        let mut k = Known::NONE;
+        k.update(h);
+        k
+    }
+
+    fn rec(h: &mut Header, format: &str) -> Record {
+        let mut r = Record::default();
+        let line = format!("c\t7\tx\tA\tC,G\t.\tPASS\tN=1,2,300\t{format}");
+        h.parse_vcf_line(line.as_bytes(), &mut r, 0).unwrap();
+        r
+    }
+
+    /// A genotype's first allele is phased as in htslib when a BCF older than VCF 4.4 is read. Reading the text sets
+    /// the same bits, but for a missing haploid among diploid ones: the end mark after it counts as a phased allele.
+    /// From 4.4 on they stay as they are in the file.
+    #[test]
+    fn first_allele_phasing() {
+        for gts in ["1\t.\t0\t2", "0|1\t0/1\t.|.\t./.", "0|1|1\t0|1/1\t0/1|1\t1|1", "1\t0|1\t0/1\t."] {
+            for (version, kept) in [("4.2", false), ("4.3", false), ("4.4", true)] {
+                let mut h = header(version);
+                let mut want = rec(&mut h, &format!("GT\t{gts}"));
+                let mut r = want.clone();
+                if let [.., a @ 0, 0x81] = &mut want.indiv[..] {
+                    *a = 1;
+                }
+                // the field: its key, its size, then the values of one byte
+                let n = (r.indiv[2] >> 4) as usize;
+                r.indiv[3..].iter_mut().step_by(n).for_each(|a| *a = if *a == 0x81 { *a } else { *a & !1 });
+                let cleared = r.indiv.clone();
+                r.check(&h, &known(&h)).unwrap();
+                assert_eq!(r.indiv, if kept { cleared } else { want.indiv }, "{version} {gts}");
+            }
+        }
+        // values of two and four bytes, three alleles: the low byte of the first
+        for (typ, w) in [(BT_INT16, 2), (BT_INT32, 4)] {
+            let gt = |a: [u8; 3]| a.iter().flat_map(|&x| [vec![x], vec![0; w - 1]].concat()).collect::<Vec<u8>>();
+            let mut d = [gt([2, 5, 5]), gt([2, 5, 4])].concat();
+            update_phasing(&mut d, 3, typ);
+            assert_eq!(d, [gt([3, 5, 5]), gt([2, 5, 4])].concat());
+        }
+        assert!((0..16).all(|t| type_shift(t) == TYPE_SHIFT.get(t as usize).copied().unwrap_or(0)));
+    }
+
+    /// What bcf_record_check refuses, and what it lets through.
+    #[test]
+    fn damaged_records() {
+        let mut h = header("4.2");
+        let good = rec(&mut h, "GT:DP\t0/1:1\t0/1:2\t0/1:3\t0/1:4");
+        let k = known(&h);
+        assert_eq!(h.id(b"GT"), 2);
+        // ID "x", REF, two ALT, FILTER 0, N's key, its three values of two bytes
+        assert_eq!(good.shared, [0x17, b'x', 0x17, b'A', 0x17, b'C', 0x17, b'G', 0x11, 0, 0x11, 1, 0x32, 1, 0, 2, 0, 44, 1]);
+        assert_eq!(good.indiv[..3], [0x11, 2, 0x21]);
+        let ok = |f: &dyn Fn(&mut Record)| {
+            let mut r = good.clone();
+            f(&mut r);
+            r.check(&h, &k).is_ok()
+        };
+        assert!(ok(&|_| ()));
+        // a contig, tags and types there are not
+        assert!(!ok(&|r| r.rid = 1));
+        assert!(!ok(&|r| r.rid = -1));
+        assert!(!ok(&|r| r.n_allele = 0));
+        for (at, bad) in [(0, 0x11), (4, 0x15), (8, 0x15), (9, 9), (9, 0xff), (11, 9), (11, 0x80), (12, 0x36), (12, 0x10), (12, 0x42), (10, 0x15)] {
+            assert!(!ok(&|r| r.shared[at] = bad), "shared {at} {bad}");
+        }
+        for (at, bad) in [(0, 0x15), (1, 77), (2, 0x26), (2, 0xf1), (11, 0x15), (12, 0xff), (13, 0x21)] {
+            assert!(!ok(&|r| r.indiv[at] = bad), "indiv {at} {bad}");
+        }
+        for n in 0..good.shared.len() {
+            assert!(!ok(&|r| r.shared.truncate(n)), "shared {n}");
+        }
+        for n in 0..good.indiv.len() {
+            assert!(!ok(&|r| r.indiv.truncate(n)), "indiv {n}");
+        }
+        // more than 2 GB of values in one field
+        assert!(!ok(&|r| r.n_sample = 0xffffff));
+        // a field of no type and no values, and bytes nobody asks for
+        assert!(ok(&|r| r.shared[12] = 0));
+        assert!(ok(&|r| r.indiv.extend([1, 2, 3])));
+        // a negative length is made again: REF's, or up to END
+        let mut r = good.clone();
+        r.rlen = -5;
+        r.check(&h, &k).unwrap();
+        assert_eq!(r.rlen, 1);
+    }
+
+    /// The tags are looked up again when the header gets another one.
+    #[test]
+    fn tags_added_later() {
+        let mut h = header("4.2");
+        let mut k = known(&h);
+        let mut r = rec(&mut h, "GT:DP\t0/1:1\t0/1:2\t0/1:3\t0/1:4");
+        let new = h.ids.len() as u8;
+        r.shared[11] = new;
+        assert!(r.clone().check(&h, &k).is_err());
+        h.append(b"##INFO=<ID=NEW,Number=1,Type=Integer,Description=\"n\">");
+        k.update(&h);
+        assert!(r.check(&h, &k).is_ok());
+    }
+}

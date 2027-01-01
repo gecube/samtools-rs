@@ -448,7 +448,7 @@ impl Source {
     }
 
     /// The next record when streaming, as the synced reader hands it on (reader_fill_buffer): the records of one
-    /// position go out once the first record of the next position has been read, or the data has ended; a read or
+    /// position go out once the first record of the next position or contig has been read, or the data has ended; a read or
     /// parse error drops what is buffered.
     fn read_buffered(&mut self, rec: &mut Record) -> Result<bool, ()> {
         let full = |l: &std::collections::VecDeque<Record>| l.len() >= 2 && l.back().map(|r| r.pos) != l.front().map(|r| r.pos);
@@ -467,8 +467,10 @@ impl Source {
                         break;
                     }
                     Ok(true) => {
+                        // another contig's record ends the buffer too, even at the same position
+                        let other = self.look.front().is_some_and(|f| f.rid != r.rid);
                         self.look.push_back(r);
-                        if full(&self.look) {
+                        if other || full(&self.look) {
                             break;
                         }
                     }
@@ -1927,6 +1929,37 @@ c\t30\te\tG\tT\t.\t.\t.\nc\t38\tf\tGAC\tG,GA\t.\t.\t.\n";
         std::fs::remove_file(tbi).unwrap();
         assert_eq!(parse_overlap("x", "Variant"), Ok(2));
         assert_eq!(parse_overlap("regions-overlap", "3"), Err("Could not parse: --regions-overlap 3\n".into()));
+    }
+
+    /// What goes out before a record that cannot be read, as from bcftools view: the records of a position wait for
+    /// the next position's or contig's first one, so those on the damaged record's own position are lost with it.
+    #[test]
+    fn records_before_a_damaged_one() {
+        let p = std::env::temp_dir().join(format!("damaged{}.vcf", std::process::id()));
+        let p = p.to_str().unwrap();
+        for (recs, want) in [
+            ("a:1 b:1 !", "a1"),
+            ("a:1 a:2 !", "a1"),
+            ("a:1 a:1 !", ""),
+            ("a:1 a:2 a:2 !", "a1"),
+            ("a:1 a:2 a:3 !", "a1a2"),
+            ("a:1 b:1 b:1 !", "a1"),
+            ("a:1 b:1 b:2 b:3", "a1b1b2b3"),
+        ] {
+            let mut t = String::from("##fileformat=VCFv4.2\n##contig=<ID=a>\n##contig=<ID=b>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+            for r in recs.split(' ') {
+                t += &r.split_once(':').map_or("a\tx\n".into(), |(c, p)| format!("{c}\t{p}\t.\tA\tC\t.\t.\t.\n"));
+            }
+            std::fs::write(p, t).unwrap();
+            let mut s = Source::open(p, "", false, "", false).unwrap();
+            let (mut r, mut got) = (Record::default(), String::new());
+            while s.next(&mut r) {
+                got += &format!("{}{}", String::from_utf8_lossy(s.r.header.ctg_name(r.rid)), r.pos + 1);
+            }
+            assert_eq!(got, want, "{recs}");
+            assert_eq!(s.err, recs.contains('!'));
+        }
+        std::fs::remove_file(p).unwrap();
     }
 
     /// A VCF of two contigs without lengths that `call` takes too.

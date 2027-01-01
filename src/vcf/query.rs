@@ -764,7 +764,9 @@ fn format_columns(b: &mut Vec<u8>, h: &Header, r: &Record, samples: &[usize], no
             if i > 0 {
                 b.push(b':');
             }
-            if is_gt(f) { format_gt(b, None, f, ks) } else { fmt_array(b, f.n, f.typ, &f.data[ks * f.size()..]) }
+            if is_gt(f) {
+                format_gt(b, None, f, ks);
+            } else { fmt_array(b, f.n, f.typ, &f.data[ks * f.size()..]) }
         }
     }
 }
