@@ -295,9 +295,21 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
 - A plain FASTA (faidx, and the reference of mpileup and CRAM) is read region by region through a window of up to
   1 MiB, as htslib reads it through its buffer. One pread a line, as before, cost a whole-genome gVCF tens of seconds
   of system time a piece: mpileup fetches the whole chromosome, and 16 processes reading one FASTA so contend in the
-  kernel (16 fetches of hs37d5's X: 516 s of system time, now 5.6 s). A BGZF FASTA is decompressed whole into memory
-  by the faidx command, and from the block its `.gzi` names by the others; `.gzi` entries come from the noodles-bgzf
-  block positions.
+  kernel (16 fetches of hs37d5's X: 516 s of system time, now 5.6 s). A BGZF FASTA is decompressed from the block its
+  `.gzi` names, by every command (up to 0.2.4 the faidx command decompressed all of it for any region); `.gzi` entries
+  come from the noodles-bgzf block positions.
+- Building a `.fai` (faidx on a FASTA or FASTQ, and wherever a missing one is built: mpileup, a CRAM's reference, view -T)
+  reads 128 KiB at a time, or a BGZF block, and a line at a time within that (`Text` in faidx.rs: memchr for the
+  newline, then a count of the isgraph() bytes), where up to 0.2.4 it held the whole file, 3 GB for a human genome. The
+  index keeps each name once. `faidx REF REGION` of a plain FASTA writes a region longer than 256 KiB in pieces, also
+  with -i (read from its end): the C holds the whole sequence and writes none of it when the file ends too early, so
+  whether the last base is in the file is looked at first. A region of a BGZF FASTA is held whole, as in the C, because
+  a damaged block shows only when it is unpacked.
+- With 16 regions or more of a BGZF FASTA (`faidx -r`), those of up to 256 KiB are read ahead, up to 64 MiB at a time,
+  in the order of the file, and written in the order asked for (`Ahead` in faidx.rs): in any other order the C unpacks a
+  block for each, 35 times the work for 20,000 small regions of 20 Mb. Where the regions are so many and so scattered
+  that the batches would unpack the file more than 1.25 times, it is unpacked once and held, as up to 0.2.4 it always
+  was. What fails in the reading ahead is not reported: the region is read again in its turn, and reported as the C does.
 - The BAI is built by the ported htslib algorithm with an emulated khash, written uncompressed like htslib's
   ("wu"); `-c`/`-m` (CSI) are refused.
 - The index's final offset is the offset after the last record, not noodles' position after the EOF read.

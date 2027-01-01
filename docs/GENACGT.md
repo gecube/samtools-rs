@@ -130,7 +130,8 @@ Its output is the pipe's, byte for byte (`piece.vcf.gz` included), and its exit 
 gives it: mpileup's when mpileup fails, else call's. The mpileup part's `-O` is accepted and ignored; `-o` there is
 refused. The input is a BAM with its .bai or a CRAM with its .crai, decoded against `-f`. The reference may be plain or
 bgzipped (`.fa.gz` with its `.fai` and `.gzi`), as with bcftools; a missing index is built beside it as bcftools
-builds it.
+builds it. Building it (`samtools faidx REF` too) takes about 2 MB of memory; up to 0.2.4 it took the FASTA's size, 3 GB
+for a human genome.
 
 `SAMTOOLS_RS_ACCEL` turns on the port's accelerations; the output is the same with or without it (the release
 workflow runs slice 5, mpileup and call, both ways):

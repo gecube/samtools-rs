@@ -318,6 +318,7 @@ pub struct Bgzf {
 const ERR_ZLIB: i32 = 1;
 const ERR_HEADER: i32 = 2;
 const ERR_IO: i32 = 4;
+const ERR_CRC: i32 = 32;
 
 impl crate::bam::BamRead for Bgzf {
     #[inline]
@@ -411,7 +412,7 @@ impl Bgzf {
     }
 
     /// bgzf_read's report of a failed bgzf_read_block, `n` bytes into a read of `len`.
-    fn read_failed(&mut self, n: usize, len: usize) {
+    pub fn read_failed(&mut self, n: usize, len: usize) {
         hts_err!("[E::bgzf_read] Read block operation failed with error {} after {n} of {len} bytes", self.errcode);
         self.errcode |= ERR_ZLIB;
     }
@@ -512,6 +513,81 @@ impl Bgzf {
                 Err(if self.errcode != 0 { peek_failed(self, e) } else { e })
             }
         }
+    }
+
+    /// bgzf_read_block: the rest of the current block, or the next block that is not empty, in `out` (its old contents
+    /// gone), and that block's address in the compressed file. Nothing at the end of the data. A damaged block is
+    /// reported as bgzf_read_block reports it, and later reads fail at once.
+    pub fn read_block(&mut self, out: &mut Vec<u8>) -> io::Result<u64> {
+        use std::io::BufRead;
+        out.clear();
+        if self.errcode != 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        let buf = loop {
+            let buf = match &mut self.rd {
+                Rd::St(r) => r.fill_buf(),
+                Rd::Mt(r) => r.fill_buf(),
+                Rd::Own(r) => r.fill_buf(),
+            };
+            match buf {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => break r,
+            }
+        };
+        match buf {
+            Ok(b) => out.extend_from_slice(b),
+            Err(e) => return Err(self.block_bad(e)),
+        }
+        if out.is_empty() {
+            return self.at_end().map(|_| 0);
+        }
+        let at = self.tell() >> 16;
+        match &mut self.rd {
+            Rd::St(r) => r.consume(out.len()),
+            Rd::Mt(r) => r.consume(out.len()),
+            Rd::Own(r) => r.consume(out.len()),
+        }
+        Ok(at)
+    }
+
+    /// bgzf_seek to the block at `addr` in the compressed file, and bgzf_read_block.
+    pub fn read_block_at(&mut self, addr: u64, out: &mut Vec<u8>) -> io::Result<u64> {
+        out.clear();
+        match self.seek(addr << 16) {
+            Ok(()) => self.read_block(out),
+            Err(e) => Err(self.block_bad(e)),
+        }
+    }
+
+    /// fp->errcode |= BGZF_ERR_IO: nothing can be read from now on.
+    pub fn fail(&mut self) {
+        self.errcode |= ERR_IO;
+    }
+
+    /// A block that cannot be read: htslib's line for it, and fp->errcode.
+    fn block_bad(&mut self, e: io::Error) -> io::Error {
+        use libdeflater::DecompressionError::*;
+        let e = self.read_err(e);
+        if self.errcode != 0 {
+            return e;
+        }
+        self.errcode = ERR_ZLIB;
+        let msg = e.to_string();
+        match e.get_ref().and_then(|e| e.downcast_ref()) {
+            Some(BadData) => hts_err!("[E::bgzf_uncompress] Inflate operation failed: 1"),
+            Some(InsufficientSpace) => hts_err!("[E::bgzf_uncompress] Inflate operation failed: 3"),
+            None if msg.contains("checksum") => {
+                self.errcode = ERR_ZLIB | ERR_CRC;
+                hts_err!("[E::bgzf_uncompress] CRC32 checksum mismatch");
+            }
+            None if msg.contains("header") => {
+                self.errcode = ERR_HEADER;
+                hts_err!("[E::bgzf_read_block] Invalid BGZF header at offset {}", self.block_end());
+            }
+            None => hts_err!("[E::bgzf_read_block] {msg}"),
+        }
+        e
     }
 
     /// bgzf_getline with '\n': a line without its '\n' (and a '\r' before it). Ok(false) at the end of the data.
