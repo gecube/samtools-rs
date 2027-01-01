@@ -471,6 +471,12 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   ("verbosity set to", "checking", "opened", "is sequence data", "has N targets", the EOF verdict), as the C. An empty
   input (nothing at all, not even a BGZF EOF block) is htslib's empty format: the header read fails before any BGZF
   read, so view/flagstat/idxstats on an empty pipe no longer warn that the EOF marker is absent.
+- Regions in bcftools (`-r`, `-R`, and consensus) read only the parts of the file the index names for them (since 0.2.5):
+  `Loaded::chunks` takes hts_itr_query's chunks of each region on a sequence (idxload.rs, now for TBI and CSI of a VCF
+  too) and joins them, as hts_itr_multi_bam does, and `Chunks::advance` walks them. Before, every sequence with a region
+  was read from its first record to the last region's end. So a damaged block before the region no longer stops the
+  query, as in the C. Within a chunk a VCF's lines are still parsed whole before their position is compared; the C
+  looks at the position first.
 - `--threads` in bcftools (since 0.2.5; before, only the reports of a damaged input followed it): view, filter, concat,
   convert, call and mpileup compress the output's BGZF blocks on that many threads (`BgzfOut`, as `-@` in samtools),
   and view, index, filter, concat, convert and call inflate the input's blocks on as many (`vcf/io.rs` `Inflater`:

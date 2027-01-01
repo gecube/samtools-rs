@@ -119,7 +119,39 @@ impl RefIdx {
     }
 }
 
+/// A reference of an index read elsewhere (vcf/csi.rs reads CSI and TBI with their meta block).
+#[derive(Default)]
+pub struct RefParts {
+    /// (bin, its offset in a CSI, its chunks), without the meta bin
+    pub bins: Vec<(u32, u64, Vec<(u64, u64)>)>,
+    pub meta: Option<Vec<(u64, u64)>>,
+    /// A TBI's linear index.
+    pub linear: Option<Vec<u64>>,
+}
+
 impl Index {
+    /// An index from its parts; None when its bins are not ones this can number (see `read`).
+    pub fn from_parts(min_shift: i32, n_lvls: i32, refs: Vec<RefParts>) -> Option<Index> {
+        if !Self::shape_ok(min_shift, n_lvls) {
+            return None;
+        }
+        let refs = refs.into_iter().map(|p| {
+            let bins = p.bins.into_iter().map(|(b, loff, chunks)| (b, BinChunks { loff, chunks })).collect();
+            let mut r = RefIdx { bins, meta: p.meta, linear: Vec::new() };
+            if let Some(l) = p.linear {
+                r.linear = l;
+                r.fill_linear(n_lvls, bin_first(n_lvls + 1));
+            }
+            r
+        });
+        Some(Index { min_shift, n_lvls, refs: refs.collect(), n_no_coor: 0 })
+    }
+
+    /// More levels overflow the C's int bin numbers, and more bits its positions: no such index is written.
+    fn shape_ok(min_shift: i32, n_lvls: i32) -> bool {
+        (0..=9).contains(&n_lvls) && (0..=62 - 3 * n_lvls).contains(&min_shift)
+    }
+
     /// sam_index_load: the index hts_idx_check_local finds, or htslib's error when there is none (idx_find_and_load).
     pub fn load_for_logged(path: &str) -> Option<Index> {
         Self::load_for(path).ok()
@@ -168,8 +200,7 @@ impl Index {
             (min_shift, n_lvls) = (b.u32()? as i32, b.u32()? as i32);
             let l_meta = b.u32()?;
             b.bytes(l_meta as usize)?;
-            // More levels overflow the C's int bin numbers, and more bits its positions: no such index is written.
-            if !(0..=9).contains(&n_lvls) || !(0..=62 - 3 * n_lvls).contains(&min_shift) {
+            if !Self::shape_ok(min_shift, n_lvls) {
                 return None;
             }
         }

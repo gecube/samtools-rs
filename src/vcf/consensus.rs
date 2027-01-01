@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 
 use super::cmd::{apply_verbosity, fail, getopt, o, overlap_span, Opt};
-use super::csi::{find_index, Loaded};
+use super::csi::{find_index, Chunks, Loaded};
 use super::filter::Filter;
 use super::hdr::{is_space, warn};
 use super::io::{OpenErr, Reader};
@@ -509,7 +509,7 @@ struct Sr {
     /// The open region (files->regions->start, end).
     cur: (i64, i64),
     /// The iterator: the sequence, its start and its end (exclusive).
-    itr: Option<(Vec<u8>, i64, i64)>,
+    itr: Option<(Vec<u8>, i64, i64, Chunks)>,
     /// reader->buffer: the current line ([0]), the records read and not yet handed on ([1..=nb]), and objects not
     /// in use; the C's pointers move between them as htslib moves them.
     buf: Vec<Obj>,
@@ -651,7 +651,7 @@ impl Sr {
         self.cur = (-1, -1);
     }
 
-    /// _reader_seek for the next region: its sequence's records from the first chunk of the index.
+    /// _reader_seek for the next region: the chunks the index gives for it.
     fn open_region(&mut self) -> bool {
         let Some(q) = self.regions.as_mut() else { return false };
         let Some((name, beg, end)) = q.pop_front() else { return false };
@@ -661,15 +661,12 @@ impl Sr {
             Some(ns) => ns.iter().rposition(|n| *n == name).map(|i| i as i32).unwrap_or(-1),
             None => self.r.header.rid(&name),
         };
-        if tid < 0 {
-            return true;
+        let mut ch = self.idx.chunks(tid, &[super::regions::Region { beg, end }]);
+        match ch.advance(&mut self.r) {
+            Ok(true) => self.itr = Some((name, beg, end + 1, ch)),
+            Ok(false) => {}
+            Err(_) => self.err = SrErr::Seek,
         }
-        let Some(off) = self.idx.first_offset(tid) else { return true };
-        if self.r.seek(off).is_err() {
-            self.err = SrErr::Seek;
-            return true;
-        }
-        self.itr = Some((name, beg, end + 1));
         true
     }
 
@@ -686,6 +683,18 @@ impl Sr {
             if self.buf.len() - self.nb <= 1 {
                 self.buf.extend((0..8).map(|_| Obj::default()));
             }
+            match self.itr.as_mut().unwrap().3.advance(&mut self.r) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.itr = None;
+                    return true;
+                }
+                Err(_) => {
+                    self.err = SrErr::Seek;
+                    self.itr = None;
+                    return false;
+                }
+            }
             let o = &mut self.buf[self.nb + 1];
             o.vs.valid = false;
             match self.r.read(&mut o.rec) {
@@ -700,7 +709,7 @@ impl Sr {
                 }
                 Ok(true) => {}
             }
-            let (name, ibeg, iend) = self.itr.as_ref().unwrap();
+            let (name, ibeg, iend, _) = self.itr.as_ref().unwrap();
             let rec = &mut o.rec;
             // hts_itr_next: the iterator ends at another sequence or past its end, skips what ends before its start
             if self.r.header.ctg_name(rec.rid) != name.as_slice() || rec.pos >= *iend {
