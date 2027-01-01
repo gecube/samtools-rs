@@ -387,6 +387,10 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   | `mpileup -B`, `coverage` | 5 | 6 | |
 
   The last row is the whole cost elsewhere: a megabyte where a command has little else. Linux keeps its own malloc.
+- The pileup engine (vcf/plp.rs; samtools coverage and mpileup, bcftools mpileup) keeps what it asks of every read at
+  every position, its place and its CIGAR state, side by side in a Vec, where htslib walks a linked list of its records.
+  In an M/=/X operation before its last base an entry is filled in without resolve_cigar2. Gcycles on an M4 Pro,
+  samtools / 0.2.4 / now: `coverage` 4.02 / 4.63 / 3.49 (1.28M reads), `mpileup -B -f` 1.88 / 1.66 / 1.42.
 - CRAM decoding with threads is htslib's thread pool on the input. Each command gives its CRAM input threads where
   samtools does, with htslib's results-queue size: view, collate, fixmate, markdup (a pool of `-@ N`, qsize N*1.3+1),
   sort (only past `-@ 1`), fastq (qsize 2N), flagstat, idxstats and index (`hts_set_threads`, 2N); quickcheck and
