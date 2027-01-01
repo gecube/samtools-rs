@@ -46,7 +46,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `cram/io.rs` | cram_io.c `itf8_decode_crc`, `ltf8_decode_crc`, `safe_itf8_get`, `safe_ltf8_get`, `cram_read_block`, `cram_uncompress_block` (block CRC32 check), `cram_read_container`, `cram_read_SAM_hdr` |
 | `cram/codec.rs` | cram_codecs.c decoders: EXTERNAL, HUFFMAN (canonical codes, `code_sort`), BETA, SUBEXP, GAMMA, BYTE_ARRAY_LEN, BYTE_ARRAY_STOP (TOK3's NUL stop), `cram_codec_to_id`, `get_bits_MSB` and friends, `cram_not_enough_bits`; cram_io.h `cram_get_block_by_id` |
 | `cram/slice.rs` | cram_decode.c `cram_decode_compression_header`, `cram_decode_TD`, `cram_decode_slice_header`, `cram_dependent_data_series`, `cram_decode_slice`, `cram_decode_seq` (CIGAR, bases from reference and features, MD/NM), `cram_decode_aux` (MD\*/NM\* placeholders, cF), `cram_decode_slice_xref`, `cram_to_bam` (generated names), `bulk_cram_to_bam`; cram_io.c `cram_read_slice`; sam.c `bam_set1` |
-| `cram/refs.rs` | cram_io.c `refs_from_header`, `refs_load_fai`, `refs2id`, `sanitise_SQ_lines`, `cram_load_reference`, `cram_populate_ref`, `cram_get_ref`, `expand_cache_path`; open_trace_file.c `tokenise_search_path`, `expand_path` |
+| `cram/refs.rs` | cram_io.c `refs_from_header`, `refs_load_fai`, `refs2id`, `sanitise_SQ_lines`, `cram_load_reference`, `cram_populate_ref`, `cram_get_ref`, CRAM_OPT_SHARED_REF (`Refs::sharing`), `expand_cache_path`; open_trace_file.c `tokenise_search_path`, `expand_path` |
 | `cram/index.rs` | cram_index.c `cram_index_load`, `link_index`, `cram_index_query` (from a previous entry too), `cram_index_query_last`, `cram_index_extents`, `cram_num_containers_between`, `cram_num_containers`, `cram_container_num2offset`, `cram_container_offset2num`; bgzf.c mode "wg" writing (`bgzf_write`, `bgzf_gzip_compress`, `bgzf_close`) through the platform zlib |
 | `cram/rans.rs` | htscodecs rANS_static.c `rans_uncompress` (4x8 order 0/1), rANS_static4x16pr.c and rANS_static32x16pr.c `rans_uncompress_to_4x16` with its order-0/1 4- and 32-way decoders, rANS_static16_int.h frequency tables, pack.c `hts_unpack_meta`/`hts_unpack`, rle.c `hts_rle_decode`, utils.h `unstripe`, varint.h `var_get_u32`; `rans_dec_func` (the NEON decoders for 32 states on arm64) |
 | `cram/rans_neon.rs` | htscodecs rANS_static32x16pr_neon.c `rans_uncompress_O0_32x16_neon`, the vector loop of `rans_uncompress_O1_32x16_neon` (both shifts), the `idx`/`idx2` shuffle tables |
@@ -500,7 +500,17 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   first pass is done. On mp_synth_M.v31.cram (207k reads, medians of 5) `bcftools mpileup -f` takes 1.31 s against
   1.39.
 - CRAM input: view, index, idxstats, flagstat, quickcheck, sort, collate, fastq/fasta, fixmate, markdup, cat (since
-  0.2.0) and bcftools mpileup/mpileup-call; merge and reheader still take BAM only.
+  0.2.0), merge and bcftools mpileup/mpileup-call; reheader still takes BAM only.
+- merge on CRAM (any mix of CRAM, BAM and SAM inputs, `--reference` for all of them and for a CRAM output): each CRAM is
+  decoded on the merging thread, as in samtools, which gives merge's inputs no threads; `-@` is the output's. As
+  bam_merge_core2 does with CRAM_OPT_SHARED_REF, the CRAM inputs whose @SQ lines give the same targets as the first
+  input's share one set of reference sequences (`Refs::sharing`: the sequences are shared, the M5 and UR they are looked
+  up by are each file's own), so a contig is in memory once and not once per input; and a CRAM output is encoded against
+  that set if every input has those targets, even where `--output-fmt-option reference=` names another file (an @SQ M5
+  that does not match it then fails the output). The CRAM written without `-@` has samtools' bytes. With `-@` samtools'
+  own bytes vary from run to run and it sometimes fails with "Reference id N is outside the header range"; the port
+  writes what it writes without threads. When a CRAM output cannot be written, samtools' message ends in whatever errno
+  was left (`: No such file or directory` for an M5 mismatch), the port's has no such ending.
 - SAM input (plain, gzip, BGZF) everywhere samtools reads it: view (regions too, from a .bai on BGZF SAM), index
   (BAI on BGZF SAM; offsets into the compressed text), idxstats, flagstat, quickcheck (FASTQ/FASTA count as sequence
   data with no targets, as in htslib), sort, merge, bcftools mpileup, and collate/fixmate/fastq/markdup as before. One

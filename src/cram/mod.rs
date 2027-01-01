@@ -378,6 +378,19 @@ impl CramReader {
         r
     }
 
+    /// cram_get_refs: this file's references, for others to share.
+    pub fn refs(&self) -> &Arc<refs::Refs> {
+        &self.refs
+    }
+
+    /// CRAM_OPT_SHARED_REF: reads against the sequences `of` holds, each loaded once for all the files that share it.
+    pub fn share_refs(&mut self, of: &refs::Refs) {
+        self.refs = Arc::new(self.refs.sharing(of));
+        if let Some(m) = &mut self.mt {
+            m.env = None;
+        }
+    }
+
     /// sanitise_SQ_lines: an @SQ LN that disagrees with the loaded reference takes the reference's length.
     fn sanitise_sq(&mut self) {
         for i in 0..self.ref_names.len() {

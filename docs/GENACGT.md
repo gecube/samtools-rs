@@ -47,7 +47,7 @@ index's bytes and the SAM's are compared (the @PG line included); `[M::...]` pro
 |---|---|
 | samtools `view` (`-L` and `-M`, the mixed-sample split's, since 0.2.0), `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import`, `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit; since 0.1.4, BAQ since 0.1.5), `coverage` (since 0.1.4) | |
 | bcftools `view`, `query`, `index`, `sort`, `concat` (with `--naive`), `filter`, `mpileup`, `call`, `convert --gvcf2vcf` (since 0.1.4), `consensus` (since 0.2.0: the mitochondrion's sequence, every option) | the other `convert` modes |
-| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup, and `cat` since 0.2.0, with `-r`/`-p`/`-q` since 0.2.2; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, and by `sort` since 0.1.8: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of merge and the others, and the `small`/`archive` profiles; CRAM into merge, reheader |
+| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup, and `cat` since 0.2.0, with `-r`/`-p`/`-q` since 0.2.2; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, by `sort` since 0.1.8, and read and written by `merge` after 0.2.4: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of the others, and the `small`/`archive` profiles; CRAM into reheader |
 | minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
@@ -516,7 +516,7 @@ the index files can be compared the same way.
   extension back to the CPU after a few batches ("A slow GPU"); mate rescue (`gpu-rescue`) has no such guard.
 - minibwa `index -l` on a genome of under 8 bases or of exactly 9 fails as the C's does (exit 1 or a crash), after
   writing the .l2b.
-- CRAM is written by `view`, `import`, `markdup` and `sort` only (and by `cat`, which copies its inputs' containers), and merge and reheader take BAM only. The reference is never fetched over the network:
+- CRAM is written by `view`, `import`, `markdup`, `sort` and `merge` only (and by `cat`, which copies its inputs' containers), and reheader takes BAM only. The reference is never fetched over the network:
   `-T`/`-f`, then REF_CACHE and local REF_PATH directories by the @SQ M5, then the @SQ UR file.
 - bcftools itself computes BAQ differently on x86-64 and on arm64 (a read with zero alignment likelihood gets BAQ on
   arm64 and not on x86-64); the port follows the CPU it is built for, so this macOS build matches bcftools on

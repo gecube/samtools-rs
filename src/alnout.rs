@@ -311,6 +311,13 @@ impl AlnOut {
         })
     }
 
+    /// CRAM_OPT_SHARED_REF on a CRAM output, after its header; nothing for the others.
+    pub fn share_refs(&mut self, of: &crate::cram::refs::Refs) {
+        if let AlnOut::Cram(w, ..) = self {
+            w.share_refs(of);
+        }
+    }
+
     /// close, then the on-the-fly index saved: Ok(true) when it was, Ok(false) when it is still to be built.
     pub fn close_index(self) -> Result<bool, ()> {
         match self {
