@@ -52,6 +52,16 @@ pub fn log_hopen_failure(path: &str, errno: i32) {
     hts_err!("[E::hts_open_format] Failed to open file \"{path}\" : {}", strerror_text(errno));
 }
 
+/// hts_open_format's line for a file that cannot be opened or read (a directory has hts_hopen's before it); the errno.
+pub fn log_open_failure(path: &str, e: &io::Error) -> i32 {
+    let errno = e.raw_os_error().unwrap_or(0);
+    if errno == 21 {
+        hts_err!("[E::hts_hopen] Failed to open file {path}");
+    }
+    hts_err!("[E::hts_open_format] Failed to open file \"{path}\" : {}", strerror_text(errno));
+    errno
+}
+
 /// A CRAM input whose reference (--reference, --input-fmt-option reference=) cannot be read: hts_opt_apply fails in
 /// hts_open_format. Its line, and the errno the command goes on to print.
 pub fn bad_reference(path: &str) -> i32 {

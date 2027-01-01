@@ -80,8 +80,8 @@ and the region's reads encoded again (`-f` copies those whole instead); `-p N/M`
 `-r '#:A-B'` containers by number, and `-q` counts them.
 
 Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge and reheader), SAM text or FASTQ/FASTA, CRAM
-output only from `view`, `import`, `markdup` and `sort`; BAM indexes are read as BAI or CSI, but `index` writes only
-BAI for a BAM (`--write-index` writes both). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
+output only from `view`, `import`, `markdup` and `sort`. BAM indexes are read and written as BAI or CSI (`index -c`,
+`index -m INT` since 0.2.5). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
 besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
 (`STATUS.md` in hts-conformance).
 
