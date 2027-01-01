@@ -11,10 +11,16 @@ macro_rules! hts_info {
     ($($t:tt)*) => { if crate::htslog::log_enabled(4) { eprintln!($($t)*) } };
 }
 
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: bigalloc::Big = bigalloc::Big::new();
+
 mod accel;
 mod alnout;
 mod bam;
 mod bedidx;
+#[cfg(target_os = "macos")]
+mod bigalloc;
 mod bgzf_mt;
 mod catrh;
 mod cmds;

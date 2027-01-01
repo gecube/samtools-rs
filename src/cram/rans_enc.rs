@@ -93,16 +93,17 @@ fn advance(x: u32, s: &Sym) -> u32 {
 
 /// Backwards output buffer: `p` is the C's `ptr`. Sized for `n` symbols on `nx` states: a symbol adds at most 12
 /// bits to a state (frequencies are at least 1 in 4096) and the states start and end with 4 bytes, so 2n + 8nx + 64
-/// bytes always hold the output and `p` never drops below 2 while symbols are written.
+/// bytes always hold the output and `p` never drops below 2 while symbols are written. The bytes below `p` are not
+/// initialised: nothing reads them.
 struct Back {
-    buf: Vec<u8>,
+    buf: Box<[std::mem::MaybeUninit<u8>]>,
     p: usize,
 }
 
 impl Back {
     fn new(n: usize, nx: usize) -> Back {
         let cap = 2 * n + 8 * nx + 64;
-        Back { buf: vec![0u8; cap], p: cap }
+        Back { buf: Box::new_uninit_slice(cap), p: cap }
     }
     /// rANS_byte.h RansEncPutSymbol.
     #[inline(always)]
@@ -113,11 +114,11 @@ impl Back {
             // SAFETY: p >= 2 (checked) and p <= buf.len().
             unsafe {
                 self.p -= 1;
-                *self.buf.get_unchecked_mut(self.p) = x as u8;
+                self.buf.get_unchecked_mut(self.p).write(x as u8);
                 x >>= 8;
                 if x >= s.x_max {
                     self.p -= 1;
-                    *self.buf.get_unchecked_mut(self.p) = x as u8;
+                    self.buf.get_unchecked_mut(self.p).write(x as u8);
                     x >>= 8;
                 }
             }
@@ -155,10 +156,12 @@ impl Back {
     }
     fn flush(&mut self, r: u32) {
         self.p -= 4;
-        self.buf[self.p..self.p + 4].copy_from_slice(&r.to_le_bytes());
+        self.buf[self.p..self.p + 4].write_copy_of_slice(&r.to_le_bytes());
     }
     fn body(&self) -> &[u8] {
-        &self.buf[self.p..]
+        let b = &self.buf[self.p..];
+        // SAFETY: everything from p on has been written.
+        unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u8, b.len()) }
     }
 }
 
@@ -305,6 +308,7 @@ fn finish_4x8(mut out: Vec<u8>, body: &[u8], order: u8, in_size: u32) -> Vec<u8>
     out[0] = order;
     out[1..5].copy_from_slice(&tot.to_le_bytes());
     out[5..9].copy_from_slice(&in_size.to_le_bytes());
+    out.reserve_exact(body.len());
     out.extend_from_slice(body);
     out
 }
@@ -344,7 +348,7 @@ fn rans4x8_o0(inp: &[u8]) -> Vec<u8> {
         }
         break;
     }
-    let mut out = Vec::with_capacity(n + n / 8 + 1024);
+    let mut out = Vec::with_capacity(1024);
     out.resize(9, 0);
     put_4x8_row(&mut out, &f);
     let mut syms = [Sym::default(); 256];
@@ -382,7 +386,7 @@ fn rans4x8_o1(inp: &[u8]) -> Vec<u8> {
     fu[0][inp[3 * isz4] as usize] += 1;
     t[0] += 3;
 
-    let mut out = Vec::with_capacity(n + n / 8 + 4096);
+    let mut out = Vec::with_capacity(4096);
     out.resize(9, 0);
     let mut syms = vec![Sym::default(); 256 * 256];
     let mut rle_i = 0usize;
@@ -765,6 +769,7 @@ fn o0_nx(inp: &[u8], nx: usize, cap: u32) -> Option<Vec<u8>> {
     for z in (0..nx).rev() {
         b.flush(r[z]);
     }
+    out.reserve_exact(b.body().len());
     out.extend_from_slice(b.body());
     Some(out)
 }
@@ -874,6 +879,7 @@ fn o1_nx<const NX: usize>(inp: &[u8], cap: u32) -> Option<Vec<u8>> {
     for z in (0..nx).rev() {
         b.flush(r[z]);
     }
+    out.reserve_exact(b.body().len());
     out.extend_from_slice(b.body());
     syms_put(syms);
     Some(out)
@@ -1002,7 +1008,7 @@ fn compress_to_4x16(inp: &[u8], mut order: u32, cap: Option<u32>) -> Option<Vec<
         return stripe(inp, order, osz);
     }
 
-    let mut out = Vec::with_capacity(inp.len() + inp.len() / 4 + 64);
+    let mut out = Vec::new();
     if order & RANS_ORDER_CAT != 0 {
         out.push(RANS_ORDER_CAT as u8);
         put_u32(&mut out, in_size);
@@ -1108,8 +1114,10 @@ fn compress_to_4x16(inp: &[u8], mut order: u32, cap: Option<u32>) -> Option<Vec<
         if c_meta_len as u64 + data.len() as u64 > out_end as u64 {
             return None;
         }
+        out.reserve_exact(data.len());
         out.extend_from_slice(data);
     } else {
+        out.reserve_exact(enc.len());
         out.extend_from_slice(&enc);
     }
     Some(out)
