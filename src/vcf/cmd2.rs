@@ -1081,10 +1081,19 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
                         String::from_utf8_lossy(name)
                     ));
                 }
-                let after = line.get(tab + 1..).unwrap_or(&[]);
-                if crate::getopt::strtol(after, 10).1 == 0 {
+                let (pos, used) = crate::getopt::strtol(line.get(tab + 1..).unwrap_or(&[]), 10);
+                if used == 0 {
                     w.abandon();
                     return fail(&format!("Could not parse line: {}\n", String::from_utf8_lossy(&line)));
+                }
+                // The C means to check the order here, but never sets prev_pos, which stays -1, and its pos is an int:
+                // what stops is a position below zero, as one past 2^31 becomes.
+                if ((pos as i32).wrapping_sub(1)) < -1 {
+                    w.abandon();
+                    return fail(&format!(
+                        "\nThe chromosome block {} is not sorted, consider running with -a.\n",
+                        String::from_utf8_lossy(name)
+                    ));
                 }
                 seen[chr as usize] = true;
                 prev_chr = chr;
@@ -1104,6 +1113,14 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
                         w.abandon();
                         return fail(&format!(
                             "\nThe chromosome block {} is not contiguous, consider running with -a.\n",
+                            String::from_utf8_lossy(h.ctg_name(rec.rid))
+                        ));
+                    }
+                    if rec.pos < -1 {
+                        // as above, with the record's 64-bit position
+                        w.abandon();
+                        return fail(&format!(
+                            "\nThe chromosome block {} is not sorted, consider running with -a.\n",
                             String::from_utf8_lossy(h.ctg_name(rec.rid))
                         ));
                     }
@@ -1635,8 +1652,10 @@ pub fn main_filter(args: &[String]) -> i32 {
                 set_genotypes(h, &mut rec, pass, spass.as_deref(), !excl.is_empty(), &set_gt);
             }
             if w.write(h, &mut rec).is_err() {
+                // error() exits before the output is closed
                 std::mem::forget(w);
-                return 1;
+                eprintln!("[main_vcffilter] Error: cannot write to {}", if out.is_empty() { "-" } else { &out });
+                return 255;
             }
         }
     }
