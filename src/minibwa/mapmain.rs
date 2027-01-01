@@ -26,14 +26,21 @@ pub struct Idx {
 }
 
 /// mb_idx_load: prefix.l2b and prefix.mbw, with the interval cache of kcache-mers (r429 caches 10-mers; apple-speed
-/// 7a68968 11-mers, 4^11 intervals of 32 bytes, which saves a rank per backward pass; --kcache).
-pub fn idx_load(prefix: &[u8], kcache: u32) -> Option<Idx> {
+/// 7a68968 11-mers, 4^11 intervals of 32 bytes, which saves a rank per backward pass; --kcache). With map (--mmap),
+/// mb_idx_load_mmap: the large arrays stay in the mapped files, read in at once if it is Some(true) (Linux only).
+pub fn idx_load(prefix: &[u8], kcache: u32, map: Option<bool>) -> Option<Idx> {
     let mut p = prefix.to_vec();
     p.extend_from_slice(b".l2b");
-    let l2b = L2b::load(&p)?;
+    let l2b = match map {
+        None => L2b::load(&p)?,
+        Some(preload) => L2b::load_mmap(&p, preload)?,
+    };
     let mut p = prefix.to_vec();
     p.extend_from_slice(b".mbw");
-    let mut bwt = Bwt::load(&p)?;
+    let mut bwt = match map {
+        None => Bwt::load(&p)?,
+        Some(preload) => Bwt::load_mmap(&p, preload)?,
+    };
     if kcache > 0 {
         bwt.cache(kcache);
     }
@@ -44,7 +51,7 @@ impl Idx {
     /// The l2b sequence when the BWT's text is it and its reverse complement (always without --meth, which the port
     /// does not take), as minibwa apple-speed 09857f7 sets bwt->pac in mb_idx_load.
     pub fn text(&self) -> Option<&[u64]> {
-        (self.bwt.seq_len == self.l2b.tot_len * 2).then_some(self.l2b.pac.as_slice())
+        (self.bwt.seq_len == self.l2b.tot_len * 2).then_some(&self.l2b.pac[..])
     }
 }
 
@@ -1350,6 +1357,7 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
     let mut hdr_ins: Vec<u8> = Vec::new();
     let (mut mem_level, mut profile): (Option<i32>, Option<usize>) = (None, None);
     let mut knobs = MemKnobs::default();
+    let mut mmap = None;
     let (mut rs_fixmate, mut rs_fmt): (bool, Option<Option<u8>>) = (false, None);
     loop {
         let c = ketopt(&mut o, &mut argv, true, OPT_STR, &lo);
@@ -1408,7 +1416,11 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
             (310, _) => return refuse(),
             (311, _) => mo.flag |= F_PRIMARY5 | F_NO_PAIRING,
             (312, _) => mo.xa_max = parse_num(&arg).0 as i32,
-            (313, _) => {} // --mmap: the index is read into memory either way; the output is the same
+            (313, _) => {
+                // --mmap[=lite]: lite, once given, holds for a later plain --mmap as well
+                let lite = arg == b"lite" || mmap == Some(false);
+                mmap = Some(!lite);
+            }
             (314, _) | (315, _) => mo.out_s = c_atof(&arg) as f32,
             (601..=606, _) => {}
             (708, _) => rs_fixmate = true,
@@ -1507,7 +1519,7 @@ pub fn main_map(mut argv: Vec<Vec<u8>>) -> i32 {
             eprintln!("[M::main_map] profile {}", PROFILES[p].0);
         }
     }
-    let idx = match idx_load(&argv[o.ind], mem.kcache) {
+    let idx = match idx_load(&argv[o.ind], mem.kcache, mmap) {
         Some(x) => x,
         None => {
             eprintln!("[E::main_map] failed to load the index. ABORT!");

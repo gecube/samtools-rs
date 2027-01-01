@@ -42,6 +42,7 @@ mod radix;
 mod seed;
 mod simd;
 mod util;
+mod words;
 
 // samtools' BAM code, for `map --rs-fixmate` and `--rs-output-fmt bam` (BAM records parsed, fixed and written as
 // samtools fixmate and view do): the files themselves, which need nothing else of the samtools tree.
