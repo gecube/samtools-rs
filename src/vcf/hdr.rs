@@ -507,6 +507,7 @@ impl Header {
     fn register_ctg(&mut self, r: &mut Hrec, ri: usize) -> i32 {
         let Some(ii) = r.find_key(b"ID") else { return 0 };
         let id = r.vals[ii].clone();
+        let say = |m: &str| crate::hts::hts_log_warning("bcf_hdr_register_hrec_ctg", m);
         let mut ln = 0i64;
         if let Some(li) = r.find_key(b"length") {
             let mut s: &[u8] = &r.vals[li];
@@ -514,7 +515,12 @@ impl Header {
                 s = &s[1..];
             }
             let (v, n) = strtoll(s);
-            ln = if n == 0 || v < 0 { 0 } else { v };
+            ln = v;
+            if n == 0 || v < 0 {
+                let (id, l) = (String::from_utf8_lossy(&id), String::from_utf8_lossy(&r.vals[li]));
+                say(&format!("Could not parse the length attribute of contig \"{id}\": \"{l}\". Using zero."));
+                ln = 0;
+            }
         }
         if let Some(&old) = self.ctg_dict.get(&id) {
             if self.ctg_vals[old].as_ref().map(|v| v.hrec[0].is_some()).unwrap_or(false) {
@@ -525,7 +531,10 @@ impl Header {
         if let Some(xi) = r.find_key(b"IDX") {
             match parse_idx(&r.vals[xi]) {
                 Some(v) => idx = v,
-                None => return 0,
+                None => {
+                    say("Error parsing the IDX tag, skipping");
+                    return 0;
+                }
             }
         }
         let mut v = IdInfo::new();
@@ -548,13 +557,17 @@ impl Header {
         let mut num: i64 = -1;
         let mut idx: i64 = -1;
         let is_fmt = r.typ == HL_FMT as i32;
+        let say = |m: &str| crate::hts::hts_log_warning("bcf_hdr_register_hrec_info", m);
         for i in 0..r.keys.len() {
             let v = &r.vals[i];
             match r.keys[i].as_slice() {
                 b"ID" => id = Some(v.clone()),
                 b"IDX" => match parse_idx(v) {
                     Some(x) => idx = x,
-                    None => return 0,
+                    None => {
+                        say("Error parsing the IDX tag, skipping");
+                        return 0;
+                    }
                 },
                 b"Type" => {
                     typ = match v.as_slice() {
@@ -563,10 +576,8 @@ impl Header {
                         b"String" | b"Character" => HT_STR,
                         b"Flag" => HT_FLAG,
                         _ => {
-                            warn(&format!(
-                                "[W::bcf_hdr_register_hrec] The type \"{}\" is not supported, assuming \"String\"",
-                                String::from_utf8_lossy(v)
-                            ));
+                            let t = String::from_utf8_lossy(v);
+                            say(&format!("The type \"{t}\" is not supported, assuming \"String\""));
                             HT_STR
                         }
                     }
@@ -582,16 +593,12 @@ impl Header {
                         b"LR" if is_fmt => vl = VL_LR,
                         b"LG" if is_fmt => vl = VL_LG,
                         b"M" if is_fmt => vl = VL_M,
-                        _ => match scan_int(v) {
-                            Some(n) => {
+                        _ => {
+                            if let Some(n) = scan_int(v) {
                                 num = n;
                                 vl = VL_FIXED;
                             }
-                            None => warn(&format!(
-                                "[W::bcf_hdr_register_hrec] Invalid Number: \"{}\"",
-                                String::from_utf8_lossy(v)
-                            )),
-                        },
+                        }
                     }
                     if vl != VL_FIXED {
                         num = 0xfffff;
@@ -601,13 +608,18 @@ impl Header {
             }
         }
         if r.typ == HL_INFO as i32 || r.typ == HL_FMT as i32 {
+            let what = if is_fmt { "A FORMAT" } else { "An INFO" };
             if typ == u32::MAX {
+                say(&format!("{what} field has no Type defined. Assuming String"));
                 typ = HT_STR;
             }
             if vl == u32::MAX {
+                say(&format!("{what} field has no Number defined. Assuming '.'"));
                 vl = VL_VAR;
             }
             if typ == HT_FLAG && (vl != VL_FIXED || num != 0) {
+                let id = id.as_deref().map_or("(null)".into(), String::from_utf8_lossy);
+                say(&format!("The definition of Flag \"{}/{id}\" is invalid, forcing Number=0", &what[what.find(' ').unwrap() + 1..]));
                 vl = VL_FIXED;
                 num = 0;
             }

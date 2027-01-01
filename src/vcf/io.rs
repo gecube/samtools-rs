@@ -8,6 +8,7 @@ use crate::hts::{open_src, Src};
 use crate::out::{open_out, BgzfOut};
 use crate::textin::Gunzip;
 use crate::tpool::Pool;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 
@@ -981,6 +982,29 @@ struct WIndex {
 
 const IDX_DELIM: &str = "##idx##";
 
+/// bcf_strerror: what each bit of a record's errcode says.
+fn bcf_strerror(code: u32) -> String {
+    const WHAT: [&str; 7] = [
+        "Contig not defined in header",
+        "Tag not defined in header",
+        "Incorrect number of columns",
+        "Limits reached",
+        "Invalid character",
+        "Invalid contig",
+        "Invalid tag",
+    ];
+    let mut s: Vec<&str> = (0..7).filter(|&i| code >> i & 1 != 0).map(|i| WHAT[i]).collect();
+    if code >> 7 != 0 {
+        s.push("Unknown error");
+    }
+    s.join(",")
+}
+
+/// A contig's name for a message.
+fn ctg(h: &Header, rid: i32) -> Cow<'_, str> {
+    String::from_utf8_lossy(h.ctg_name(rid))
+}
+
 impl Writer {
     /// -W, or None without it, called before the header is written: where the blocks end is kept from here on.
     pub fn will_index(&mut self, fmt: Option<IndexFmt>) {
@@ -1111,15 +1135,15 @@ impl Writer {
 
     /// Writes one record formatted with `h` (the reader's header as it is now: parsing may have added lines).
     pub fn write(&mut self, h: &Header, r: &mut Record) -> Result<(), ()> {
-        let ctg = String::from_utf8_lossy(h.ctg_name(r.rid)).into_owned();
         if self.is_bcf && r.errcode & !ERR_LIMITS != 0 {
-            warn(&format!("[E::bcf_write] Unchecked error ({}) at {}:{}", r.errcode, ctg, r.pos + 1));
+            let (code, what) = (r.errcode, bcf_strerror(r.errcode as u32));
+            warn(&format!("[E::bcf_write] Unchecked error ({code} {what}) at {}:{}", ctg(h, r.rid), r.pos + 1));
             return Err(());
         }
         if r.n_sample != h.n_samples() {
             warn(&format!(
                 "[E::bcf_write] Broken VCF record, the number of columns at {}:{} does not match the number of samples ({} vs {})",
-                ctg,
+                ctg(h, r.rid),
                 r.pos + 1,
                 r.n_sample,
                 h.n_samples()
@@ -1129,7 +1153,7 @@ impl Writer {
         if self.is_bcf && r.is_64bit {
             warn(&format!(
                 "[E::bcf_write] Data at {}:{} contains 64-bit values not representable in BCF. Please use VCF instead",
-                ctg,
+                ctg(h, r.rid),
                 r.pos + 1
             ));
             return Err(());
