@@ -93,11 +93,12 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
 - An output that is also an input is refused before it is opened: `samtools cat: output file "x.bam" is also an input
   file; nothing was written`, exit status 1 (alnout.rs `output_is_input`, by device and inode, so links and other
   spellings of the path count; cat, merge, view, collate, fixmate, markdup with `--rs-also-output`, fastq/fasta and
-  import). samtools opens the output, which empties the input it is still reading: `cat -o x.bam x.bam y.bam` ends with
-  exit status 0 and an unreadable x.bam, view, collate, fixmate and markdup with 1 and the input gone
-  ([samtools#2462](https://github.com/samtools/samtools/issues/2462)). `sort -o x.bam x.bam` reads everything before it
-  opens the output and works in both. A shell redirection (`> x.bam`) empties the file before the program starts, and
-  nothing here can see it.
+  import; since 0.2.5 index). samtools opens the output, which empties the input it is still reading: `cat -o x.bam
+  x.bam y.bam` ends with exit status 0 and an unreadable x.bam, view, collate, fixmate and markdup with 1 and the
+  input gone ([samtools#2462](https://github.com/samtools/samtools/issues/2462)). `sort -o x.bam x.bam` reads
+  everything before it opens the output and works in both. `index -o x.bam x.bam` in samtools reads the BAM and then
+  writes the index over it, with exit status 0. A shell redirection (`> x.bam`) empties the file before the program
+  starts, and nothing here can see it.
 
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
   definition or the header container, nothing after the file definition, a major version above 4, a bad container
@@ -300,6 +301,10 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   block positions.
 - The BAI is built by the ported htslib algorithm with an emulated khash, written uncompressed like htslib's
   ("wu"); `-c`/`-m` (CSI) are refused.
+- `samtools index A B` takes B for the index to write only if B cannot be opened or is an index (textin.rs
+  `is_index_file`, hts_detect_format2's index_file: BAI, CSI, TBI, a gzip CRAI, and .gzi, .fai and .fqi by extension);
+  otherwise it asks for `-M`. Up to 0.2.4 the port took any BGZF or gzip file for an index, so `index a.bam b.bam`
+  without `-M` wrote a.bam's index over b.bam.
 - The index's final offset is the offset after the last record, not noodles' position after the EOF read.
 - A BGZF stream cut inside a block fails as htslib's bgzf_read_block does, with its message: "Failed to read BGZF
   header at offset N" (noodles takes a cut header for a clean EOF) or "Failed to read BGZF block data at offset N

@@ -536,17 +536,9 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
         return crate::usage::print(crate::usage::INDEX, true, 0);
     }
     if files.len() == 2 && fn_idx.is_none() {
-        let f2 = &files[1];
-        let nonexistent_or_index = match std::fs::File::open(f2) {
-            Err(_) => true,
-            Ok(mut f) => {
-                use std::io::Read;
-                let mut m = [0u8; 4];
-                let n = f.read(&mut m).unwrap_or(0);
-                n == 4 && (&m == b"BAI\x01" || &m == b"CSI\x01" || &m == b"TBI\x01" || m == [0x1f, 0x8b, 0x08, 0x04])
-            }
-        };
-        if nonexistent_or_index {
+        // nonexistent_or_index: the older "in.bam out.index"
+        let index = crate::textin::is_index_file(&files[1]).unwrap_or(true);
+        if index {
             fn_idx = files.pop();
         }
     }
@@ -556,6 +548,11 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
     }
     if fn_idx.is_some() && files.len() > 1 {
         eprintln!("samtools index: can't use -o with multiple input alignment files");
+        return 1;
+    }
+    if let Some(o) = &fn_idx
+        && crate::alnout::output_is_input("index", o, files.iter().map(|f| f.as_str()))
+    {
         return 1;
     }
     for f in &files {
@@ -925,4 +922,127 @@ fn is_cram_path(path: &str) -> bool {
         }
     }
     crate::cram::is_cram(&h[..n])
+}
+
+#[cfg(all(test, not(shuttle)))]
+mod index_tests {
+    use super::index;
+
+    /// Sixteen reads on c1 (249 Mb), c2 (70 kb) and without a position, written by samtools view -b.
+    const BAM: &str = "1f8b08040000000000ff06004243020076007372f4650c65606070f070e10cf3b332d433e30cf6b74acecf2f4ac9cc4b2c49e572\
+        080ee40cf6b34a36e4f4f1b33232b1340003b8b01148d81c45c8182464081261061a0cc2c9860c0e05d7f9c04c238602414688a8\
+        31c30b660606001c372d4f820000001f8b08040000000000ff060042430200e4009dd2cf09c2301406f0af7f3cc49364802ee0c5\
+        366daca77a6cd5831b78700317a862c7f0e02eddc61544220945a5bc3e8a0f4220e4f7e52544e35b81a8a407600ac07465d74f31\
+        ee0064294b693ea53b75e464c2c967e1a44f4ac549c3c9949393b5951bbadb8c93c5cdca2d2d35275fc6b3dd82944b4ed64d8440\
+        b4f4993927cf9c5c515275f2d24408452b8190f8098b3e2b0077b1d00e51c9003382c5d803b8e69e9b0722e61e17918c8930b58b\
+        f0e9083526e2f0b011bb812e522e42fd6c0f4539f084d97f4cf7d91b8ac71704bb0300001f8b08040000000000ff060042430200\
+        1b0003000000000000000000";
+    /// The same reads as BGZF SAM (samtools view -h -O sam,level=6).
+    const SAMGZ: &str = "1f8b08040000000000ff060042430200560073f070e10cf3b332d433e30cf6b74acecf2f4ac9cc4b2c49e572080ee40cf6b34a36\
+        e4f4f1b33232b1340003b8b01148d81c45c8182464686060c00500eefa7a78550000001f8b08040000000000ff060042430200a5\
+        0085d02b12c3300c0450bc3d8ad1ca1fd9869d82a214f506b941ee0f3a13ab4d41220321bdd991761310ab40d0215c104010f7c7\
+        f33d06e1b64523a48392214dcd63f960d961e5c7ba97a68365d2bdad5a5a1256cfb5e1223909ecffd0ab4e887cc8888e70ee04a2\
+        58230a3aca5248beca4564349af61327387d71acdae63c1b572b60c20bf2beb87c4b7df0015d88ffe77e0200001f8b0804000000\
+        0000ff0600424302001b0003000000000000000000";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("samtools-rs-index-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().to_string()
+        }
+
+        fn write(&self, name: &str, data: &[u8]) -> String {
+            std::fs::write(self.path(name), data).unwrap();
+            self.path(name)
+        }
+
+        fn read(&self, name: &str) -> Option<Vec<u8>> {
+            std::fs::read(self.path(name)).ok()
+        }
+
+        /// `samtools index ARGS`, each name that holds a '.' in this directory.
+        fn index(&self, args: &str) -> i32 {
+            let arg = |a: &str| if a.contains('.') { self.path(a) } else { a.to_string() };
+            index(&["index"].into_iter().map(String::from).chain(args.split(' ').map(arg)).map(String::into_bytes).collect::<Vec<_>>())
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Two operands without -M: the second is the index to write only when it does not exist or is an index, as
+    /// samtools 1.25 answered for each of these files; another file, a second BAM above all, keeps its bytes.
+    #[test]
+    fn second_operand() {
+        let gz = |d: &[u8]| {
+            let mut z = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+            let mut o = vec![0; z.gzip_compress_bound(d.len())];
+            let n = z.gzip_compress(d, &mut o).unwrap();
+            o.truncate(n);
+            o
+        };
+        let d = Dir::new("second");
+        d.write("t.bam", &unhex(BAM));
+        crate::vcf::csi::write_index_file(&d.path("crai.bgz"), b"0\t1\t100\t300\t4\t500\n").unwrap();
+        let bgzf = d.read("crai.bgz").unwrap();
+        let fai = b"c\t10\t3\t60\t61\n";
+        let files: [(&str, Vec<u8>, bool); 31] = [
+            ("b.bam", unhex(BAM), false),
+            ("s.sam.gz", unhex(SAMGZ), false),
+            ("a.bai", b"BAI\x01xxxx".to_vec(), true),
+            ("a.x", b"CSI\x01".to_vec(), true),
+            ("a.tbi", b"TBI\x01".to_vec(), true),
+            ("b.bai", b"BAI\x02xxxx".to_vec(), false),
+            ("c.csi", gz(b"CSI\x01yyyy"), true),
+            ("d.csi", gz(b"BAM\x01yyyy"), false),
+            ("empty.bai", Vec::new(), false),
+            ("short.bai", b"CS".to_vec(), false),
+            ("a.gzi", vec![1, 0, 0, 0, 0, 0, 0, 0], true),
+            ("a.gz", vec![1, 0, 0, 0, 0, 0, 0, 0], false),
+            ("bcf.gzi", b"BCF\x02\x02\0".to_vec(), false),
+            ("bam.gzi", b"BAM\x01zzz".to_vec(), false),
+            ("h.fai", fai.to_vec(), true),
+            ("h.fai.gz", fai.to_vec(), true),
+            ("gz.fai", gz(fai), true),
+            ("h.faidx12", fai.to_vec(), true),
+            ("h.txt", fai.to_vec(), false),
+            ("cut.fa.fai", b"c\t10\t3\t60\t61".to_vec(), false),
+            ("six.fai", b"c\t10\t3\t60\t61\t9\n".to_vec(), false),
+            ("cigar.fai", b"c\t10\t3\t60\t61M\n".to_vec(), false),
+            ("fasta.fai", b">c\t10\t3\t60\t61\n".to_vec(), false),
+            ("i.fqi", b"c\t10\t3\t60\t61\t90\n".to_vec(), true),
+            ("n.fqi", b"1\t10\t3\t60\t61\t90\n".to_vec(), true),
+            ("crlf.fai", b"c d\t10\t3\t60\t61\r\n".to_vec(), true),
+            ("a.crai", gz(b"0\t-1\t+5\t300\t4\t500\n"), true),
+            ("b.crai", b"0\t1\t100\t300\t4\t500\n".to_vec(), false),
+            ("c.crai", bgzf, false),
+            ("d.crai", gz(b"0\t-1\t100\t300\t4\t500\t7\n"), false),
+            ("nine.longer123", b"CSI\x01".to_vec(), true),
+        ];
+        for (name, data, is_index) in files {
+            d.write(name, &data);
+            assert_eq!(d.index(&format!("t.bam {name}")), !is_index as i32, "{name}");
+            assert_eq!(d.read(name).unwrap() != data, is_index, "{name}");
+        }
+        assert_eq!(d.index("t.bam new.bai"), 0);
+        assert!(d.read("new.bai").is_some());
+        // samtools writes the index over its input here
+        assert_eq!(d.index("-o b.bam b.bam"), 1);
+        assert_eq!(d.read("b.bam"), Some(unhex(BAM)));
+    }
 }
