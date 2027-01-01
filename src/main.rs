@@ -52,6 +52,7 @@ mod samfmt;
 mod samin;
 mod samparse;
 mod sort;
+mod sortmem;
 mod textin;
 mod tpool;
 mod usage;

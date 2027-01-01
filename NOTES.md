@@ -23,6 +23,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `view.rs` | sam_view.c `main_samview`, `process_aln`, `adjust_tags`, `stream_view`, `multi_region_view`, `multi_region_init` (-M, -L, --region-file), `populate_lookup_from_file` (-N); hts.c `hts_itr_next`, `hts_itr_querys` (`.`, `*`), `hts_itr_regions`, `hts_itr_multi_bam`, `hts_itr_multi_cram`, `hts_itr_multi_next` (see below); sam.c `bam_str2flag`; sam_utils.c `parse_aux_list` |
 | `bedidx.rs` | samtools bedidx.c `bed_read`, `bed_index`, `bed_index_core`, `bed_minoff`, `bed_overlap`, `bed_unify`, `bed_insert`, `bed_filter`, `bed_hash_regions`, `bed_reglist`; htslib khash.h string tables (FNV-1a, the probing and resizing: the lists come out in the C's bucket order); hts.c `hts_parse_reg` |
 | `sort.rs` | bam_sort.c `bam_sort`, `bam_sort_core_ext` (chunks by bam_mem, `sort_blocks`, radix key, `ks_mergesort`, `strnum_cmp`, `heap_lt`, `bam_merge_simple`), `set_sort_order`; `bam_merge`, `bam_merge_core2`, `trans_tbl_init` (`trans_tbl_add_hd/sq`, `trans_rg_pg`, `finish_rg_pg`, `gen_unique_id`), `finish_merged_header`, `bam_translate`; POSIX `srand48`/`lrand48` |
+| `sortmem.rs` | not in the C: the records sort holds, as they are read or packed (`SAMTOOLS_RS_ACCEL=dense`) |
 | `catrh.rs` | bam_cat.c `main_cat`, `bam_cat`, `cat_check_merge_hdr` (for BAM and CRAM: the CRAM versions, the @RG order check), `cram_cat`'s opening of the output and its RG mapping; bam_reheader.c `bam_reheader`, `main_reheader`; header.c `sam_hdr_build_from_sam_file`, `sam_hdr_line_index` for @RG |
 | `cram/cat.rs` | bam_cat.c `cram_cat`'s copy loop (with `-r`, `-p` and `-f`), `cram_handle_region`, `cram_handle_cnum_region`, `cram_subdivide_part`, `cram_query_ncont`'s count for one input; cram_io.c `cram_write_container`, `cram_write_block`, `cram_block_size`, `cram_flush` (CramWriter::flush); cram_external.c `cram_copy_slice`, `cram_container_is_empty`, `cram_filter_container`, `cram_skip_container`, `cram_container_get_coords`, `cram_transcode_rg`, `cram_block_compression_hdr_set_rg`, `cram_block_compression_hdr_decoder2encoder`; cram_codecs.c `cram_codec_decoder2encoder`, `cram_huffman_decode_init`'s code order and the `cram_*_encode_store` functions; cram_encode.c `cram_encode_compression_header` (its preservation map for a reading fd) |
 | `faidx.rs` | samtools faidx.c `faidx_core`, `write_output`, reverse complement; htslib faidx.c `fai_build_core`, `fai_insert_index`, `fai_save`, `fai_read`, `fai_get_val`, `fai_retrieve`; bgzf.c `bgzf_index_dump` (.gzi) |
@@ -248,6 +249,15 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   6.01/726 (5 runs); `-n -m 1G` 7.96/4169, 8.69/3899, 5.72/4323 (3 runs); `fixmate -m -u | sort -m 1G -l 1`
   6.84, 7.41, 6.11. The rest is mostly BGZF compression (level 7 by default) on the 8 threads, as in samtools; the
   -n keys cost about 240 MB (24 bytes a record) with all records in memory.
+- sort's memory (sortmem.rs): a record in memory is a 72-byte Record and its data in a malloc block of its own. With
+  `SAMTOOLS_RS_ACCEL=dense` (part of `all`) the records lie one after another in 1 MB blocks, 40 bytes of fixed fields
+  (52 when a position does not fit 32 bits) and the data, and 8 bytes for where each starts; the sort reads what it
+  compares from there, and a record is made a Record again when it is written. When a chunk spills is still counted
+  as samtools counts it, 80 bytes and the data, so the temporary files and the messages are the same. With either
+  storage the next records to be written are prefetched: they lie in memory in the input's order. 1.28M reads, Apple
+  M4 Pro, medians of 5, Gcycles / peak footprint in MB, before, now, and with `dense`: `-@ 4` 20.2 / 447, 19.6 / 448,
+  19.8 / 385; one thread 19.5 / 420, 19.1 / 420, 19.1 / 357; `-@ 8 -m 20M` (two temporary files) 26.9 / 244,
+  26.4 / 245, 26.4 / 214; `-O cram -@ 4` 11.0 / 518, 10.6 / 524, 10.7 / 460.
 - merge's random ID suffixes use a port of POSIX `srand48`/`lrand48` seeded like samtools (`-s`, else the time).
 - cat and reheader copy BGZF blocks raw like samtools; the new header and the rest of the current block are
   recompressed as bam_hdr_write and bgzf_write + bgzf_flush do on a file opened "w" (out.rs `bgzf_blocks`):
