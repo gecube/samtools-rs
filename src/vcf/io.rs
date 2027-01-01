@@ -702,6 +702,11 @@ impl Reader {
             let r = self.read_bcf(rec);
             if r.is_err() {
                 self.read_err = true;
+            } else if let Some(keep) = &self.header.keep
+                && r == Ok(true)
+                && (self.max_unpack == 0 || self.max_unpack & 8 != 0)
+            {
+                rec.unpack_samples(Some(keep));
             }
             return r;
         }

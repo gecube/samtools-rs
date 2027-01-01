@@ -79,6 +79,15 @@ fn err_expr(s: &[u8]) -> String {
     format!("Could not parse the expression: {}", String::from_utf8_lossy(s))
 }
 
+/// TAG[n] of a FORMAT tag is the tag of sample n.
+fn one_sample(name: &[u8]) -> String {
+    format!("Error: {}: a sample's number in square brackets is not supported by this port", String::from_utf8_lossy(name))
+}
+
+fn undefined_tag(tag: &[u8]) -> String {
+    format!("[filter.c:3621 filters_init1] Error: the tag \"{}\" is not defined in the VCF header", String::from_utf8_lossy(tag))
+}
+
 impl<'a> Parser<'a> {
     fn lex(&mut self) {
         let s = self.s;
@@ -249,9 +258,10 @@ impl<'a> Parser<'a> {
                 f.kind = "GT";
                 f.id = self.h.id(b"GT");
                 if f.id < 0 || self.h.id_info(f.id, HL_FMT) == INFO_UNDEF {
-                    return Err(
-                        "[filter.c:2879 filters_init1] Error: the tag \"FORMAT/GT\" is not defined in the VCF header".into()
-                    );
+                    return Err(undefined_tag(b"GT"));
+                }
+                if f.idx >= 0 {
+                    return Err(one_sample(name));
                 }
                 return Ok(Node::Field(f));
             }
@@ -268,11 +278,18 @@ impl<'a> Parser<'a> {
         };
         let id = self.h.id(tag);
         if kind.is_empty() {
-            if id >= 0 && self.h.id_info(id, HL_INFO) != INFO_UNDEF {
-                kind = "INFO";
-            } else if id >= 0 && self.h.id_info(id, HL_FMT) != INFO_UNDEF {
-                kind = "FMT";
-            }
+            let defined = |hl| id >= 0 && self.h.id_info(id, hl) != INFO_UNDEF;
+            kind = match (defined(HL_INFO), defined(HL_FMT)) {
+                (true, true) => {
+                    let t = String::from_utf8_lossy(tag);
+                    return Err(format!(
+                        "Error: ambiguous filtering expression, both INFO/{t} and FORMAT/{t} are defined in the VCF header."
+                    ));
+                }
+                (true, false) => "INFO",
+                (false, true) => "FMT",
+                (false, false) => "",
+            };
         }
         let hl = if kind == "FMT" { HL_FMT } else { HL_INFO };
         let undefined = kind.is_empty() || id < 0 || self.h.id_info(id, hl) == INFO_UNDEF;
@@ -289,7 +306,14 @@ impl<'a> Parser<'a> {
                 f.kind = c;
                 return Ok(Node::Field(f));
             }
-            return Err(format!("No such tag in the header: {}", String::from_utf8_lossy(tag)));
+            return Err(undefined_tag(tag));
+        }
+        if kind == "FMT" && f.idx >= 0 {
+            if self.h.id_info(id, hl) >> 12 != 1 {
+                let t = String::from_utf8_lossy(tag);
+                return Err(format!("The FORMAT tag {t} can have multiple subfields, run as {t}[sample:subfield]"));
+            }
+            return Err(one_sample(name));
         }
         f.kind = if kind == "FMT" { "FMT" } else { "INFO" };
         f.id = id;
@@ -328,6 +352,8 @@ fn cmp_num(op: &str, x: f64, y: f64) -> bool {
     if x.is_nan() || y.is_nan() {
         return false;
     }
+    // the C compares as floats
+    let (x, y) = (x as f32, y as f32);
     match op {
         "==" | "=" => x == y,
         "!=" => x != y,
@@ -368,37 +394,35 @@ fn type_bits(b: &Value) -> i32 {
     }
 }
 
+/// _filters_set_genotype: whether the genotype is of the class `want` names, or the genotype it spells out. Without
+/// one (`g` empty) it is of no class and only equal to ".".
 fn gt_match(g: &[u8], want: &[u8]) -> bool {
-    let mut al: Vec<i64> = Vec::new();
-    let mut miss = 0;
-    for part in g.split(|&c| c == b'/' || c == b'|').filter(|p| !p.is_empty()) {
-        if part == b"." {
-            miss += 1;
-            al.push(-1);
-            continue;
-        }
-        if let Some(n) = std::str::from_utf8(part).ok().and_then(|x| x.parse::<i64>().ok()) {
-            al.push(n);
-        }
+    if g.is_empty() {
+        return want == b".";
     }
-    let called = al.len() - miss;
-    match want {
-        b"mis" => (miss > 0 && called == 0) || al.is_empty(),
-        b"het" => {
-            if al.len() < 2 || miss > 0 {
-                return false;
-            }
-            al[1..].iter().any(|&a| a != al[0])
-        }
-        b"hom" => {
-            if al.len() < 2 || miss > 0 {
-                return false;
-            }
-            al[1..].iter().all(|&a| a == al[0])
-        }
-        b"ref" => miss == 0 && !al.is_empty() && al.iter().all(|&a| a == 0),
-        b"alt" => miss == 0 && !al.is_empty() && al.iter().any(|&a| a > 0),
-        b"hap" => al.len() == 1 && miss == 0,
+    let mut al = g.split(|&c| c == b'/' || c == b'|').filter(|p| !p.is_empty());
+    let first = al.next().unwrap_or(b".");
+    let (mut n, mut missing, mut has_ref, mut is_het) = (1, first == b".", first == b"0", false);
+    for a in al {
+        n += 1;
+        missing |= a == b".";
+        has_ref |= a == b"0";
+        is_het |= a != first;
+    }
+    let (hap, hom, het) = (!missing && n == 1, !missing && n > 1 && !is_het, !missing && is_het);
+    match want.to_ascii_lowercase().as_slice() {
+        b"mis" => missing,
+        b"het" => het,
+        b"hom" => hom,
+        b"hap" => hap,
+        b"ref" => !missing && has_ref && !is_het,
+        b"alt" => !missing && (!has_ref || is_het),
+        b"rr" => hom && has_ref,
+        b"ra" | b"ar" => het && has_ref,
+        b"aa" if want == b"aA" || want == b"Aa" => het && !has_ref,
+        b"aa" => hom && !has_ref,
+        b"r" => hap && has_ref,
+        b"a" => hap && !has_ref,
         _ => g.eq_ignore_ascii_case(want),
     }
 }
@@ -606,8 +630,7 @@ fn ac_stats(h: &Header, r: &Record) -> Option<(Vec<i64>, i64, Vec<f64>)> {
                     return None;
                 }
                 if ial < 0 {
-                    // An int32-missing allele passes bcf_gt_is_missing in C and indexes AC out of bounds (undefined
-                    // behaviour there); here it is skipped.
+                    // an int32-missing allele passes bcf_gt_is_missing; it is no allele to count
                     continue;
                 }
                 ac[ial as usize] += 1;
@@ -718,24 +741,24 @@ fn eval(n: &Node, h: &Header, r: &Record) -> Value {
     }
 }
 
+/// vector_logic_and and vector_logic_or. && and || may be true in different samples and then pick the samples of both
+/// sides, for || all of them; & and | look at each sample alone.
 fn logic(op: &str, a: &Value, b: &Value, ns: usize) -> Value {
-    let pa = bool_of(a);
-    let pb = bool_of(b);
+    let (pa, pb) = (bool_of(a), bool_of(b));
     let and = op == "&&" || op == "&";
     let mut out = Value { is_bool: true, pass: if and { pa && pb } else { pa || pb }, ..Default::default() };
-    if a.spass.is_some() || b.spass.is_some() {
-        let sa = a.spass.clone().unwrap_or_else(|| vec![pa; ns]);
-        let sb = b.spass.clone().unwrap_or_else(|| vec![pb; ns]);
-        let mut sp = vec![false; ns];
-        let mut any = false;
-        for i in 0..ns.min(sa.len()).min(sb.len()) {
-            sp[i] = if and { sa[i] && sb[i] } else { sa[i] || sb[i] };
-            any = any || sp[i];
-        }
-        out.spass = Some(sp);
-        if (op == "&" || op == "|") && a.spass.is_some() && b.spass.is_some() {
-            out.pass = any;
-        }
+    let n = a.spass.as_ref().or(b.spass.as_ref()).map_or(ns, |p| p.len());
+    let each = |f: &dyn Fn(bool, bool) -> bool, a: &[bool], b: &[bool]| a.iter().zip(b).map(|(&a, &b)| f(a, b)).collect();
+    out.spass = match (&a.spass, &b.spass) {
+        (None, None) => None,
+        _ if !out.pass => Some(vec![false; n]),
+        (Some(s), None) | (None, Some(s)) if op != "||" || !(if a.spass.is_some() { pb } else { pa }) => Some(s.clone()),
+        (Some(a), Some(b)) if op == "&&" || op == "|" => Some(each(&|a, b| a || b, a, b)),
+        (Some(a), Some(b)) if op == "&" => Some(each(&|a, b| a && b, a, b)),
+        _ => Some(vec![true; n]),
+    };
+    if op == "&" && a.spass.is_some() && b.spass.is_some() {
+        out.pass = out.spass.as_ref().is_some_and(|s| s.contains(&true));
     }
     out
 }
@@ -801,8 +824,13 @@ fn compare(op: &str, a: Value, b: Value) -> Value {
         };
         return out;
     }
+    if a.smpl && a.sstrs.is_empty() && a.snums.is_empty() {
+        // a file without samples
+        out.pass = (first2(&b.strs) == b".") == !op.starts_with('!') && !op.starts_with(['<', '>']);
+        return out;
+    }
     if a.gt {
-        let want = first2(&b.strs).to_ascii_lowercase();
+        let want = first2(&b.strs);
         let mut sp = Vec::with_capacity(a.sstrs.len());
         for g in &a.sstrs {
             let mut ok = gt_match(&g[0], &want);
@@ -852,8 +880,8 @@ fn compare(op: &str, a: Value, b: Value) -> Value {
         if a.strs.iter().any(|s| cmp_str(op, s, bs)) {
             out.pass = true;
         }
-        if a.strs.is_empty() && bs == b"." {
-            out.pass = op == "=" || op == "==";
+        if a.strs.is_empty() && matches!(op, "=" | "==" | "!=") {
+            out.pass = (bs == b".") == (op != "!=");
         }
         return out;
     }
@@ -919,11 +947,10 @@ fn field_value(f: &Field, h: &Header, r: &Record) -> Value {
         "GT" => {
             let mut v = Value { gt: true, smpl: true, ..Default::default() };
             let fm = r.find_fmt(f.id);
-            for s in 0..r.n_sample {
+            for s in 0..if fm.is_some() { r.n_sample.min(h.n_samples()) } else { h.n_samples() } {
                 let mut g = Vec::new();
-                match fm {
-                    Some(fm) => format_gt(&mut g, None, fm, s),
-                    None => g.push(b'.'),
+                if let Some(fm) = fm {
+                    format_gt(&mut g, None, fm, s);
                 }
                 v.sstrs.push(vec![g]);
             }
@@ -989,7 +1016,8 @@ fn field_value(f: &Field, h: &Header, r: &Record) -> Value {
                 return Value { is_str: true, strs: parts, ..Default::default() };
             }
             let mut nums: Vec<f64> = (0..inf.len).map(|i| num_at(inf.typ, &inf.data, i)).collect();
-            if f.idx >= 0 {
+            // bcf_get_info_value: a value that is alone is taken whatever the subscript
+            if f.idx >= 0 && nums.len() != 1 {
                 nums = if (f.idx as usize) < nums.len() { vec![nums[f.idx as usize]] } else { vec![f64::NAN] };
             }
             Value { nums, ..Default::default() }
@@ -997,7 +1025,7 @@ fn field_value(f: &Field, h: &Header, r: &Record) -> Value {
         "FMT" => {
             let fm = r.find_fmt(f.id);
             let mut v = Value { smpl: true, is_str: f.is_str, ..Default::default() };
-            for s in 0..r.n_sample {
+            for s in 0..r.n_sample.min(h.n_samples()) {
                 let Some(fm) = fm else {
                     if f.is_str {
                         v.sstrs.push(Vec::new());

@@ -58,7 +58,8 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `cram/fqzcomp.rs` | htscodecs fqzcomp_qual.c `fqz_decompress` (`fqz_read_parameters`, `read_array`, `fqz_update_ctx`, `decompress_new_read`) |
 | `cram/tok3.rs` | htscodecs tokenise_name3.c `tok3_decode_names`, `decode_name` |
 | `cram/bz2.rs`, `cram/md5.rs` | bzip2 blocks through the platform libbz2 (`BZ2_bzBuffToBuffDecompress`); MD5 for the slice reference checksums |
-| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
+| `vcf/query.rs` | bcftools vcfquery.c, convert.c's format expressions (without the functions of `-i`/`-e` and the tags only vcfconvert.c uses), smpl_ilist.c with SMPL_REORDER, kfunc.c `kf_betai` |
+| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfindex.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
 | `vcf/sort.rs` | bcftools vcfsort.c: `main_sort`, `parse_mem_string`, `init`, `buf_push` with `pack_bcf_data`'s sizes, `cmp_packed_bcf_pos_ref_alt_stable`, `buf_flush`, `do_partial_merge`, `merge_blocks` with `cmp_bcf_pos_ref_alt`, `merge_to_output`; reheader.c `init_tmp_prefix` |
 | `vcf/consensus.rs` | bcftools consensus.c, all of it: `main_consensus` (options, usage), `init_data`, `init_region`, `next_vcf_line`, `unread_vcf_line`, `flush_fa_buffer`, `apply_absent`, `freeze_ref`, `mark_del`/`mark_ins`/`mark_snv`, `iupac_init`/`iupac_add_gt`/`iupac_set_allele`, `apply_variant`, `mask_region`, `consensus`, `init_chain`, `push_chain_gap`, `print_chain`; bcftools.h `iupac2bitmask`, `bitmask2iupac`; smpl_ilist.c `smpl_ilist_init`; regidx.c `regidx_init` (the parser its file name picks), `regidx_parse_bed`, `regidx_parse_vcf`, `regitr_overlap` (over regidx.rs); synced_bcf_reader.c with one reader and require_index: `bcf_sr_add_reader`'s checks in their order, `bcf_sr_set_regions` after the reader, `_readers_next_region`, `_reader_seek`, `reader_fill_buffer` (a position at a time, the regions overlap), `bcf_sr_next_line`, `bcf_sr_strerror`; vcf.c `bcf_set_variant_type` (with its length), `bcf_set_variant_types`, `bcf_get_variant_type`, `bcf_has_variant_types` (the types kept in the record), `bcf_update_alleles_str`; bcftools rbuf.h (`rbuf_append`, `rbuf_shift`); bcf_sr_sort.c `bcf_sr_sort_next` for one reader |
 | `minibwa/main.rs` | minibwa r429 (lh3/minibwa 18bd00a) main.c: `main`, `usage`, `version` |
@@ -782,12 +783,33 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   A small `-m` on a VCF in order is where the C stays cheaper: the port spends more on writing and reading the
   temporary files.
 
+### bcftools query
+
+- `-f` is parsed and printed as convert.c does it, messages included. A newline is added at the end when the format
+  has none anywhere, unless `-N` is given; before, the port never added one and did not know `-N`. `-u` prints "." for
+  undefined tags. `-s` and `-S` keep only those samples in the header and while reading (bcf_hdr_set_samples) and
+  print them in the order of the list, a name given twice twice.
+- Refused as "not supported by this port": in the format the functions of `-i`/`-e` (`%MAX(AD)`, `%SMPL_MAX(AD)`,
+  `%N_PASS(...)` and so on), `%VKX`, `%_GT_TO_PROB3`, `%_PL_TO_PROB3`, `%_GP_TO_PROB3`, `%_GT_TO_HAP`, `%_GT_TO_HAP2`;
+  and several files at once, which the C pairs by position and allele (the port used to read the first and ignore the
+  others). `-v LIST`, one file after the other, works.
+- Three odd inputs have a plain answer in the port: `%RSX` of an ID shorter than two characters is 00000000 (the C
+  prints what an earlier, longer ID has left behind), `%TBCSQ` skips a consequence the
+  record does not have, and a backslash at the very end of the format is dropped.
+- `-s` or `-S` with `--force-samples` when none of the names is in the header but one is up to its first space: the C
+  prints "." for that sample, the port no sample.
+- A failing write gives the C's message and status 255: "[query_vcf] Error: cannot write to ..." when it fails on the
+  way, "[main_vcfquery] Error: close failed .. ..." when all of it fits stdio's buffer and only the last flush fails.
+- `-i`/`-e` in all commands: GT="mis" takes a genotype with one missing allele too, the classes rr, ra, aa, aA, r and
+  a are known, && and || keep the samples the C keeps, numbers are compared as floats, a string that is not there
+  differs from every value, and a name that is both INFO and FORMAT is an error. TAG[n] of a FORMAT tag (sample n in
+  the C) is refused; it was read as the tag of all samples.
+
 ### bcftools consensus
 
 - Every option of consensus.c is ported (`-c`, `-a`, `-e`/`-i`, `-f`, `-H` in all its forms, `-I`, `--mark-del`,
   `--mark-ins`, `--mark-snv`, `-m` and `--mask-with`, `-M`, `-o`, `-p`, `--regions-overlap`, `-s`, `-S`, `-v`); none
-  is refused. `-i`/`-e` take filter.rs's expressions, the subset view and filter take, with its messages (an undefined
-  tag reads "No such tag in the header" where filter.c names itself and a line number).
+  is refused. `-i`/`-e` take filter.rs's expressions, the subset view and filter take, with its messages.
 - The FASTA is read a line at a time as bgzf_getline reads it (plain, gzip or BGZF, a file or `-`; with no `-f` and
   stdin not a terminal, stdin), and every line goes through consensus.c's own buffer, its flushes (60 bases a line, only
   up to the last frozen position until the sequence ends) and its frozen position, so the output, where it stops on an

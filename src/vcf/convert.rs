@@ -75,7 +75,7 @@ TSV conversion:\n       \
 \n";
 
 /// An io::Error as strerror words it (Rust adds " (os error N)").
-fn strerror(e: &std::io::Error) -> String {
+pub fn strerror(e: &std::io::Error) -> String {
     let s = e.to_string();
     match s.rfind(" (os error ") {
         Some(i) => s[..i].to_string(),
