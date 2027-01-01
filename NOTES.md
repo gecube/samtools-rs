@@ -257,6 +257,21 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   26.9, `-S -u` 7.9 / 10.1 / 6.1; the memory is 0.2.4's. The file takes 215 MB, samtools' 215, the level-1 BAM 146. Not
   compressed at all it takes 375 MB and `-S -u` 2.4 Gcycles less: on a whole genome that is hundreds of gigabytes of
   disk more than samtools needs, so LZ4 stays.
+- markdup's memory at a deep position ([samtools#2296](https://github.com/samtools/samtools/issues/2296), 40 million
+  reads at one place). All reads from the one being read back to the first that may still be marked wait in memory, in
+  samtools too. `SAMTOOLS_RS_MARKDUP_MEM=SIZE` (off by default; markdup.rs `Spill`) bounds their records, each counted
+  as 80 bytes and its data: past SIZE the oldest go to a temporary file (tmpfile.rs) until half of SIZE is left. The
+  oldest are also the first to be written, so the file is read in the order it was written. It starts over whenever
+  all of it has been read back, so it grows to the size of one deep stretch, and at most to that of a chromosome's reads
+  when SIZE is below what ordinary coverage holds. The decisions need little of a record: the keys, the links of a
+  chain and the score are in its node, and of the record itself its name, its flag and the tags ms, do, dt, SA and XA
+  (`kept_part`); without `-t` or `-d` not even those, if neither hash points at it. The flag and the tags it got while
+  it waited are put on it when it comes back (`take_back`). A record whose tags do not parse to the end stays in memory.
+  The nodes, 96 bytes each, and the hashes' keys are not bounded.
+  6 M reads (3 M pairs) with one end at one position, `-u -@ 4`, M4 Pro, medians of 3, MB / Gcycles: samtools 4523 /
+  17.5, 0.2.4 2820 / 16.9, now 2541 / 16.3, with 512M 678 / 24.4, 64M 539 / 26.0, 1 byte 522 / 26.2, and 529 MB of
+  file (C's LZ4 makes 518 of it). With `-t`: 4524 / 25.0, 4490 / 29.0, 4224 / 29.7, with 64M 1480 / 42.3. What makes
+  the run without a limit lighter is the node: one key of 40 bytes and 4-byte links instead of two and 16-byte ones.
 - merge's random ID suffixes use a port of POSIX `srand48`/`lrand48` seeded like samtools (`-s`, else the time).
 - cat and reheader copy BGZF blocks raw like samtools; the new header and the rest of the current block are
   recompressed as bam_hdr_write and bgzf_write + bgzf_flush do on a file opened "w" (out.rs `bgzf_blocks`):

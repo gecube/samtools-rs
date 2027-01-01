@@ -124,6 +124,11 @@ impl TmpFile {
     fn next_block(&mut self) -> io::Result<bool> {
         self.rat = 0;
         if self.rpos == self.wpos {
+            // all of the file has been read: it starts over, and its room on the disk is free
+            if self.wpos > 0 {
+                (self.rpos, self.wpos) = (0, 0);
+                self.file.set_len(0)?;
+            }
             self.rbuf.clear();
             std::mem::swap(&mut self.rbuf, &mut self.wbuf);
             return Ok(!self.rbuf.is_empty());
@@ -507,7 +512,16 @@ mod tests {
             }
         }
         assert!(!t.pop(&mut b).unwrap());
+        // read to its end, the file starts over
+        assert_eq!((t.wpos, t.rpos, t.file.metadata().unwrap().len()), (0, 0, 0));
+        t.push(&recs[500]).unwrap();
+        t.push(&recs[1]).unwrap();
         assert!(t.wpos > 0);
+        for i in [500, 1] {
+            assert!(t.pop(&mut b).unwrap() && b.data == recs[i].data && b.pos == recs[i].pos);
+        }
+        assert!(!t.pop(&mut b).unwrap());
+        assert_eq!((t.wpos, t.file.metadata().unwrap().len()), (0, 0));
     }
 
     #[test]

@@ -1,11 +1,15 @@
 //! samtools markdup (bam_markdup.c). The read buffer keeps klist's node pool (freed nodes reused last-in first-out),
 //! so a duplicate chain that points at a read already written behaves as the C code's pointers do.
+//!
+//! samtools holds every record from the one being read back to the first that may still be marked, however many start
+//! at one position. SAMTOOLS_RS_MARKDUP_MEM=SIZE (this port only) bounds the bytes of those records: past it the oldest
+//! wait in a temporary file (Spill) and come back, in the same order, to be written.
 
 use std::collections::HashMap;
 use std::io::Write;
 
 use crate::alnout::{AlnOut, OutOpts, global_longs, parse_out_fmt};
-use crate::bam::{Header, Record, aux2i};
+use crate::bam::{Header, Record, aux2i, skip_aux};
 use crate::getopt::{HasArg::*, getopt_long, lo};
 use crate::posixre::Re;
 use crate::samin::AlnIn;
@@ -111,42 +115,106 @@ fn hkey(k: &Key) -> HKey {
     }
 }
 
-#[derive(Clone, Default)]
+/// A node's number, or none, in 4 bytes: at a deep position millions of nodes wait.
+#[derive(Clone, Copy)]
+struct Link(u32);
+
+impl Link {
+    const NONE: Link = Link(u32::MAX);
+    fn to(n: usize) -> Link {
+        Link(n as u32)
+    }
+    fn get(self) -> Option<usize> {
+        (self.0 != u32::MAX).then_some(self.0 as usize)
+    }
+}
+
+impl Default for Link {
+    fn default() -> Link {
+        Link::NONE
+    }
+}
+
+/// A node's record. Of one put aside in a file (Spill) only what may still be asked for is here, or nothing.
+struct Held(Option<Box<Record>>);
+
+impl Default for Held {
+    fn default() -> Held {
+        Held(Some(Box::default()))
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Record;
+    #[inline]
+    fn deref(&self) -> &Record {
+        self.0.as_deref().expect("a record nobody asks for")
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Record {
+        self.0.get_or_insert_default()
+    }
+}
+
+#[derive(Default)]
 struct Entry {
-    pair_key: Key,
-    single_key: Key,
-    b: Record,
-    duplicate: Option<usize>,
-    original: Option<usize>,
+    /// The pair's key; the read's own when it has no mate. Every read has this_ref.
+    key: Key,
+    /// With `key` and `pos`, the key of the read by itself.
+    own_orientation: i8,
+    /// The entries of the hashes that go when the read does: those its keys made.
+    in_pair_hash: bool,
+    in_single_hash: bool,
+    dup_checked: bool,
+    b: Held,
+    duplicate: Link,
+    original: Link,
+    /// The next node of the list, or of the free ones.
+    next: Link,
     dc: i32,
     pos: i64,
-    dup_checked: bool,
-    read_group: usize,
+    read_group: u32,
+    /// The record is in the file, and its score here.
+    aside: bool,
+    /// Its bytes as Spill counts them.
+    size: u32,
+    score: i64,
+}
+
+impl Entry {
+    fn own_key(&self) -> Key {
+        Key { single: 1, this_coord: self.pos, orientation: self.own_orientation, other_coord: 0, other_ref: 0, leftmost: 0, ..self.key }
+    }
 }
 
 /// klist with kmempool: node indices, freed nodes reused LIFO; a node's data stays as it was until reused.
 struct KList {
     nodes: Vec<Entry>,
-    next: Vec<Option<usize>>,
-    free: Vec<usize>,
+    free: Link,
     head: usize,
     tail: usize,
 }
 
 impl KList {
     fn new() -> KList {
-        let mut k = KList { nodes: Vec::new(), next: Vec::new(), free: Vec::new(), head: 0, tail: 0 };
+        let mut k = KList { nodes: Vec::new(), free: Link::NONE, head: 0, tail: 0 };
         let h = k.alloc();
         k.head = h;
         k.tail = h;
         k
     }
     fn alloc(&mut self) -> usize {
-        match self.free.pop() {
-            Some(i) => i,
+        match self.free.get() {
+            Some(i) => {
+                self.free = self.nodes[i].next;
+                i
+            }
             None => {
+                assert!(self.nodes.len() < u32::MAX as usize);
                 self.nodes.push(Entry::default());
-                self.next.push(None);
                 self.nodes.len() - 1
             }
         }
@@ -154,19 +222,18 @@ impl KList {
     /// kl_pushp: the old tail's slot, a new sentinel behind it.
     fn pushp(&mut self) -> usize {
         let p = self.alloc();
-        self.next[p] = None;
+        self.nodes[p].next = Link::NONE;
         let q = self.tail;
-        self.next[q] = Some(p);
+        self.nodes[q].next = Link::to(p);
         self.tail = p;
         q
     }
     fn shift(&mut self) {
-        if self.next[self.head].is_none() {
-            return;
-        }
         let p = self.head;
-        self.head = self.next[p].unwrap();
-        self.free.push(p);
+        let Some(n) = self.nodes[p].next.get() else { return };
+        self.head = n;
+        self.nodes[p].next = self.free;
+        self.free = Link::to(p);
     }
 }
 
@@ -220,6 +287,7 @@ struct Param {
     move_umi: bool,
     umi_sep: u8,
     prefix: String,
+    mem: Option<usize>,
 }
 
 fn do_hash(key: &[u8]) -> u32 {
@@ -624,9 +692,64 @@ struct Check {
     len: i32,
 }
 
+/// The records put aside (SAMTOOLS_RS_MARKDUP_MEM): always the oldest of the list, which are also the first to be
+/// written, so that the file is read in the order it is written.
+struct Spill {
+    limit: usize,
+    /// The bytes of the records in memory, each counted as sort's bam_mem counts it: 80 and its data.
+    held: usize,
+    /// The oldest node not put aside or passed over yet.
+    next: usize,
+    file: Option<TmpFile>,
+    /// Where a record is read back to; while it is written, what its node held.
+    back: Held,
+}
+
+/// SAMTOOLS_RS_MARKDUP_MEM's value: a number of bytes, or of K, M or G.
+fn mem_size(v: &std::ffi::OsStr) -> Option<usize> {
+    let v = v.to_str()?;
+    let digits = v.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let shift = match &v[digits.len()..] {
+        "" => 0,
+        "k" | "K" => 10,
+        "m" | "M" => 20,
+        "g" | "G" => 30,
+        _ => return None,
+    };
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok()?.checked_mul(1 << shift).filter(|&n| n > 0)
+}
+
+/// What may still be asked for of a record put aside: its fields, its name, its tags ms, do and dt, and whether SA and
+/// XA are there. None for a record whose tags do not parse to the end: it stays in memory.
+fn kept_part(b: &Record) -> Option<Record> {
+    let (d, end) = (&b.data, b.data.len());
+    let mut data = Vec::with_capacity(b.l_qname as usize + 8);
+    data.extend_from_slice(&d[..b.l_qname as usize]);
+    let mut s = b.aux_off();
+    while s < end {
+        if end - s < 4 {
+            return None;
+        }
+        let next = skip_aux(d, s + 2, end)?;
+        if matches!(d[s + 2], b'Z' | b'H') && d[next - 1] != 0 {
+            return None;
+        }
+        match &d[s..s + 2] {
+            b"ms" | b"do" | b"dt" => data.extend_from_slice(&d[s..next]),
+            b"SA" | b"XA" => data.extend_from_slice(&[d[s], d[s + 1], b'A', b'1']),
+            _ => {}
+        }
+        s = next;
+    }
+    Some(Record { n_cigar: 0, l_qseq: 0, data, ..*b })
+}
+
 struct State<'a> {
     p: &'a Param,
-    kl: KList,
+    kl: std::mem::ManuallyDrop<KList>,
     pair_hash: KeyMap<usize>,
     single_hash: KeyMap<usize>,
     dup_hash: HashMap<Vec<u8>, DupMap>,
@@ -636,6 +759,81 @@ struct State<'a> {
 }
 
 impl State<'_> {
+    fn score(&self, node: usize) -> i64 {
+        let e = &self.kl.nodes[node];
+        if e.aside { e.score } else { calc_score(&e.b) }
+    }
+
+    /// The oldest records go to the file until half of the limit is left in memory. `until`, the node to read into
+    /// next, does not.
+    fn put_aside(&mut self, sp: &mut Spill, until: usize) -> Result<(), ()> {
+        while sp.held > sp.limit / 2 && sp.next != until {
+            let n = sp.next;
+            let e = &self.kl.nodes[n];
+            sp.next = e.next.get().unwrap();
+            // Without chains a read is asked for again only when a later one meets it in a hash.
+            let asked = self.p.check_chain
+                || self.pair_hash.get(&hkey(&e.key)) == Some(&n)
+                || self.single_hash.get(&hkey(&e.own_key())) == Some(&n);
+            let kept = if asked { kept_part(&e.b) } else { None };
+            if asked && kept.is_none() {
+                continue;
+            }
+            if sp.file.is_none() {
+                sp.file = Some(open_tmp(self.p)?);
+            }
+            if let Err(err) = sp.file.as_mut().unwrap().push(&e.b) {
+                eprintln!("samtools markdup: error, writing the waiting reads to a temporary file failed: {err}.\n");
+                return Err(());
+            }
+            let e = &mut self.kl.nodes[n];
+            e.score = calc_score(&e.b);
+            e.b = Held(kept.map(Box::new));
+            e.aside = true;
+            sp.held -= e.size as usize;
+        }
+        Ok(())
+    }
+
+    /// Before node `n`, the oldest, is written: a record put aside comes back, with the flag and the tags it has been
+    /// given since.
+    fn take_back(&mut self, spill: &mut Option<Spill>, n: usize) -> Result<(), ()> {
+        let e = &mut self.kl.nodes[n];
+        let Some(sp) = spill.as_mut().filter(|_| e.aside) else { return Ok(()) };
+        let b = &mut sp.back;
+        if !matches!(sp.file.as_mut().unwrap().pop(b), Ok(true)) {
+            eprintln!("samtools markdup: error, failed to read tmp file.\n");
+            return Err(());
+        }
+        if let Some(kept) = &e.b.0 {
+            b.flag = kept.flag;
+            // in the order they were added
+            let mut tags = [*b"do", *b"dt"].map(|t| (kept.aux_find(t), t));
+            tags.sort_unstable();
+            for (at, tag) in tags {
+                if let Some(v) = at.filter(|&s| kept.data[s] == b'Z').and_then(|s| kept.aux_z(s)) {
+                    let _ = b.aux_update_str(tag, v);
+                }
+            }
+        }
+        std::mem::swap(&mut e.b, b);
+        Ok(())
+    }
+
+    /// After node `n`, the oldest, is written.
+    fn let_go(&mut self, spill: &mut Option<Spill>, n: usize) {
+        let Some(sp) = spill else { return };
+        let e = &mut self.kl.nodes[n];
+        if e.aside {
+            std::mem::swap(&mut e.b, &mut sp.back);
+        } else {
+            sp.held -= e.size as usize;
+        }
+        if sp.next == n {
+            sp.next = e.next.get().unwrap();
+        }
+    }
+
     fn mark_duplicates(&mut self, ori: usize, dup_node: usize, read_group: usize, optical_is_pair: bool) -> Result<(), ()> {
         let p = self.p;
         let mut dup_type = 0u8;
@@ -704,7 +902,7 @@ impl State<'_> {
         let p = self.p;
         let mut ret = 0;
         let ori_name = self.kl.nodes[ori].b.qname().to_vec();
-        let mut cur = self.kl.nodes[ori].duplicate;
+        let mut cur = self.kl.nodes[ori].duplicate.get();
         let (mut t_beg, mut t_end, mut x, mut y) = (0usize, 0usize, 0i64, 0i64);
         let mut coord_fail = 0;
         if p.opt_dist != 0 {
@@ -773,7 +971,7 @@ impl State<'_> {
                     }
                     c.opt = true;
                 }
-                c.score = calc_score(&self.kl.nodes[cn].b);
+                c.score = self.score(cn);
                 if current_paired {
                     c.mate_score = get_mate_score(&self.kl.nodes[cn].b);
                     if c.mate_score == -1 {
@@ -783,7 +981,7 @@ impl State<'_> {
                     }
                 }
             }
-            cur = self.kl.nodes[cn].duplicate;
+            cur = self.kl.nodes[cn].duplicate.get();
             list.push(c);
         }
         if ret == 0 && coord_fail != 0 {
@@ -905,10 +1103,10 @@ impl State<'_> {
 
     fn find_duplicate_chains(&mut self, node: usize, list: &mut Vec<Check>) -> Result<(), ()> {
         let mut n = node;
-        while let Some(o) = self.kl.nodes[n].original {
+        while let Some(o) = self.kl.nodes[n].original.get() {
             n = o;
         }
-        let rg = self.kl.nodes[n].read_group;
+        let rg = self.kl.nodes[n].read_group as usize;
         let r = self.check_chain_against_original(n, list, rg);
         if r != 0 {
             if r < 0 {
@@ -924,7 +1122,7 @@ impl State<'_> {
 
     fn test_for_duplication(&mut self, node: usize) -> Result<(), ()> {
         let p = self.p;
-        let rg = self.kl.nodes[node].read_group;
+        let rg = self.kl.nodes[node].read_group as usize;
         if has_mate(&self.kl.nodes[node].b) {
             let mut w = self.warn_bc;
             let pair_key = match make_pair_key(p, &self.kl.nodes[node].b, rg as i32, &mut w) {
@@ -938,19 +1136,22 @@ impl State<'_> {
             let single_key = make_single_key(p, &self.kl.nodes[node].b, rg as i32, &mut w);
             self.warn_bc = w;
             self.stats[rg].pair += 1;
-            self.kl.nodes[node].pos = single_key.this_coord;
+            let e = &mut self.kl.nodes[node];
+            e.pos = single_key.this_coord;
+            e.key = pair_key;
+            e.own_orientation = single_key.orientation;
             let sk = hkey(&single_key);
             match self.single_hash.get(&sk).copied() {
                 None => {
                     self.single_hash.insert(sk, node);
-                    self.kl.nodes[node].single_key = single_key;
+                    self.kl.nodes[node].in_single_hash = true;
                 }
                 Some(bp) => {
                     if !has_mate(&self.kl.nodes[bp].b) {
                         let dup = bp;
                         if p.check_chain {
-                            self.kl.nodes[node].duplicate = Some(bp);
-                            self.kl.nodes[bp].original = Some(node);
+                            self.kl.nodes[node].duplicate = Link::to(bp);
+                            self.kl.nodes[bp].original = Link::to(node);
                         }
                         self.single_hash.insert(hkey(&single_key), node);
                         self.kl.nodes[node].dc += 1;
@@ -963,7 +1164,7 @@ impl State<'_> {
             match self.pair_hash.get(&pk).copied() {
                 None => {
                     self.pair_hash.insert(pk, node);
-                    self.kl.nodes[node].pair_key = pair_key;
+                    self.kl.nodes[node].in_pair_hash = true;
                 }
                 Some(bp) => {
                     let (old_score, new_score);
@@ -982,13 +1183,13 @@ impl State<'_> {
                             eprintln!("samtools markdup: error, no ms score tag. Please run samtools fixmate on file first.\n");
                             return Err(());
                         }
-                        old_score = calc_score(ob) + m;
+                        old_score = self.score(bp) + m;
                         let m = get_mate_score(nb);
                         if m == -1 {
                             eprintln!("samtools markdup: error, no ms score tag. Please run samtools fixmate on file first.\n");
                             return Err(());
                         }
-                        new_score = calc_score(nb) + m;
+                        new_score = self.score(node) + m;
                     }
                     let mut tie_add = 0i64;
                     if new_score == old_score {
@@ -1001,33 +1202,33 @@ impl State<'_> {
                         let bdc = self.kl.nodes[bp].dc;
                         self.kl.nodes[node].dc += bdc;
                         if p.check_chain {
-                            match self.kl.nodes[node].duplicate {
+                            match self.kl.nodes[node].duplicate.get() {
                                 Some(mut c) => {
-                                    while let Some(d) = self.kl.nodes[c].duplicate {
+                                    while let Some(d) = self.kl.nodes[c].duplicate.get() {
                                         c = d;
                                     }
-                                    self.kl.nodes[c].duplicate = Some(bp);
+                                    self.kl.nodes[c].duplicate = Link::to(bp);
                                 }
-                                None => self.kl.nodes[node].duplicate = Some(bp),
+                                None => self.kl.nodes[node].duplicate = Link::to(bp),
                             }
-                            self.kl.nodes[bp].original = Some(node);
+                            self.kl.nodes[bp].original = Link::to(node);
                         }
                         self.pair_hash.insert(hkey(&pair_key), node);
                         orig = node;
                     } else {
                         if p.check_chain {
-                            if let Some(bd) = self.kl.nodes[bp].duplicate {
-                                if let Some(nd) = self.kl.nodes[node].duplicate {
+                            if let Some(bd) = self.kl.nodes[bp].duplicate.get() {
+                                if let Some(nd) = self.kl.nodes[node].duplicate.get() {
                                     let mut c = bd;
-                                    while let Some(d) = self.kl.nodes[c].duplicate {
+                                    while let Some(d) = self.kl.nodes[c].duplicate.get() {
                                         c = d;
                                     }
-                                    self.kl.nodes[c].duplicate = Some(nd);
+                                    self.kl.nodes[c].duplicate = Link::to(nd);
                                 }
-                                self.kl.nodes[node].duplicate = Some(bd);
+                                self.kl.nodes[node].duplicate = Link::to(bd);
                             }
-                            self.kl.nodes[bp].duplicate = Some(node);
-                            self.kl.nodes[node].original = Some(bp);
+                            self.kl.nodes[bp].duplicate = Link::to(node);
+                            self.kl.nodes[node].original = Link::to(bp);
                         }
                         dup = node;
                         self.kl.nodes[bp].dc += 1;
@@ -1042,45 +1243,48 @@ impl State<'_> {
             let single_key = make_single_key(p, &self.kl.nodes[node].b, rg as i32, &mut w);
             self.warn_bc = w;
             self.stats[rg].single += 1;
-            self.kl.nodes[node].pos = single_key.this_coord;
+            let e = &mut self.kl.nodes[node];
+            e.pos = single_key.this_coord;
+            e.key = single_key;
+            e.own_orientation = single_key.orientation;
             let sk = hkey(&single_key);
             match self.single_hash.get(&sk).copied() {
                 None => {
                     self.single_hash.insert(sk, node);
-                    self.kl.nodes[node].single_key = single_key;
+                    self.kl.nodes[node].in_single_hash = true;
                 }
                 Some(bp) => {
                     if has_mate(&self.kl.nodes[bp].b) {
                         if p.check_chain {
-                            if let Some(bd) = self.kl.nodes[bp].duplicate {
-                                self.kl.nodes[node].duplicate = Some(bd);
+                            if let Some(bd) = self.kl.nodes[bp].duplicate.get() {
+                                self.kl.nodes[node].duplicate = Link::to(bd);
                             }
-                            self.kl.nodes[bp].duplicate = Some(node);
-                            self.kl.nodes[node].original = Some(bp);
+                            self.kl.nodes[bp].duplicate = Link::to(node);
+                            self.kl.nodes[node].original = Link::to(bp);
                         }
                         self.kl.nodes[bp].dc += 1;
                         self.mark_duplicates(bp, node, rg, false)?;
                     } else {
-                        let old_score = calc_score(&self.kl.nodes[bp].b);
-                        let new_score = calc_score(&self.kl.nodes[node].b);
+                        let old_score = self.score(bp);
+                        let new_score = self.score(node);
                         let (dup, orig);
                         if new_score > old_score {
                             dup = bp;
                             let bdc = self.kl.nodes[bp].dc;
                             self.kl.nodes[node].dc += bdc;
                             if p.check_chain {
-                                self.kl.nodes[node].duplicate = Some(bp);
-                                self.kl.nodes[bp].original = Some(node);
+                                self.kl.nodes[node].duplicate = Link::to(bp);
+                                self.kl.nodes[bp].original = Link::to(node);
                             }
                             self.single_hash.insert(hkey(&single_key), node);
                             orig = node;
                         } else {
                             if p.check_chain {
-                                if let Some(bd) = self.kl.nodes[bp].duplicate {
-                                    self.kl.nodes[node].duplicate = Some(bd);
+                                if let Some(bd) = self.kl.nodes[bp].duplicate.get() {
+                                    self.kl.nodes[node].duplicate = Link::to(bd);
                                 }
-                                self.kl.nodes[bp].duplicate = Some(node);
-                                self.kl.nodes[node].original = Some(bp);
+                                self.kl.nodes[bp].duplicate = Link::to(node);
+                                self.kl.nodes[node].original = Link::to(bp);
                             }
                             self.kl.nodes[bp].dc += 1;
                             dup = node;
@@ -1153,11 +1357,23 @@ pub fn libc_qsort<T>(list: &mut [T], cmp: &dyn Fn(&T, &T) -> i32) {
     }
 }
 
+fn open_tmp(p: &Param) -> Result<TmpFile, ()> {
+    TmpFile::create(&p.prefix).map_err(|e| {
+        eprintln!("{e}");
+        eprintln!("samtools markdup: error, unable to open tmp file {}.\n", p.prefix);
+    })
+}
+
 fn usage() -> i32 {
     crate::usage::print(&crate::usage::markdup(), false, 1)
 }
 
 pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
+    markdup_with(args, std::env::var_os("SAMTOOLS_RS_MARKDUP_MEM"))
+}
+
+/// markdup with `mem` as SAMTOOLS_RS_MARKDUP_MEM.
+fn markdup_with(args: &[Vec<u8>], mem: Option<std::ffi::OsString>) -> i32 {
     let mut longs = global_longs(b'@' as i32, b'O' as i32);
     longs.extend(crate::alnout::AlsoOpts::longs());
     longs.extend([
@@ -1210,6 +1426,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
         move_umi: false,
         umi_sep: b':',
         prefix: String::new(),
+        mem: None,
     };
     let mut tmpprefix = String::new();
     let mut uncompressed = false;
@@ -1362,6 +1579,13 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
                 eprintln!("samtools markdup: error, barcode regex fail");
                 return 1;
             }
+        }
+    }
+    if let Some(v) = mem {
+        param.mem = mem_size(&v);
+        if param.mem.is_none() {
+            eprintln!("samtools markdup: error, SAMTOOLS_RS_MARKDUP_MEM={} is not a size (bytes, or a number and K, M or G).\n", v.to_string_lossy());
+            return 1;
         }
     }
     let fn_in = s(&p.operands[0]);
@@ -1676,7 +1900,8 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
     let p: &Param = param;
     let mut st = State {
         p,
-        kl: KList::new(),
+        // Not dropped: the process is about to end, and a deep position leaves millions of nodes to free one by one.
+        kl: std::mem::ManuallyDrop::new(KList::new()),
         pair_hash: KeyMap::default(),
         single_hash: KeyMap::default(),
         dup_hash: HashMap::new(),
@@ -1687,15 +1912,12 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
     let mut in_read = st.kl.pushp();
     let mut tmp: Option<TmpFile> = None;
     if p.supp {
-        match TmpFile::create(&p.prefix) {
+        match open_tmp(p) {
             Ok(t) => tmp = Some(t),
-            Err(e) => {
-                eprintln!("{e}");
-                eprintln!("samtools markdup: error, unable to open tmp file {}.\n", p.prefix);
-                return 1;
-            }
+            Err(()) => return 1,
         }
     }
+    let mut spill = p.mem.map(|limit| Spill { limit, held: 0, next: in_read, file: None, back: Held::default() });
     let pchain = p.check_chain;
     let mut prev_tid: i32 = 0;
     let mut prev_coord: i64 = 0;
@@ -1703,7 +1925,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
     let mut exclude: u16 = 0;
     let write_rec = |st: &mut State, node: usize, tmp: &mut Option<TmpFile>, out: &mut AlnOut, q: &mut crate::alnout::RecQueue, also: &mut Option<crate::alnout::AlsoOut>, h: &Header| -> Result<(), ()> {
         let p = st.p;
-        let rg = st.kl.nodes[node].read_group;
+        let rg = st.kl.nodes[node].read_group as usize;
         if p.dc && st.kl.nodes[node].b.flag & FDUP == 0 {
             let dc = st.kl.nodes[node].dc as i64;
             let _ = st.kl.nodes[node].b.aux_update_int(*b"dc", dc);
@@ -1721,7 +1943,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         Ok(())
     };
     let st_chain = |st: &mut State, node: usize, list: &mut Vec<Check>| -> Result<(), ()> {
-        if pchain && !st.kl.nodes[node].dup_checked && (st.kl.nodes[node].original.is_some() || st.kl.nodes[node].duplicate.is_some()) {
+        if pchain && !st.kl.nodes[node].dup_checked && (st.kl.nodes[node].original.get().is_some() || st.kl.nodes[node].duplicate.get().is_some()) {
             if st.find_duplicate_chains(node, list).is_err() {
                 eprintln!("samtools markdup: error, duplicate checking failed.\n");
                 return Err(());
@@ -1749,10 +1971,11 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         {
             let e = &mut st.kl.nodes[in_read];
             e.pos = pos;
-            e.pair_key.single = 1;
-            e.single_key.single = 0;
-            e.duplicate = None;
-            e.original = None;
+            e.key = Key { this_ref: tid + 1, ..Key::default() };
+            e.in_pair_hash = false;
+            e.in_single_hash = false;
+            e.duplicate = Link::NONE;
+            e.original = Link::NONE;
             e.dup_checked = false;
             e.read_group = 0;
             e.dc = 1;
@@ -1762,9 +1985,14 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
             && let Some(rg) = st.kl.nodes[in_read].b.aux_z(s)
             && let Some(&g) = rg_ids.get(rg)
         {
-            st.kl.nodes[in_read].read_group = g;
+            st.kl.nodes[in_read].read_group = g as u32;
         }
-        let rg = st.kl.nodes[in_read].read_group;
+        if let Some(sp) = &mut spill {
+            let e = &mut st.kl.nodes[in_read];
+            e.size = 80 + e.b.data.len() as u32;
+            sp.held += e.size as usize;
+        }
+        let rg = st.kl.nodes[in_read].read_group as usize;
         st.stats[rg].reading += 1;
         if p.clear && st.kl.nodes[in_read].b.flag & FDUP != 0 {
             let b = &mut st.kl.nodes[in_read].b;
@@ -1792,27 +2020,35 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
                 break;
             }
             let e = &st.kl.nodes[rq];
-            if e.pos + p.max_length as i64 > prev_coord && e.b.tid == prev_tid && (prev_tid != -1 || prev_coord != -1) {
+            if e.pos + p.max_length as i64 > prev_coord && e.key.this_ref == prev_tid + 1 && (prev_tid != -1 || prev_coord != -1) {
                 break;
             }
-            if st_chain(&mut st, rq, &mut dup_list).is_err() {
+            if st_chain(&mut st, rq, &mut dup_list).is_err() || st.take_back(&mut spill, rq).is_err() {
                 return 1;
             }
             if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, also, &h).is_err() {
                 return 1;
             }
-            if st.kl.nodes[rq].pair_key.single == 0 {
-                let k = hkey(&st.kl.nodes[rq].pair_key);
-                st.pair_hash.remove(&k);
+            st.let_go(&mut spill, rq);
+            let e = &st.kl.nodes[rq];
+            if e.in_pair_hash {
+                st.pair_hash.remove(&hkey(&e.key));
             }
-            if st.kl.nodes[rq].single_key.single == 1 {
-                let k = hkey(&st.kl.nodes[rq].single_key);
-                st.single_hash.remove(&k);
+            if e.in_single_hash {
+                st.single_hash.remove(&hkey(&e.own_key()));
             }
             st.kl.shift();
         }
         in_read = st.kl.pushp();
-        crate::alnout::RecQueue::renew(&mut st.kl.nodes[in_read].b);
+        let e = &mut st.kl.nodes[in_read];
+        e.aside = false;
+        crate::alnout::RecQueue::renew(&mut e.b);
+        if let Some(sp) = &mut spill
+            && sp.held > sp.limit
+            && st.put_aside(sp, in_read).is_err()
+        {
+            return 1;
+        }
     }
     // write_out_end_of_list: the last slot is a fresh, empty record.
     loop {
@@ -1820,13 +2056,14 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         if rq == st.kl.tail {
             break;
         }
-        if !st.kl.nodes[rq].b.data.is_empty() {
-            if st_chain(&mut st, rq, &mut dup_list).is_err() {
+        if st.kl.nodes[rq].aside || !st.kl.nodes[rq].b.data.is_empty() {
+            if st_chain(&mut st, rq, &mut dup_list).is_err() || st.take_back(&mut spill, rq).is_err() {
                 return 1;
             }
             if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, also, &h).is_err() {
                 return 1;
             }
+            st.let_go(&mut spill, rq);
         }
         st.kl.shift();
     }
@@ -1962,7 +2199,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
 mod tests {
     use super::*;
 
-    fn run(dir: &std::path::Path, args: &[&str], sam: &str) -> String {
+    fn run(dir: &std::path::Path, args: &[&str], sam: &str, mem: Option<&str>) -> String {
         let (i, o) = (dir.join("i.sam"), dir.join("o.sam"));
         std::fs::write(&i, sam).unwrap();
         let t = dir.join("t");
@@ -1972,7 +2209,7 @@ mod tests {
             .chain(&[i.to_str().unwrap(), o.to_str().unwrap()])
             .map(|s| s.as_bytes().to_vec())
             .collect();
-        assert_eq!(markdup_main(&a), 0, "{args:?}");
+        assert_eq!(markdup_with(&a, mem.map(|m| m.into())), 0, "{args:?} {mem:?}");
         std::fs::read_to_string(&o).unwrap()
     }
 
@@ -2004,11 +2241,139 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("samtools-rs-markdup-s-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let out = run(&dir, &["-S", "-t", "-d", "100"], &all(0, "", ""));
+        let out = run(&dir, &["-S", "-t", "-d", "100"], &all(0, "", ""), None);
         let left = std::fs::read_dir(&dir).unwrap().count();
         std::fs::remove_dir_all(&dir).unwrap();
         let do_ = "\tdo:Z:M:1:F:1:1:100:100";
         assert_eq!(out, all(1024, &format!("{do_}\tdt:Z:SQ"), &format!("{do_}\tdt:Z:LB")));
         assert_eq!(left, 2);
+    }
+
+    /// Reads at a few positions: pairs in all orientations, clipped or not, single ones, mates unmapped or elsewhere,
+    /// secondary and supplementary ones, QC failures, read groups, barcodes, marks and tags of an earlier run.
+    fn deep() -> String {
+        let mut x = 88172645463325252u64;
+        let mut pick = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let mut rows: Vec<(u64, u64, String)> = Vec::new();
+        for i in 0..700 {
+            let lane = 1 + pick(2);
+            let name = format!("M:1:F:{lane}:{}:{}:{}:{}", 1101 + pick(2), 1000 + pick(4) * 60, 2000 + pick(5) * 70, ["ACG", "TTT"][pick(2) as usize]);
+            let name = if pick(12) == 0 { format!("r{i}") } else { name };
+            let at = [1000, 1000, 1000, 1060, 1300][pick(5) as usize];
+            let tags = ["\tRG:Z:g1\tBC:Z:AC", "\tRG:Z:g2\tBC:Z:AC", "\tBC:Z:GT", "\tRG:Z:none\tBC:i:4"][pick(4) as usize];
+            let old = ["", "", "", "\tdt:Z:SQ", "\tdo:Z:old\tdt:Z:LB", "\tdt:Z:LB\tdo:Z:longer:than:most:names:are:1", "\tdc:i:70000"][pick(7) as usize];
+            let add = if old.is_empty() { 0 } else { 1024 } + if pick(25) == 0 { 512 } else { 0 };
+            let mut end = |clip: u64| (["30M", "6S24M", "24M6S"][clip as usize], ["#", ":", "F"].map(|q| q.repeat(pick(11) as usize)).concat());
+            let (kind, c1, c2) = (i % 10, i / 10 % 3, i / 30 % 3);
+            let ((cig1, mut q1), (cig2, mut q2)) = (end(c1), end(c2));
+            for q in [&mut q1, &mut q2] {
+                while q.len() < 30 {
+                    q.push('5');
+                }
+            }
+            let score = |q: &str| q.bytes().filter(|&c| c >= 48).map(|c| c as u64 - 33).sum::<u64>();
+            let seq = "ACGTTGCAAC".repeat(3);
+            let start = |c: u64, p: u64| if c == 1 { p + 6 } else { p };
+            let p1 = start(c1, at);
+            match kind {
+                0 => rows.push((1, p1, format!("{name}\t{}\tc\t{p1}\t60\t{cig1}\t*\t0\t0\t{seq}\t{q1}{tags}{old}", [0, 16][pick(2) as usize] + add))),
+                1 => {
+                    rows.push((1, p1, format!("{name}\t{}\tc\t{p1}\t60\t{cig1}\t=\t{p1}\t0\t{seq}\t{q1}{tags}{old}", 73 + add)));
+                    rows.push((1, p1, format!("{name}\t133\tc\t{p1}\t0\t*\t=\t{p1}\t0\t{seq}\t{q2}{tags}")));
+                }
+                _ => {
+                    let (r1, r2) = [(0, 16), (0, 16), (16, 0), (0, 0), (16, 16)][pick(5) as usize];
+                    let (first, second) = if pick(3) == 0 { (128, 64) } else { (64, 128) };
+                    let (c, t2) = if kind == 2 { ("d", 2) } else { ("c", 1) };
+                    let p2 = start(c2, at + [0, 40, 40, 200][pick(4) as usize]);
+                    let (m1, m2) = if t2 == 1 { ("=", "=") } else { ("d", "c") };
+                    let more = ["", "", "", "\tSA:Z:c,1100,+,15M15S,60,0;", "\tXA:Z:d,+500,30M,1;"][pick(5) as usize];
+                    rows.push((1, p1, format!("{name}\t{}\tc\t{p1}\t60\t{cig1}\t{m1}\t{p2}\t0\t{seq}\t{q1}{tags}\tMC:Z:{cig2}{old}\tms:i:{}{more}", 1 + r1 + r2 * 2 + first + add, score(&q2))));
+                    rows.push((t2, p2, format!("{name}\t{}\t{c}\t{p2}\t60\t{cig2}\t{m2}\t{p1}\t0\t{seq}\t{q2}{tags}{old}\tMC:Z:{cig1}\tms:i:{}", 1 + r2 + r1 * 2 + second + add, score(&q1))));
+                    if more.len() > 30 {
+                        let p = at + 100;
+                        rows.push((1, p, format!("{name}\t{}\tc\t{p}\t60\t15S15M\t{m1}\t{p2}\t0\t{seq}\t{q1}{tags}\tMC:Z:{cig2}", 1 + first + [2048, 256][pick(2) as usize])));
+                    }
+                }
+            }
+        }
+        rows.sort_by_key(|r| (r.0, r.1));
+        let mut s = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:9000\n@SQ\tSN:d\tLN:9000\n@RG\tID:g1\tSM:a\n@RG\tID:g2\tSM:a\n".to_string();
+        for r in rows {
+            s += &r.2;
+            s.push('\n');
+        }
+        s + "u\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n"
+    }
+
+    /// SAMTOOLS_RS_MARKDUP_MEM changes nothing in what is written, whatever is asked for: the FNV-1a sums are of samtools
+    /// 1.25's output followed by its statistics without their first line, the command.
+    #[test]
+    fn a_limit_changes_no_output() {
+        let dir = std::env::temp_dir().join(format!("samtools-rs-markdup-mem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sam = deep();
+        let st = dir.join("st");
+        for (args, sum) in SUMS {
+            let args: Vec<&str> = args.split_ascii_whitespace().chain(["-f", st.to_str().unwrap()]).collect();
+            for mem in [None, Some("1"), Some("2000"), Some("60K")] {
+                let out = run(&dir, &args, &sam, mem) + std::fs::read_to_string(&st).unwrap().split_once('\n').unwrap().1;
+                let fnv = out.bytes().fold(14695981039346656037u64, |h, b| (h ^ b as u64).wrapping_mul(1099511628211));
+                assert_eq!(fnv, sum, "{args:?} {mem:?}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const SUMS: [(&str, u64); 14] = [
+        ("", 0xf4d241db634dc7f3),
+        ("-r", 0xd40d19e4b37e34b9),
+        ("-l 10 -t -d 70", 0x6a788656c502bd67),
+        ("-S -t -d 100", 0x10759b4aea340d25),
+        ("-d 2500 -S -r", 0x76ca049aba353cdb),
+        ("-t --mode s", 0x2ea9d6ba04f5d6c7),
+        ("--use-read-groups -d 70", 0xbb8575280750f257),
+        ("--barcode-tag BC -t", 0xfa9afb6fc1230a07),
+        ("--barcode-name -d 100 --move-umi-to-tag -t -S", 0xe507d3aa001987f5),
+        ("--barcode-rgx :([ACGT]+)$ --duplicate-count", 0xe9cb46fc4f2d01f3),
+        ("-c -t -d 70", 0xfb794de6ad8ea73e),
+        ("--no-multi-dup -t -d 70 -S", 0x9467fbaef532477b),
+        ("--include-fails -t", 0x4d6df835bb27d7ed),
+        ("-d 7 -t --duplicate-count --read-coords ^(.*[:r])([0-9]*)([0-9])", 0xd1a44a2d4853b4d4),
+    ];
+
+    /// Past the limit, and only then, there is a temporary file: without a folder for it the run fails.
+    #[test]
+    fn a_limit_is_kept() {
+        let dir = std::env::temp_dir().join(format!("samtools-rs-markdup-no-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (i, o) = (dir.join("i.sam"), dir.join("o.sam"));
+        std::fs::write(&i, deep()).unwrap();
+        let t = dir.join("none").join("t");
+        let a: Vec<Vec<u8>> = ["markdup", "-T", t.to_str().unwrap(), i.to_str().unwrap(), o.to_str().unwrap()].map(|s| s.as_bytes().to_vec()).to_vec();
+        for (mem, status) in [(None, 0), (Some("1G"), 0), (Some("10000"), 1), (Some("1"), 1)] {
+            assert_eq!(markdup_with(&a, mem.map(|m| m.into())), status, "{mem:?}");
+        }
+        // reads that leave the window before the limit is reached need none, however many they are
+        let far: String = (1..400).map(|i| format!("r{i}\t0\tc\t{}\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\n", i * 1000)).collect();
+        std::fs::write(&i, format!("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:500000\n{far}")).unwrap();
+        assert_eq!(markdup_with(&a, Some("1000".into())), 0);
+        // a value that is no size stops the run before its output is opened
+        std::fs::remove_file(&o).unwrap();
+        for mem in ["", "0", "x", "1T", "-1", "1 G", "1.5G", "64MB", "+5", "99999999999G", "99999999999999999999"] {
+            assert_eq!(markdup_with(&a, Some(mem.into())), 1, "{mem:?}");
+            assert!(!o.exists(), "{mem:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (mem, size) in [("7", 7), ("3k", 3 << 10), ("3K", 3 << 10), ("512M", 512 << 20), ("2g", 2 << 30)] {
+            assert_eq!(mem_size(mem.as_ref()), Some(size));
+        }
+        // what a waiting read costs in memory with its record in the file
+        assert_eq!(std::mem::size_of::<Entry>(), 96);
     }
 }

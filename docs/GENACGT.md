@@ -110,6 +110,17 @@ What it saves is Make CRAM's reading of the finished BAM: on a 30x genome about 
 again, one to two minutes from an internal SSD, five or so from an external disk. The CRAM's own encoding is the same
 work either way, now beside markdup on the same threads.
 
+## markdup's memory at a very deep position
+
+markdup holds all reads that start within a read's length of the one being read, so its memory follows the depth: a
+few tens of MB on a 30x genome, GB where millions of reads share a position (amplicons, a collapsed repeat, chrM of a
+deep sample). `SAMTOOLS_RS_MARKDUP_MEM=512M` in its environment bounds the records it holds; the rest of them wait in a
+temporary file in the `-T` folder, deleted from it as soon as it is made, so nothing is left behind if the run is
+killed. The files and the messages are the same with and without it. It is off by default, and slows nothing down until
+the limit is reached. 6 million reads at one position took 2.5 GB without it and 0.7 GB with 512M, for 1.5 times the CPU
+time and 0.5 GB of disk (M4 Pro; samtools 1.25: 4.5 GB). A value that is not a size stops markdup with exit status 1
+before it opens a file.
+
 ## The first use: the whole-genome gVCF pieces
 
 GenACGT runs each piece of the genome as a pipe (PipelineExport, the gVCF export):
