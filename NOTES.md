@@ -33,6 +33,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `fixmate_core.rs` | bam_mate.c's record work (`sync_mate`, `sync_mq_mc`, `add_mate_score`, `template_coordinate`'s ct, the sanitizer `bam_sanitize`, a template's fixing) and `Mating`, bam_mating_core's grouping for records handed over one by one (fixmate.rs keeps the command) |
 | `out.rs` | bgzf.c writing: `bgzf_write` (BGZF_BLOCK_SIZE blocks), `bgzf_flush_try` (a record starts a new block when it does not fit), `bgzf_compress` (libdeflate at htslib's level map), `bgzf_close` (EOF block); with threads `bgzf_mt` / `bgzf_thread_pool` (blocks deflated on a pool, written in order; several files on one pool) |
 | `tpool.rs` | thread_pool.c, a pool with one process queue: `hts_tpool_init`, `hts_tpool_process_init`, `hts_tpool_dispatch2`, `hts_tpool_next_result_wait` (results in dispatch order), the `n_input` / `n_processing` / `n_output` counters (`hts_tpool_process_len`, `_sz`, `_empty`) |
+| `tmpfile.rs` | samtools tmp_file.c (markdup's temporary file: `tmp_file_open_write`'s names, one record after another, written and read back in order) and the part of lz4/lz4.c it needs: `LZ4_compress_generic` without a dictionary on a table of u32, `LZ4_decompress_safe` |
 | `getopt.rs` | getopt_long with permutation and the platform libc's error messages (opterr, `report_libc`: BSD on macOS, glibc elsewhere), getopt (quickcheck), `strtol`, `parse_int_value` |
 | `usage.rs`, `vcf/usage.rs` | the usage texts: bamtk.c and main.c `usage`, sam_opts.c `sam_global_opt_help`, and each command's usage function (bam2fq_usage and bamshuf.c's usage as functions, the others as the reference build prints them) |
 | `vcf/hdr.rs` | vcf.c `bcf_hdr_parse_line`, `bcf_hdr_register_hrec` (IDX, PASS replacement), `bcf_hrec_check`, `bcf_hdr_add_hrec`, `bcf_hdr_parse`, `bcf_hdr_parse_sample_line`, `bcf_hdr_format`, `bcf_hdr_dup`, `bcf_hdr_subset` |
@@ -254,6 +255,14 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   6.01/726 (5 runs); `-n -m 1G` 7.96/4169, 8.69/3899, 5.72/4323 (3 runs); `fixmate -m -u | sort -m 1G -l 1`
   6.84, 7.41, 6.11. The rest is mostly BGZF compression (level 7 by default) on the 8 threads, as in samtools; the
   -n keys cost about 240 MB (24 bytes a record) with all records in memory.
+- markdup's temporary file (`-S`; tmpfile.rs) holds the records' fields and bytes in LZ4 blocks of 128 KB, as samtools'
+  holds its bam1_t in groups of 100 records, and is deleted as soon as it is open, as samtools deletes its own. Up to
+  0.2.4 it was a level-1 BAM: almost two thirds of the cycles of `-S -u` went into it, a position past 2^31 in SAM
+  input failed ("Positional data is too large for BAM format", where samtools goes on), and a killed run left it
+  behind. On the harness's 1.28 M reads (M4 Pro, Gcycles, samtools / 0.2.4 / now): `-S -d 100 -@ 4` 28.6 / 31.0 /
+  26.9, `-S -u` 7.9 / 10.1 / 6.1; the memory is 0.2.4's. The file takes 215 MB, samtools' 215, the level-1 BAM 146. Not
+  compressed at all it takes 375 MB and `-S -u` 2.4 Gcycles less: on a whole genome that is hundreds of gigabytes of
+  disk more than samtools needs, so LZ4 stays.
 - merge's random ID suffixes use a port of POSIX `srand48`/`lrand48` seeded like samtools (`-s`, else the time).
 - cat and reheader copy BGZF blocks raw like samtools; the new header and the rest of the current block are
   recompressed as bam_hdr_write and bgzf_write + bgzf_flush do on a file opened "w" (out.rs `bgzf_blocks`):

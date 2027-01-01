@@ -7,9 +7,9 @@ use std::io::Write;
 use crate::alnout::{AlnOut, OutOpts, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record, aux2i};
 use crate::getopt::{HasArg::*, getopt_long, lo};
-use crate::out::BgzfOut;
 use crate::posixre::Re;
 use crate::samin::AlnIn;
+use crate::tmpfile::TmpFile;
 
 const O_FF: i8 = 2;
 const O_RR: i8 = 3;
@@ -1153,12 +1153,6 @@ pub fn libc_qsort<T>(list: &mut [T], cmp: &dyn Fn(&T, &T) -> i32) {
     }
 }
 
-struct Tmp {
-    path: String,
-    out: Option<BgzfOut>,
-    buf: Vec<u8>,
-}
-
 fn usage() -> i32 {
     crate::usage::print(&crate::usage::markdup(), false, 1)
 }
@@ -1691,23 +1685,14 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         warn_opt: 0,
     };
     let mut in_read = st.kl.pushp();
-    let mut tmp: Option<Tmp> = None;
+    let mut tmp: Option<TmpFile> = None;
     if p.supp {
-        let mut count = 0;
-        loop {
-            let name = format!("{}.{}", p.prefix, count);
-            match std::fs::OpenOptions::new().write(true).read(true).create_new(true).open(&name) {
-                Ok(f) => {
-                    let w: Box<dyn Write + Send> = Box::new(std::io::BufWriter::with_capacity(1 << 16, f));
-                    tmp = Some(Tmp { path: name, out: Some(BgzfOut::new(w, Some(1), 0)), buf: Vec::new() });
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && count < 100000 => count += 1,
-                Err(_) => {
-                    eprintln!("[tmp_file] Error: unable to create tmp file {name}.");
-                    eprintln!("samtools markdup: error, unable to open tmp file {}.\n", p.prefix);
-                    return 1;
-                }
+        match TmpFile::create(&p.prefix) {
+            Ok(t) => tmp = Some(t),
+            Err(e) => {
+                eprintln!("{e}");
+                eprintln!("samtools markdup: error, unable to open tmp file {}.\n", p.prefix);
+                return 1;
             }
         }
     }
@@ -1716,13 +1701,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
     let mut prev_coord: i64 = 0;
     let mut dup_list: Vec<Check> = Vec::new();
     let mut exclude: u16 = 0;
-    let fail = |tmp: &Option<Tmp>| {
-        if let Some(t) = tmp {
-            let _ = std::fs::remove_file(&t.path);
-        }
-        1
-    };
-    let write_rec = |st: &mut State, node: usize, tmp: &mut Option<Tmp>, out: &mut AlnOut, q: &mut crate::alnout::RecQueue, also: &mut Option<crate::alnout::AlsoOut>, h: &Header| -> Result<(), ()> {
+    let write_rec = |st: &mut State, node: usize, tmp: &mut Option<TmpFile>, out: &mut AlnOut, q: &mut crate::alnout::RecQueue, also: &mut Option<crate::alnout::AlsoOut>, h: &Header| -> Result<(), ()> {
         let p = st.p;
         let rg = st.kl.nodes[node].read_group;
         if p.dc && st.kl.nodes[node].b.flag & FDUP == 0 {
@@ -1733,12 +1712,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
             move_umi_to_tag(p, &mut st.kl.nodes[node].b)?;
         }
         if let Some(t) = tmp.as_mut() {
-            st.kl.nodes[node].b.write_bam(&mut t.buf)?;
-            if t.buf.len() >= 1 << 16 {
-                let r = t.out.as_mut().unwrap().write_bam_records(&t.buf);
-                t.buf.clear();
-                r.map_err(|_| eprintln!("samtools markdup: error, writing temp output failed on final write.\n"))?;
-            }
+            t.push(&st.kl.nodes[node].b).map_err(|_| eprintln!("samtools markdup: error, writing temp output failed on final write.\n"))?;
         } else if also.as_mut().is_some_and(|a| a.write(h, &st.kl.nodes[node].b).is_err()) || q.write(out, h, &mut st.kl.nodes[node].b).is_err() {
             eprintln!("samtools markdup: error, writing output failed on final write.\n");
             return Err(());
@@ -1762,13 +1736,13 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
             Ok(false) => break,
             Err(_) => {
                 eprintln!("samtools markdup: error, truncated input file.\n");
-                return fail(&tmp);
+                return 1;
             }
         }
         let (tid, pos) = (st.kl.nodes[in_read].b.tid, st.kl.nodes[in_read].b.pos);
         if tid >= 0 && (tid < prev_tid || (tid == prev_tid && pos < prev_coord)) {
             eprintln!("samtools markdup: error, not in coordinate sorted order.\n");
-            return fail(&tmp);
+            return 1;
         }
         prev_coord = pos;
         prev_tid = tid;
@@ -1806,7 +1780,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         if st.kl.nodes[in_read].b.flag & exclude == 0 {
             st.stats[rg].examined += 1;
             if st.test_for_duplication(in_read).is_err() {
-                return fail(&tmp);
+                return 1;
             }
         } else {
             st.stats[rg].excluded += 1;
@@ -1822,10 +1796,10 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
                 break;
             }
             if st_chain(&mut st, rq, &mut dup_list).is_err() {
-                return fail(&tmp);
+                return 1;
             }
             if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, also, &h).is_err() {
-                return fail(&tmp);
+                return 1;
             }
             if st.kl.nodes[rq].pair_key.single == 0 {
                 let k = hkey(&st.kl.nodes[rq].pair_key);
@@ -1848,29 +1822,18 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         }
         if !st.kl.nodes[rq].b.data.is_empty() {
             if st_chain(&mut st, rq, &mut dup_list).is_err() {
-                return fail(&tmp);
+                return 1;
             }
             if (!p.remove_dups || st.kl.nodes[rq].b.flag & FDUP == 0) && write_rec(&mut st, rq, &mut tmp, out, q, also, &h).is_err() {
-                return fail(&tmp);
+                return 1;
             }
         }
         st.kl.shift();
     }
-    if let Some(mut t) = tmp.take() {
-        let mut o = t.out.take().unwrap();
-        if o.write_bam_records(&t.buf).is_err() || o.finish().is_err() {
-            eprintln!("samtools markdup: error, unable to end tmp writing.\n");
-            return fail(&Some(t));
-        }
-        let src = match crate::hts::open_src(&t.path) {
-            Ok(s) => s,
-            Err(_) => return fail(&Some(t)),
-        };
-        let _ = std::fs::remove_file(&t.path);
-        let mut r = crate::hts::Bgzf::new(src, 0);
+    if let Some(mut t) = tmp {
         let mut b = Record::default();
         loop {
-            match b.read(&mut r) {
+            match t.pop(&mut b) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(_) => {
@@ -1993,4 +1956,59 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(dir: &std::path::Path, args: &[&str], sam: &str) -> String {
+        let (i, o) = (dir.join("i.sam"), dir.join("o.sam"));
+        std::fs::write(&i, sam).unwrap();
+        let t = dir.join("t");
+        let a: Vec<Vec<u8>> = ["markdup", "--no-PG", "-T", t.to_str().unwrap()]
+            .iter()
+            .chain(args)
+            .chain(&[i.to_str().unwrap(), o.to_str().unwrap()])
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        assert_eq!(markdup_main(&a), 0, "{args:?}");
+        std::fs::read_to_string(&o).unwrap()
+    }
+
+    /// -S: supplementary reads marked as their primaries were, through the temporary file, which takes positions past
+    /// 2^31 (BAM does not). The expected flags and tags are samtools 1.25's.
+    #[test]
+    fn supplementary_reads_through_the_temporary_file() {
+        let read = |x: &str, flag: u32, pos: u64, mate: u64, q: &str, tags: &str| {
+            format!("M:1:F:1:1:{x}\t{flag}\tc\t{pos}\t60\t10M\t=\t{mate}\t0\tACGTACGTAC\t{}\tMC:Z:10M\tms:i:{}{tags}\n", q.repeat(10), if q == "I" { 400 } else { 200 })
+        };
+        let p = 2500000000;
+        let sa = "\tSA:Z:c,2500000050,+,10M,60,0;";
+        let head = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:3000000000\n";
+        let all = |d: u32, sq: &str, lb: &str| {
+            let (near, far) = (("150:120", sq), ("9000:9000", lb));
+            let mut s = head.to_string();
+            s += &read("100:100", 99, p, p + 100, "I", "");
+            for (x, t) in [near, far] {
+                s += &read(x, 99 + d, p, p + 100, "5", &format!("{sa}{t}"));
+            }
+            for (x, t) in [near, far] {
+                s += &read(x, 99 + 2048 + d, p + 50, p + 100, "5", t);
+            }
+            s += &read("100:100", 147, p + 100, p, "I", "");
+            for (x, t) in [near, far] {
+                s += &read(x, 147 + d, p + 100, p, "5", t);
+            }
+            s
+        };
+        let dir = std::env::temp_dir().join(format!("samtools-rs-markdup-s-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run(&dir, &["-S", "-t", "-d", "100"], &all(0, "", ""));
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let do_ = "\tdo:Z:M:1:F:1:1:100:100";
+        assert_eq!(out, all(1024, &format!("{do_}\tdt:Z:SQ"), &format!("{do_}\tdt:Z:LB")));
+        assert_eq!(left, 2);
+    }
 }

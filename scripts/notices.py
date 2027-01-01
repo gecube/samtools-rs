@@ -23,8 +23,8 @@ PORTED = {
         "pack.c", "rle.c", "varint.h", "utils.h"]),
     "samtools 1.25": ("samtools-1.25", [
         "sam_view.c", "bam_sort.c", "bam_cat.c", "bam_reheader.c", "bam_stat.c", "bam_index.c", "bam_quickcheck.c",
-        "faidx.c", "sam_utils.c", "sam_opts.c", "bamshuf.c", "bam_mate.c", "bam_markdup.c", "bam_fastq.c",
-        "bam_import.c"]),
+        "faidx.c", "sam_utils.c", "sam_opts.c", "bamshuf.c", "bam_mate.c", "bam_markdup.c", "tmp_file.c",
+        "lz4/lz4.c", "bam_fastq.c", "bam_import.c"]),
     "bcftools 1.25": ("bcftools-1.25", [
         "vcfview.c", "vcfquery.c", "convert.c", "vcfindex.c", "vcfsort.c", "vcfconcat.c", "vcffilter.c", "filter.c",
         "version.c", "mpileup.c", "bam2bcf.c", "bam2bcf.h", "bam2bcf_indel.c", "bam_sample.c", "str_finder.c",
@@ -55,8 +55,9 @@ def notices(src):
            "and (the `minibwa` binary) of minibwa r429 with the libsais it bundles, function by function. The files "
            "it derives from are listed below with the notice at the top of each, as it stands; the ported parts stay "
            "under them. They are under the MIT/Expat licence, except htslib's `header.c` and its CRAM code (`cram/`, "
-           "3-clause BSD) and the htscodecs library bundled with htslib (3-clause BSD; its rANS state code and range "
-           "coder are public domain), and libsais (Apache-2.0).", "",
+           "3-clause BSD), the htscodecs library bundled with htslib (3-clause BSD; its rANS state code and range "
+           "coder are public domain), the LZ4 bundled with samtools (`lz4/lz4.c`, 2-clause BSD), and libsais "
+           "(Apache-2.0).", "",
            "The Rust crates compiled into the binary, and libdeflate inside libdeflate-sys, are listed with their "
            "licences in THIRD_PARTY_LICENSES.txt.", ""]
     for project, (folder, files) in PORTED.items():

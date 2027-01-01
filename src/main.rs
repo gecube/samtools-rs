@@ -53,6 +53,7 @@ mod samin;
 mod samparse;
 mod sort;
 mod textin;
+mod tmpfile;
 mod tpool;
 mod usage;
 mod vcf;
