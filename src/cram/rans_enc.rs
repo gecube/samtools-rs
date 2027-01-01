@@ -53,15 +53,19 @@ fn f1_put(v: Vec<[u32; 256]>) {
     F1.with(|c| *c.borrow_mut() = v);
 }
 
-/// RansEncSymbol (rANS_byte.h / rANS_word.h).
+/// RansEncSymbol (rANS_byte.h / rANS_word.h): 16 bytes, as the C's, so that the order-1 tables (256 x 256) stay
+/// smaller in the cache. The NEON encoder reads it as four words: the last one has the shift in its low byte and
+/// cmpl_freq in its upper half.
 #[derive(Clone, Copy, Default)]
-struct Sym {
+#[repr(C, align(4))]
+pub(super) struct Sym {
     x_max: u32,
     rcp_freq: u32,
     bias: u32,
-    /// 16 bytes in all, as the C's: the order-1 tables (256 x 256) stay smaller in the cache.
+    /// 32 - rcp_shift, for a shift to the left
+    neg_shift: i8,
+    rcp_shift: u8,
     cmpl_freq: u16,
-    rcp_shift: u16,
 }
 
 /// RansEncSymbolInit; `l_shift` is 8 (rANS_byte.h, L = 1<<23) or 16 (rANS_word.h, L = 1<<15, x_max one less).
@@ -82,7 +86,7 @@ fn sym_init(start: u32, freq: u32, scale_bits: u32, word: bool) -> Sym {
         }
         ((((1u64 << (shift + 31)) + freq as u64 - 1) / freq as u64) as u32, shift - 1, start)
     };
-    Sym { x_max, rcp_freq, bias, cmpl_freq: cmpl_freq as u16, rcp_shift: (rcp_shift + 32) as u16 }
+    Sym { x_max, rcp_freq, bias, neg_shift: -(rcp_shift as i8), rcp_shift: rcp_shift as u8 + 32, cmpl_freq: cmpl_freq as u16 }
 }
 
 #[inline(always)]
@@ -152,6 +156,45 @@ impl Back {
             let s = sym(z);
             // SAFETY: p >= 2N before the loop, and each symbol takes at most 2 bytes.
             unsafe { self.put16_unchecked(&mut r[z], &s) }
+        }
+    }
+    /// Blocks of a symbol for each of N states, the input's last block first: `sym(c, z)` is state z's in block c.
+    #[inline(always)]
+    fn put_blocks<'a, const N: usize, B: Copy>(
+        &mut self,
+        r: &mut [u32; N],
+        blocks: impl Iterator<Item = B>,
+        sym: impl Fn(B, usize) -> &'a Sym,
+    ) {
+        for c in blocks {
+            self.put16_all(r, |z| *sym(c, z));
+        }
+    }
+    /// put_blocks for 32 states, which NEON takes four at a time.
+    #[inline(always)]
+    fn put_blocks32<'a, B: Copy>(
+        &mut self,
+        r: &mut [u32; 32],
+        blocks: impl ExactSizeIterator<Item = B>,
+        sym: impl Fn(B, usize) -> &'a Sym,
+    ) {
+        #[cfg(not(target_arch = "aarch64"))]
+        self.put_blocks(r, blocks, sym);
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[cfg(test)]
+            if tests::SCALAR.get() {
+                return self.put_blocks(r, blocks, sym);
+            }
+            // Back::new has 2 bytes for every symbol still to come, and more than the symbols before these took.
+            let n = blocks.len();
+            assert!(self.p >= 64 * n);
+            let base = self.buf.as_mut_ptr().cast::<u8>();
+            // SAFETY: the 64 * n bytes below p are in the buffer, and that is all the encoder writes to.
+            unsafe {
+                let end = super::rans_enc_neon::put_blocks(r, n, blocks, base.add(self.p), sym);
+                self.p = end.offset_from(base) as usize;
+            }
         }
     }
     fn flush(&mut self, r: u32) {
@@ -754,17 +797,11 @@ fn o0_nx(inp: &[u8], nx: usize, cap: u32) -> Option<Vec<u8>> {
         b.put16(&mut r[z], &syms[inp[n - tail + z] as usize]);
     }
     if nx == 4 {
-        let r: &mut [u32; 4] = r.try_into().unwrap();
-        for c in inp[..n - tail].chunks_exact(4).rev() {
-            let c: &[u8; 4] = c.try_into().unwrap();
-            b.put16_all(r, |z| syms[c[z] as usize]);
-        }
+        let blocks = inp.as_chunks::<4>().0.iter().rev();
+        b.put_blocks::<4, _>(r.try_into().unwrap(), blocks, |c, z| &syms[c[z] as usize]);
     } else {
-        let r: &mut [u32; 32] = r.try_into().unwrap();
-        for c in inp[..n - tail].chunks_exact(32).rev() {
-            let c: &[u8; 32] = c.try_into().unwrap();
-            b.put16_all(r, |z| syms[c[z] as usize]);
-        }
+        let blocks = inp.as_chunks::<32>().0.iter().rev();
+        b.put_blocks32(r.try_into().unwrap(), blocks, |c, z| &syms[c[z] as usize]);
     }
     for z in (0..nx).rev() {
         b.flush(r[z]);
@@ -849,33 +886,25 @@ fn o1_nx<const NX: usize>(inp: &[u8], cap: u32) -> Option<Vec<u8>> {
     encode_freq1(inp, nx, &mut syms, &mut out);
 
     let tab: &[Sym; 1 << 16] = syms[..].try_into().unwrap();
-    let sym = |prev: u8, c: u8| tab[(prev as usize) << 8 | c as usize];
+    // The symbol c[1] after c[0].
+    let sym = |c: [u8; 2]| &tab[u16::from_be_bytes(c) as usize];
 
     let mut b = Back::new(n, nx);
     let mut r = [1u32 << 15; NX];
     // Each state codes a piece of isz bytes, the last one the rest of the input too, from its end.
     let isz = n / NX;
-    let mut l = [0u8; NX];
-    for z in 0..NX {
-        l[z] = inp[(z + 1) * isz - 1];
-    }
-    l[NX - 1] = inp[n - 1];
-    for i in (NX * isz - 1..n - 1).rev() {
-        let c = inp[i];
-        b.put16(&mut r[NX - 1], &sym(c, l[NX - 1]));
-        l[NX - 1] = c;
+    for c in inp[NX * isz - 1..].windows(2).rev() {
+        b.put16(&mut r[NX - 1], sym([c[0], c[1]]));
     }
     let pieces: [&[u8]; NX] = std::array::from_fn(|z| &inp[z * isz..(z + 1) * isz]);
-    for i in (0..isz - 1).rev() {
-        b.put16_all(&mut r, |z| {
-            // SAFETY: each piece is isz bytes long and i < isz.
-            let c = unsafe { *pieces[z].get_unchecked(i) };
-            let s = sym(c, l[z]);
-            l[z] = c;
-            s
-        });
+    // SAFETY: each piece is isz bytes long and i < isz - 1.
+    let at = |i: usize, z: usize| sym(unsafe { *pieces[z].as_ptr().add(i).cast::<[u8; 2]>() });
+    if NX == 32 {
+        b.put_blocks32((&mut r[..]).try_into().unwrap(), (0..isz - 1).rev(), at);
+    } else {
+        b.put_blocks(&mut r, (0..isz - 1).rev(), at);
     }
-    b.put16_all(&mut r, |z| sym(0, l[z]));
+    b.put16_all(&mut r, |z| *sym([0, pieces[z][0]]));
     for z in (0..nx).rev() {
         b.flush(r[z]);
     }
@@ -1201,6 +1230,11 @@ mod tests {
     use super::*;
     use crate::cram::rans::{nx16_decode, rans4x8_decode};
 
+    thread_local! {
+        /// put_blocks32 takes the scalar steps, to compare NEON with them.
+        pub(super) static SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// Deterministic test data: a quality-like stream with runs and a skewed alphabet.
     fn qual_like(n: usize) -> Vec<u8> {
         let mut x: u32 = 12345;
@@ -1263,6 +1297,85 @@ mod tests {
             }
             if n >= 32 {
                 assert!(o1_nx::<32>(&d, u32::MAX).is_some());
+            }
+        }
+    }
+
+    /// Streams of 32 states for every length to 300 and some longer, from alphabets of all kinds: NEON's against those
+    /// of the scalar steps, and decoded.
+    #[test]
+    fn nx16_32_states_neon_as_scalar() {
+        let mut x = 88172645463325252u64;
+        let mut rng = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let scalar = |f: &dyn Fn() -> Vec<u8>| {
+            SCALAR.set(true);
+            let v = f();
+            SCALAR.set(false);
+            v
+        };
+        for n in (0..=300).chain([1023, 1024, 1025, 4095, 4096, 4097, 49_999, 65_536 + 31, 200_000]) {
+            let kinds: [Vec<u8>; 8] = [
+                // every symbol; the sum of four, so some common and some rare; one in 200 not the first symbol
+                (0..n).map(|_| rng() as u8).collect(),
+                (0..n).map(|_| (0..4).map(|k| (rng() >> (k * 8)) as u8 & 63).sum()).collect(),
+                (0..n).map(|_| if rng() % 200 == 0 { rng() as u8 } else { 7 }).collect(),
+                // one symbol alone (a frequency of 4096), two of them, two with one of the second
+                vec![255; n],
+                (0..n).map(|_| (rng() & 1) as u8).collect(),
+                (0..n).map(|i| (i == n / 2) as u8).collect(),
+                // each depending on the one before; runs
+                (0..n).scan(0u8, |p, _| { *p = p.wrapping_add((rng() % 3) as u8).wrapping_mul(5); Some(*p) }).collect(),
+                qual_like(n),
+            ];
+            for (k, d) in kinds.iter().enumerate() {
+                for o in [0, 1] {
+                    if o == 1 && n < 32 {
+                        assert!(o1_nx::<32>(d, u32::MAX).is_none());
+                        continue;
+                    }
+                    let enc = || if o == 0 { o0_nx(d, 32, u32::MAX).unwrap() } else { o1_nx::<32>(d, u32::MAX).unwrap() };
+                    let e = enc();
+                    assert!(e == scalar(&enc), "n={n} kind {k} order {o}");
+                    if n > 0 {
+                        let mut s = vec![(RANS_ORDER_X32 | o) as u8];
+                        put_u32(&mut s, n as u32);
+                        s.extend(e);
+                        assert!(nx16_decode(&s, None).as_deref() == Some(&d[..]), "n={n} kind {k} order {o}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// NEON's step alone, for every frequency at both table sizes and the states next to a multiple of it, where a
+    /// reciprocal that is off by one first shows, and next to x_max.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn neon_step_for_every_frequency() {
+        for bits in [10, 12] {
+            for freq in 1..=1u32 << bits {
+                let s = sym_init((1 << bits) - freq, freq, bits, true);
+                // RansEncPutSymbol keeps a state in 2^15..2^31; what is not put out is below freq << (31 - bits).
+                let top = freq << (31 - bits);
+                let edges = [1, 2, 3, top / freq / 2, top / freq - 1, top / freq].map(|q| q * freq);
+                let xs = edges.iter().flat_map(|&e| [e.wrapping_sub(1), e, e + 1]).chain([1 << 15, (1 << 31) - 1]);
+                let xs: Vec<u32> = xs.map(|x| x.clamp(1 << 15, (1 << 31) - 1)).collect();
+                let mut r: [u32; 32] = std::array::from_fn(|z| xs[z % xs.len()]);
+                let want = r.map(|x| {
+                    let x = if x >= top { x >> 16 } else { x };
+                    ((x / freq) << bits) + x % freq + (1 << bits) - freq
+                });
+                let (mut b, mut c) = (Back::new(32, 32), Back::new(32, 32));
+                let mut r2 = r;
+                b.put_blocks32(&mut r, std::iter::once(()), |_, _| &s);
+                c.put_blocks(&mut r2, std::iter::once(()), |_, _| &s);
+                assert_eq!(r, want, "freq {freq} of 2^{bits}");
+                assert_eq!((r, b.body()), (r2, c.body()), "freq {freq} of 2^{bits}");
             }
         }
     }

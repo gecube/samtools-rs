@@ -23,6 +23,8 @@ pub mod md5;
 pub mod rans;
 pub mod rans_enc;
 #[cfg(target_arch = "aarch64")]
+mod rans_enc_neon;
+#[cfg(target_arch = "aarch64")]
 pub mod rans_neon;
 pub mod refs;
 pub mod slice;

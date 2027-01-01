@@ -18,9 +18,9 @@ PORTED = {
         "realn.c", "probaln.c", "errmod.c", "kfunc.c", "cram/cram_io.c", "cram/cram_decode.c", "cram/cram_codecs.c",
         "cram/cram_index.c", "cram/open_trace_file.c"]),
     "htscodecs (bundled with htslib 1.25)": ("htslib-1.25/htscodecs/htscodecs", [
-        "rANS_static.c", "rANS_static4x16pr.c", "rANS_static32x16pr.c", "rANS_static16_int.h", "rANS_word.h",
-        "rANS_byte.h", "arith_dynamic.c", "c_simple_model.h", "c_range_coder.h", "fqzcomp_qual.c", "tokenise_name3.c",
-        "pack.c", "rle.c", "varint.h", "utils.h"]),
+        "rANS_static.c", "rANS_static4x16pr.c", "rANS_static32x16pr.c", "rANS_static32x16pr_neon.c",
+        "rANS_static16_int.h", "rANS_word.h", "rANS_byte.h", "arith_dynamic.c", "c_simple_model.h", "c_range_coder.h",
+        "fqzcomp_qual.c", "tokenise_name3.c", "pack.c", "rle.c", "varint.h", "utils.h"]),
     "samtools 1.25": ("samtools-1.25", [
         "sam_view.c", "bam_sort.c", "bam_cat.c", "bam_reheader.c", "bam_stat.c", "bam_index.c", "bam_quickcheck.c",
         "faidx.c", "sam_utils.c", "sam_opts.c", "bamshuf.c", "bam_mate.c", "bam_markdup.c", "bam_fastq.c",
@@ -62,8 +62,8 @@ def notices(src):
     for project, (folder, files) in PORTED.items():
         out += [f"## {project}", ""]
         if project.startswith("htscodecs"):
-            out += ["The CRAM block codecs (`src/cram/rans.rs`, `arith.rs`, `fqzcomp.rs`, `tok3.rs`) are ported from these "
-                    "files.", ""]
+            out += ["The CRAM block codecs (in `src/cram`: `rans.rs`, `rans_enc.rs`, `rans_neon.rs`, `rans_enc_neon.rs`, `arith.rs`, "
+                    "`fqzcomp.rs`, `tok3.rs` and `tok3_enc.rs`) are ported from these files.", ""]
         for f in files:
             out += [f"### {f}", "", "```", notice(os.path.join(src, folder, f)), "```", ""]
     out += minibwa_notices(os.path.join(src, MINIBWA))
