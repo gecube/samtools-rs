@@ -471,6 +471,10 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   ("verbosity set to", "checking", "opened", "is sequence data", "has N targets", the EOF verdict), as the C. An empty
   input (nothing at all, not even a BGZF EOF block) is htslib's empty format: the header read fails before any BGZF
   read, so view/flagstat/idxstats on an empty pipe no longer warn that the EOF marker is absent.
+- `--regions-overlap` and `--targets-overlap` (since 0.2.5 in bcftools view, query and filter, `--regions-overlap` in
+  call): which records a region takes, by POS (0), by the record's length (1) or by the variant's (2). Until 0.2.4 view
+  and call took the options and ignored them (regions as 1, targets as 0, the defaults), and query and filter refused
+  them. `convert --gvcf2vcf` and `consensus` had them right.
 - SIMD: htscodecs' NEON rANS decoders for 32 states (order 0, and order 1's vector loop at shifts 10 and 12) are
   ported through `std::arch` with the C's shuffles and its table layout (a row per context, kept per thread), and
   picked on arm64 as `rans_dec_func` picks them; like the C, the order-0 one reads zeros past a cut input. Elsewhere
