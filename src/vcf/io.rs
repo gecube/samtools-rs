@@ -307,6 +307,13 @@ fn trim_cr(l: &mut Vec<u8>) {
     }
 }
 
+/// bgzf_open and bgzf_compression: whether the file starts with a BGZF block.
+pub fn is_bgzf(name: &str) -> io::Result<bool> {
+    let mut s = open_src(name)?;
+    let h = s.peek(18)?;
+    Ok(h.len() >= 18 && h[0] == 0x1f && h[1] == 0x8b && h[3] & 4 != 0 && &h[12..16] == b"BC\x02\x00")
+}
+
 impl Reader {
     /// Opens a file ("-" = stdin) and reads the header, as hts_open + bcf_hdr_read do.
     pub fn open(name: &str) -> Result<Reader, (Option<Reader>, OpenErr)> {

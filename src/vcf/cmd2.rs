@@ -97,9 +97,8 @@ pub fn main_index(args: &[String]) -> i32 {
         }
         // bgzf_open + bgzf_compression: the first bytes only, so that nothing is read (or reported) at the end of
         // the data before the check below.
-        let head = crate::hts::open_src(&fname).and_then(|mut s| s.peek(18).map(|h| h.to_vec()));
-        let Ok(head) = head else { return fail(&format!("index: failed to open {}\n", fname)) };
-        if !(head.len() >= 18 && head[0] == 0x1f && head[1] == 0x8b && head[3] & 4 != 0 && &head[12..16] == b"BC\x02\x00") {
+        let Ok(bgzf) = super::io::is_bgzf(&fname) else { return fail(&format!("index: failed to open {}\n", fname)) };
+        if !bgzf {
             return fail(&format!("index: the file is not BGZF compressed, cannot index: {}\n", fname));
         }
         if crate::hts::check_eof_path(&fname) != 1 {
@@ -1045,8 +1044,8 @@ pub fn main_filter(args: &[String]) -> i32 {
             rec.unpack();
             if pass {
                 if rec.flt.is_empty() {
-                    rec.flt = vec![0];
-                    rec.repack();
+                    rec.flt.push(0);
+                    rec.sync_filter();
                 }
             } else if !soft.is_empty() {
                 if mode == "+" {
@@ -1058,7 +1057,7 @@ pub fn main_filter(args: &[String]) -> i32 {
                 } else {
                     rec.flt = vec![fail_id];
                 }
-                rec.repack();
+                rec.sync_filter();
             }
             if !set_gt.is_empty() {
                 set_genotypes(h, &mut rec, pass, spass.as_deref(), !excl.is_empty(), &set_gt);

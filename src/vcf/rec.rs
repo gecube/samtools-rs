@@ -398,6 +398,26 @@ impl Record {
         self.unpack();
     }
 
+    /// bcf1_sync after bcf_update_filter: FILTER written again from `flt` (the record is unpacked), the other fields
+    /// left as they are.
+    pub fn sync_filter(&mut self) {
+        let field = |p: &[u8]| {
+            let (n, t, m) = dec_size(p);
+            m + (n << type_shift(t))
+        };
+        let mut at = field(&self.shared);
+        for _ in 0..self.n_allele {
+            at += field(&self.shared[at..]);
+        }
+        let end = at + field(&self.shared[at..]);
+        let mut f = Vec::with_capacity(8);
+        enc_vint(&mut f, &self.flt, -1);
+        self.shared.splice(at..end, f);
+        if self.rlen == 0 && self.n_allele > 0 {
+            self.rlen = self.alleles[0].len() as i64;
+        }
+    }
+
     /// An INFO field to fill (from the pool when there is one).
     pub fn new_info(&mut self) -> InfoField {
         self.info_pool.pop().unwrap_or_default()
@@ -490,7 +510,7 @@ impl Known {
         let &[0x11, k, b, ref rest @ ..] = *p else { return None };
         let (n, t) = ((b >> 4) as usize, b & 0xf);
         let bytes = (n * n_sample) << type_shift(t);
-        if b >= 15 << 4 || k >= 128 || self.low >> k & 1 == 0 || !is_field_type(t, n) || bytes > rest.len() {
+        if !(1 << 4..15 << 4).contains(&b) || k >= 128 || self.low >> k & 1 == 0 || !is_field_type(t, n) || bytes > rest.len() {
             return None;
         }
         *p = &rest[bytes..];
@@ -535,7 +555,8 @@ fn type_name(t: u8) -> &'static str {
 }
 
 /// updatephasing: the first allele of each genotype is phased when it is the only one and called, or when all the
-/// others are. Only the lowest byte of a value holds the bit.
+/// others are. Only the lowest byte of a value holds the bit. Genotypes of no values, which no VCF makes, are the
+/// caller's.
 fn update_phasing(gt: &mut [u8], n: usize, typ: u8) {
     let w = 1usize << type_shift(typ);
     match n {
@@ -671,6 +692,10 @@ impl Record {
             }
             if key == known.gt && key >= 0 {
                 update_phasing(&mut self.indiv[at..at + bytes], n, t);
+                // the C takes the byte after genotypes of no values for their first allele
+                if let (0, 1.., Some(b)) = (n, self.n_sample, self.indiv.get_mut(at)) {
+                    *b |= 1;
+                }
             }
             at += bytes;
         }
@@ -773,6 +798,13 @@ mod tests {
         for (at, bad) in [(0, 0x15), (1, 77), (2, 0x26), (2, 0xf1), (11, 0x15), (12, 0xff), (13, 0x21)] {
             assert!(!ok(&|r| r.indiv[at] = bad), "indiv {at} {bad}");
         }
+        // genotypes of no values: the next field's type byte takes the phasing bit, here 1 to 1, or 2 to 3
+        let mut r = good.clone();
+        r.indiv[2] = 0x01;
+        r.indiv.truncate(3);
+        r.indiv.extend([0x12, 3, 0, 0x11, 9, 9, 9, 9]);
+        assert!(r.check(&h, &k).is_err());
+        assert_eq!(r.indiv[3], 0x13);
         for n in 0..good.shared.len() {
             assert!(!ok(&|r| r.shared.truncate(n)), "shared {n}");
         }
@@ -788,6 +820,30 @@ mod tests {
         let mut r = good.clone();
         r.rlen = -5;
         r.check(&h, &k).unwrap();
+        assert_eq!(r.rlen, 1);
+    }
+
+    /// FILTER alone is written again: the bytes before and after stay, whatever a new encoding would make of them.
+    #[test]
+    fn only_filter_changes() {
+        let mut h = header("4.2");
+        let mut r = rec(&mut h, "GT\t0/1\t0/1\t0/1\t0/1");
+        // ID "x", REF of a zero byte, N's values in four bytes
+        r.shared = vec![0x17, b'x', 0x17, 0, 0x17, b'C', 0x17, b'G', 0x11, 0, 0x11, 1, 0x13, 1, 0, 0, 0];
+        for (flt, want) in [(vec![], vec![0]), (vec![0], vec![0x11, 0]), (vec![1, 300], vec![0x22, 1, 0, 44, 1]), (vec![1], vec![0x11, 1])] {
+            r.rlen = 0;
+            r.unpacked = false;
+            r.unpack();
+            r.flt = flt;
+            r.sync_filter();
+            let whole = [&[0x17, b'x', 0x17, 0, 0x17, b'C', 0x17, b'G'][..], &want, &[0x11, 1, 0x13, 1, 0, 0, 0]].concat();
+            assert_eq!(r.shared, whole);
+            assert_eq!(r.rlen, 0, "REF is empty");
+        }
+        let mut r = rec(&mut h, "GT\t0/1\t0/1\t0/1\t0/1");
+        (r.rlen, r.flt) = (0, vec![1]);
+        r.unpack();
+        r.sync_filter();
         assert_eq!(r.rlen, 1);
     }
 

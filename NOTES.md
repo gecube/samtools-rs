@@ -628,6 +628,14 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   ("Unsorted positions .. 1 followed by 0", exit status 255), while `bcftools index` of a VCF takes them. With
   `view -H` and a compressed VCF, where bcftools 1.25 crashes or writes no index, the port writes one. `mpileup-call`
   takes -W in the call part.
+- A record read from a BCF is checked as `bcf_record_check` does (`vcf/rec.rs` `Record::check`, since 0.2.5; before, only
+  its contig was): tags that the header has, types a field may have, sizes inside the record. Without it a damaged BCF
+  ended in a panic or went through with exit status 0. The same function repairs a negative rlen and, for files older
+  than VCF 4.4, sets the phasing bit of a genotype's first allele (`update_phasing`), which a BCF written from a BCF
+  shows (`view -Ob`, `convert -Ou`) and the text does not. `Known` keeps the header lookups between records. Checked with
+  8,000 BCF files that had one to four bytes changed, seven commands: bcftools' exit status and messages in all, its
+  output in all but 8 (query's %POS past 2^31, a fault of bcftools). It costs about 500 instructions a record: 1.5M records of one sample, Gcycles (bcftools / before / now): `view -Ou` 1.12 / 0.88 / 0.98, `query` 1.02 /
+  0.99 / 1.12, `index` 0.73 / 0.52 / 0.62.
 - Reading VCF text: a record is read into the buffers of the one before it (`Record::reset`), as `bcf_clear` keeps them
   and as the port did for BCF; the FORMAT columns' buffers are kept from line to line (`FmtScratch`), and lists of up to
   16 numbers need no allocation. rlen comes from the packed record, as the C's get_rlen takes it, so a record that is

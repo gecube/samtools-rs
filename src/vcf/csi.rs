@@ -522,6 +522,10 @@ impl Writing {
 /// bcf_index_build3: a CSI (min_shift > 0) or TBI (0) for a BGZF VCF or BCF; the uncompressed index bytes,
 /// or the error code (-2 open, -3 not BGZF, -1 other). `n_threads` as hts_set_threads on the input.
 pub fn build_index(path: &str, min_shift: i32, n_threads: i32) -> Result<Vec<u8>, i32> {
+    // refused before the header is read, with what its lines would be reported for
+    if path != "-" && !super::io::is_bgzf(path).map_err(|_| -2)? {
+        return Err(-3);
+    }
     let mut r = match Reader::open(path) {
         Ok(mut r) => {
             r.set_threads(n_threads);
