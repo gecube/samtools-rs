@@ -442,7 +442,7 @@ pub fn tok3_encode(names: &[u8], level: i32, use_arith: bool) -> Option<Vec<u8>>
         blk: names,
         lc: Vec::with_capacity(nreads),
         toks: Vec::with_capacity(nreads * 16),
-        trie: Vec::with_capacity(1024),
+        trie: Vec::with_capacity(1024 + len / 4),
         desc: vec![Vec::new(); MAX_TBLOCKS],
         dcount: [0; MAX_TOKENS],
         icount: [0; MAX_TOKENS],

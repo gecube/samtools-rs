@@ -1096,6 +1096,17 @@ impl Slice {
         }
     }
 
+    /// Room for these records, so that the large buffers are not copied as they grow.
+    fn reserve(&mut self, recs: &[Record]) {
+        let bases = recs.iter().map(|b| b.l_qseq.max(0) as usize).sum();
+        self.crecs.reserve_exact(recs.len());
+        self.seqs.reserve_exact(bases);
+        // a little over: a base stored by itself stores its quality once more
+        self.qual.reserve_exact(bases + bases / 16);
+        self.name_blk.reserve_exact(recs.iter().map(|b| b.l_qname as usize).sum());
+        self.features.reserve_exact(recs.len());
+    }
+
     /// The (ref, start, span) lines cram_index_slice writes for this slice; several for a multi-ref slice
     /// (cram_index_build_multiref), Err after the message when it is unsorted.
     pub fn index_ranges(&self) -> Result<Vec<(i32, i64, i64)>, ()> {
@@ -1265,7 +1276,7 @@ impl Container {
             record_counter: 0,
             slices: Vec::new(),
             has_slice: false,
-            bams: Vec::new(),
+            bams: Vec::with_capacity((nrec as i64 * nslice as i64).clamp(0, 10_000) as usize),
             ref_seq_id: 0,
             ref_seq_start: 0,
             ref_seq_span: 0,
@@ -2475,6 +2486,7 @@ impl Container {
             let mut last_base = i64::MIN;
             let r1_start = r1;
             let nrec = self.slices[sn].num_records as usize;
+            self.slices[sn].reserve(&bams[r1..(self.curr_c_rec as usize).min(r1 + nrec)]);
             let mut r2 = 0usize;
             while r1 < self.curr_c_rec as usize && r2 < nrec {
                 let b = &bams[r1];
@@ -2718,6 +2730,11 @@ impl Container {
         }
         for &id in &alloc {
             out.ext[id as usize].get_or_insert_default();
+        }
+        // stretches of bases stored as they are (no reference) make the largest of these blocks
+        let n = s.features.iter().filter(|f| f.code == b'b').map(|f| f.len as usize + 1).sum();
+        if let Some(b) = &mut out.ext[DS_BB] {
+            b.reserve_exact(n);
         }
 
         let mut last_pos = s.ref_seq_start;

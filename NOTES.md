@@ -369,6 +369,24 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   container is written; the trials of a container are started when it arrives, guessed from the sizes of the blocks
   still ahead of it. A wrong guess is dropped and the block compressed in its turn. (Until 0.2.4 the deciding thread
   ran the trials itself, block by block, and the others were idle for most of a short file.)
+- Memory of the large buffers on macOS (bigalloc.rs, the global allocator of samtools and bcftools there): blocks of
+  128 KB to 16 MB, which CRAM and BGZF pass between threads, come from lists that every thread shares, and up to 32 MB
+  of freed blocks wait there for the next request. macOS's malloc keeps such sizes in 4 MB regions of the thread that
+  asked and does not give emptied regions back: `view -C -@4` had 93 MB allocated and 197 MB resident. The encoder also
+  sizes its buffers once (Slice::reserve, the rANS output) rather than letting them grow by doubling, and the rANS
+  buffer is not zeroed. Peak footprint in MB (a 127 MB BAM of 1.28M reads, no_ref, Apple M4 Pro, medians of 5; cycles
+  and time within 1% of before, every file the same):
+
+  | command | before | after | samtools 1.25 |
+  |---|---|---|---|
+  | `view -C` | 55 | 34 | 55 |
+  | `view -C -@4`, name-sorted input | 158 | 102 | 154 |
+  | `view -C -@8`, name-sorted input | 211 | 147 | 243 |
+  | `sort -O cram -@4` | 597 | 514 | 604 |
+  | `view -b` of a CRAM | 31 | 21 | |
+  | `mpileup -B`, `coverage` | 5 | 6 | |
+
+  The last row is the whole cost elsewhere: a megabyte where a command has little else. Linux keeps its own malloc.
 - CRAM decoding with threads is htslib's thread pool on the input. Each command gives its CRAM input threads where
   samtools does, with htslib's results-queue size: view, collate, fixmate, markdup (a pool of `-@ N`, qsize N*1.3+1),
   sort (only past `-@ 1`), fastq (qsize 2N), flagstat, idxstats and index (`hts_set_threads`, 2N); quickcheck and
