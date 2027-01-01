@@ -363,7 +363,11 @@ since 0.2.3, below; small jobs use it poorly: 5,400 calls take 0.84 µs each, a 
 batch's first pass runs;
 the second pass finishes the reads, and a call takes the GPU's answer when its inputs and both sequences are the
 recorded call's, byte for byte, and is computed on the CPU otherwise. Pairing follows the second pass. The reads wait
-between the passes, so up to two batches are held: about 2.4 GB more at `-K 50m`.
+between the passes, so up to two batches are held: about 2.4 GB more at `-K 50m` until 0.2.4, and 1.3 GB since (chr20
+index, 2 million pairs, `-t 14`, medians of 3: the CPU alone 894 MB; `gpu-extd2` 3188 MB before and 2197 after, `gpu`
+2988 and 2165, with 1-2% fewer cycles). A waiting read now keeps its hits and anchors without the room they grew into,
+and the calls are written once, into the memory the GPU reads, where there were three copies. The tables below are
+from before.
 
 Checked: a cargo test against `ksw2::extd2` on 6,700 random extension calls (Z-drop, the read's end and gaps among
 them); hts-conformance slice 7 with `gpu` and with `gpu-extd2`; 9.5 million HG002 pairs give the CPU's SAM on the chr20
