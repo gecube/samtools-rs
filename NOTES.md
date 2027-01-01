@@ -64,6 +64,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `minibwa/bwtlow.rs` | `index -l`: the port's own blockwise BWT builder (bwtgen.c is GPL-2 and not ported); `mb_bwt_gen_sa`'s samples by LF walks from the block starts |
 | `minibwa/bwt.rs` | bwt.c: `mb_bwt_init_from_raw` (as an encoder fed in order), `mb_bwt_rank11/1a/2a` (`rank_half`, `rank1a_core`), `mb_bwt_extend`, `mb_bwt_smem_batch` (its queue and prefetches; `se_forward`, `se_forward_end`, `se_text_base` and stages 7 to 9), `bwt_invPsi`, `mb_bwt_sa_batch`, `mb_bwt_count_kmer`, `mb_bwt_cache`, `mb_bwt_load`, `mb_bwt_save` |
 | `minibwa/l2b.rs` | l2bit.c: `l2b_import`, `l2b_format_seq` (the seeded base for ambiguous ones), `l2b_add_seq`, `l2b_save`, `l2b_load`, `l2b_save_pac`, `l2b_intv2cid`, `l2b_getseq`, `l2b_getambi` |
+| `minibwa/words.rs` | kommon.c `kom_mmap_file`: the index's arrays in memory or in the mapped files (`--mmap`) |
 | `minibwa/kseq.rs` | kseq.h (kstream, `ks_getuntil2`, `kseq_read`) over zlib's gzread, made here or ahead on a thread; bseq.c `mb_bseq_read`, `mb_bseq_read_frag`, `kseq2bseq`, `mb_qname_same` |
 | `minibwa/ketopt.rs` | ketopt.h (argument permutation included: it shows in @PG CL) |
 | `minibwa/opt.rs` | options.c (`mb_opt_init`, `mb_opt_preset`, `mb_opt_adap`), minibwa.h flags |
@@ -686,6 +687,15 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
 - Buffers that pass between threads (SAM chunks, decompressed chunks, record batches, a batch's read and hit
   arrays) are handed back and reused rather than freed: macOS's malloc kept freed large blocks resident ("Malloc
   Large (empty)" in vmmap, 0.3 to 0.7 GB in a run on the perf genome).
+- `--mmap[=lite]` maps the index as r429 does (words.rs; `mb_bwt_load_mmap`, `l2b_load_mmap`): the BWT, the sampled
+  suffix array and the packed reference stay in the files, in pages that the page cache shares between processes and
+  that the system can drop and read again. Off by default, since mapping from it takes more CPU, in the C too. On the
+  chr20 index (400,000 pairs, `-t 4`, Apple M4 Pro, medians of 5, the SAM the same): 69.1 Gcycles and a footprint of
+  880 MB without it, 74.7 and 780 with it (the C: 93.1 and 1036, 109.6 and 897). The suffix array is the file's 8
+  bytes per value there, not the packed 5, so with every page touched the resident size is larger than without
+  `--mmap`; what goes down is the memory that belongs to the process. Linux reads the files in at the start
+  (MAP_POPULATE) unless `=lite`; macOS has no such flag and reads pages as they are used, with either. A file shorter
+  than its header says, or an .l2b longer than that, is refused as a missing one, as in the C.
 - Not the C's at `-t` 2 and more, before and after the changes above (found while checking them): kt_pipeline's
   workers (two at `-t 2`, three beyond) each call the read step again after one of them got no batch, so the C reads
   past the end once per worker. On well-formed input that reads nothing; on a FASTQ record that fails to parse, or
@@ -710,7 +720,7 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   --meth`; the subcommands `mem`, `fa2bit`, `genraw`, `raw2bwt`, `genbwt`, `gensa`, `getref`, `bench`, `fastmap`.
   Ported though GenACGT does not use them: `-x` presets, `--hic`, `-5`, `-P`, `-u`, `-y`, `-b cs|ds|MD`, `--eqx`,
   `--outn`, `--outs`, `--xa`, `-I`, `-O`, `-E`, `-k`, `-c`, `-g`, `-w`, `-W`, `-l`, `-m`, `-p`, `-N`, `-A`, `-B`, `-U`,
-  `-s`, `--rescue`, `--pe`, `--long`, `--adap`, `-o`; `--mmap` reads the index into memory (same output);
+  `-s`, `--rescue`, `--pe`, `--long`, `--adap`, `-o`, `--mmap[=lite]`;
   `--kalloc` without `=yes|no` crashes as in the C; the `--dbg-*` options are accepted and print nothing.
 - Error paths as the C's: a missing index aborts (SIGABRT) after "[E::main_map] failed to load the index. ABORT!"; a
   bad `-R` exits 1 before any output; an unreadable read file leaves the header and exits 0; three consecutive reads

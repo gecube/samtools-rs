@@ -489,6 +489,12 @@ grow with `-K` and read length, the per-thread scratch with `-t` (a few MB per t
 the levels and profiles moved the time by under 3% and the memory by 0.2 GB: the numbers in this section are from the
 150 Mb genome and do not carry over.
 
+`--mmap`, r429's own option, leaves the index in its files and maps them: several `minibwa map` at once on one machine
+then share one copy of it, and its pages count as file cache, which the system can drop when memory is short, rather
+than as the process's own memory. The SAM is the same. Mapping took 8% more CPU cycles with it on a chr20 index (18%
+more in the C), so it is off by default and worth it only for several processes or a machine short of memory; it has
+not been measured on GRCh38. On Linux the files are read in at the start, and `--mmap=lite` reads only what is used.
+
 `scripts/minibwa-tune.zsh` (in the source at each release's tag, not in the release archive) runs a grid of these on
 your own index and reads with GenACGT's arguments, checks that every run's SAM (minus @PG) hashes the same as the
 first, and prints wall, CPU and peak memory per setting, with suggested `PROFILES` lines (the fastest setting per

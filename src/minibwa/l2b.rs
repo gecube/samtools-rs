@@ -3,7 +3,9 @@
 
 use crate::kseq::{GzFile, KSeq};
 use crate::util::{splitmix64, NT4};
+use crate::words::{Map, Words};
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Default)]
 pub struct Intv {
@@ -23,7 +25,7 @@ pub struct L2b {
     pub tot_len: u64,
     pub ctg: Vec<Ctg>,
     pub n_pac: u64,
-    pub pac: Vec<u64>,
+    pub pac: Words,
     pub ambi: Vec<Intv>,
     pub mask: Vec<Intv>,
 }
@@ -234,8 +236,9 @@ impl L2b {
         self.ctg.push(Ctg { name: name.to_vec(), comm: comm.map(|c| c.to_vec()), len, off });
         self.tot_len += len;
         self.n_pac = self.tot_len.div_ceil(32);
-        if self.pac.len() < self.n_pac as usize {
-            self.pac.resize(self.n_pac as usize, 0);
+        let mut pac = std::mem::take(&mut self.pac).into_vec();
+        if pac.len() < self.n_pac as usize {
+            pac.resize(self.n_pac as usize, 0);
         }
         let (mut ambi_len, mut mask_len) = (0u64, 0u64);
         for (i, &c) in seq.iter().enumerate() {
@@ -252,8 +255,9 @@ impl L2b {
                 self.ambi.push(Intv { st: x - ambi_len, en: x });
                 ambi_len = 0;
             }
-            self.pac[(x >> 5) as usize] |= ((c & 3) as u64) << ((x & 31) * 2);
+            pac[(x >> 5) as usize] |= ((c & 3) as u64) << ((x & 31) * 2);
         }
+        self.pac = pac.into();
     }
 
     /// l2b_import: every record of a FASTA (plain or gzip, "-" for stdin); None when it cannot be opened.
@@ -360,18 +364,68 @@ impl L2b {
             return None;
         }
         // one spare word: get_bases may read the word after the last base
-        l2b.pac = vec![0u64; np + 1];
+        let mut pac = vec![0u64; np + 1];
         // SAFETY: the u64s viewed as bytes (little-endian host; swapped below otherwise).
-        let bytes = unsafe { std::slice::from_raw_parts_mut(l2b.pac.as_mut_ptr() as *mut u8, np * 8) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(pac.as_mut_ptr() as *mut u8, np * 8) };
         r.read_exact(bytes).ok()?;
         if cfg!(target_endian = "big") {
-            for x in l2b.pac.iter_mut() {
+            for x in pac.iter_mut() {
                 *x = u64::from_le(*x);
             }
         }
+        l2b.pac = pac.into();
         // the names and comments, the rest of the file
         let mut data = Vec::new();
         r.read_to_end(&mut data).ok()?;
+        l2b.set_ctgs(&data, lens, len_name, len_comm)?;
+        Some(l2b)
+    }
+
+    /// l2b_load_mmap: the packed sequence stays in the mapped file, as do the soft-masked stretches, which
+    /// mapping does not use (mask is left empty); the rest is small and copied. None as from load, and unless the file is as long as its header says.
+    pub fn load_mmap(path: &[u8], preload: bool) -> Option<L2b> {
+        let m = Arc::new(Map::open(path, preload)?);
+        if m.bytes().get(..4)? != b"L2B\x01" {
+            return None;
+        }
+        let mut h = [0u64; 7];
+        for (i, x) in h.iter_mut().enumerate() {
+            *x = m.u64_at(8 + i * 8)?;
+        }
+        let [n_ctg, tot_len, n_ambi, n_mask, len_name, len_comm, n_pac] = h;
+        // where each part ends, as far as the numbers can be right
+        let mut end = 64u64;
+        let mut part = |n: u64, size: u64| -> Option<usize> {
+            let st = end;
+            end = end.checked_add(n.checked_mul(size)?)?;
+            usize::try_from(st).ok()
+        };
+        let (ctgs, ambi, _mask) = (part(n_ctg, 8)?, part(n_ambi, 16)?, part(n_mask, 16)?);
+        let (pac, names) = (part(n_pac, 8)?, part(len_name, 1)?);
+        part(len_comm, 1)?;
+        if end != m.bytes().len() as u64 {
+            return None;
+        }
+        let mut lens = Vec::with_capacity(n_ctg as usize);
+        let mut off = 0u64;
+        for i in 0..n_ctg as usize {
+            let l = m.u64_at(ctgs + i * 8)?;
+            lens.push((l, off));
+            off = off.wrapping_add(l);
+        }
+        if off != tot_len || n_pac < tot_len.div_ceil(32) {
+            return None;
+        }
+        let iv = |i: usize| Some(Intv { st: m.u64_at(ambi + i * 16)?, en: m.u64_at(ambi + i * 16 + 8)? });
+        let mut l2b = L2b { tot_len, n_pac, ..Default::default() };
+        l2b.ambi = (0..n_ambi as usize).map(iv).collect::<Option<_>>()?;
+        l2b.pac = Words::mapped(&m, pac, n_pac as usize)?;
+        l2b.set_ctgs(&m.bytes()[names..], lens, len_name, len_comm)?;
+        Some(l2b)
+    }
+
+    /// The contigs from their lengths and offsets and the names and comments, NUL-terminated, in data.
+    fn set_ctgs(&mut self, data: &[u8], lens: Vec<(u64, u64)>, len_name: u64, len_comm: u64) -> Option<()> {
         let mut p = 0usize;
         let names = data.get(p..p + len_name as usize)?;
         p += len_name as usize;
@@ -390,12 +444,9 @@ impl L2b {
                 pc += 1;
                 None
             };
-            l2b.ctg.push(Ctg { name, comm, len: l, off: o });
+            self.ctg.push(Ctg { name, comm, len: l, off: o });
         }
-        if pn as u64 != len_name || pc as u64 != len_comm {
-            return None;
-        }
-        Some(l2b)
+        (pn as u64 == len_name && pc as u64 == len_comm).then_some(())
     }
 
     /// l2b_save_pac(fn, l2b, 1): both strands, 2 bits per base most significant first, as the C writes it for its

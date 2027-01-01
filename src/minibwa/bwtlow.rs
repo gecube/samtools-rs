@@ -153,11 +153,13 @@ pub fn build(l2b: &L2b, sa_bit: u32, block: i64, threads: usize) -> Bwt {
         }
         starts.push((st, new_primary));
         let old = std::mem::replace(&mut cur, enc.finish(new_primary));
-        spare = old.data;
+        spare = old.data.into_vec();
         j = st;
     }
     drop(spare);
-    cur.data.truncate(full);
+    let mut data = std::mem::take(&mut cur.data).into_vec();
+    data.truncate(full);
+    cur.data = data.into();
     gen_sa_chains(&mut cur, sa_bit, &starts, n, threads);
     cur
 }
@@ -218,7 +220,7 @@ fn gen_sa_chains(bwt: &mut Bwt, sa_bit: u32, starts: &[(u64, u64)], n: u64, thre
         }
     });
     sa[0] = u64::MAX;
-    bwt.sa = crate::bwt::SaStore::Wide(sa);
+    bwt.sa = crate::bwt::SaStore::Wide(sa.into());
 }
 
 struct SaOut(*mut u64, usize);
