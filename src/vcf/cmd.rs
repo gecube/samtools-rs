@@ -200,7 +200,12 @@ pub fn getopt(args: &[String], opts: &[Opt]) -> Result<(Vec<(String, String)>, V
                     out.push(((found.short as char).to_string(), val));
                     break;
                 }
-                out.push(((found.short as char).to_string(), String::new()));
+                // -W[=FMT]: what follows in the same argument is its value
+                let val = if found.long == "write-index" { &a[j + 1..] } else { "" };
+                out.push(((found.short as char).to_string(), val.to_string()));
+                if !val.is_empty() {
+                    break;
+                }
                 j += 1;
             }
             i += 1;

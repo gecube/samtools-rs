@@ -949,9 +949,90 @@ pub struct Writer {
     plain: Option<Box<dyn Write + Send>>,
     buf: Vec<u8>,
     discard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    index: Option<Box<WIndex>>,
 }
 
+/// -W: the index written beside the output, as `write_index_parse` reads the option's argument.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum IndexFmt {
+    Csi,
+    Tbi,
+}
+
+impl IndexFmt {
+    /// The argument of -W or --write-index, "" when there is none; an error is the C's message.
+    pub fn parse(a: &str) -> Result<IndexFmt, String> {
+        match a.strip_prefix('=').unwrap_or(a) {
+            "csi" => Ok(IndexFmt::Csi),
+            "tbi" => Ok(IndexFmt::Tbi),
+            "" if a.is_empty() => Ok(IndexFmt::Csi),
+            _ => Err(format!("Unsupported index format '{a}'\n")),
+        }
+    }
+}
+
+/// The index being built, and its file. Records are pushed at their place in the uncompressed data; where that is in
+/// the file is known once the blocks are written.
+struct WIndex {
+    w: super::csi::Writing,
+    path: String,
+}
+
+const IDX_DELIM: &str = "##idx##";
+
 impl Writer {
+    /// -W, called before the header is written: where the blocks end is kept from here on.
+    pub fn will_index(&mut self) {
+        if let Some(bg) = &mut self.bg {
+            bg.track_blocks();
+        }
+    }
+
+    /// init_index2, after the header (and `will_index` before it): an index of what follows, `name`.csi or .tbi (a
+    /// TBI only for a VCF), or the file `name` gives after ##idx##.
+    pub fn init_index(&mut self, h: &Header, name: &str, fmt: IndexFmt) -> Result<(), ()> {
+        if name.is_empty() || name == "-" {
+            return Err(());
+        }
+        let mut tbi = fmt == IndexFmt::Tbi && !self.is_bcf;
+        let path = match name.split_once(IDX_DELIM) {
+            Some((_, p)) => {
+                tbi |= p.ends_with(".tbi");
+                p.to_string()
+            }
+            None => format!("{name}.{}", if tbi { "tbi" } else { "csi" }),
+        };
+        let Some(bg) = &mut self.bg else {
+            hts_err!("[E::bcf_idx_init] Indexing is only supported on BGZF-compressed files");
+            return Err(());
+        };
+        let w = super::csi::Writing::new(h, !self.is_bcf, tbi, bg.upos());
+        self.index = Some(Box::new(WIndex { w, path }));
+        Ok(())
+    }
+
+    /// bcf_idx_save, after the last record: the index written. An error gives its name.
+    pub fn save_index(&mut self) -> Result<(), String> {
+        let (Some(x), Some(bg)) = (self.index.take(), &mut self.bg) else { return Ok(()) };
+        let WIndex { w, path } = *x;
+        let end = bg.upos();
+        if bgzf_flushed(bg.flush_block().and_then(|()| bg.wait_blocks())).is_err() {
+            return Err(path);
+        }
+        // where each block starts, uncompressed and in the file; the last is where the next one would
+        let mut blocks = vec![(0, 0)];
+        bg.written_blocks(&mut |u, c| {
+            let &(a, b) = blocks.last().unwrap();
+            blocks.push((a + u as u64, b + c as u64));
+        });
+        // the block the offset is in; one that ends a block is the start of the next, as a reader tells it
+        let data = w.bytes(end, |u| {
+            let (a, b) = blocks[blocks.partition_point(|b| b.0 <= u) - 1];
+            b << 16 | (u - a)
+        });
+        super::csi::write_index_file(&path, &data).map_err(|_| path)
+    }
+
     /// The output as error()'s exit leaves it: what htslib had written stays, what it still held (the hFILE buffer,
     /// the BGZF block being filled) is lost.
     pub fn abandon(self) {
@@ -961,9 +1042,13 @@ impl Writer {
     /// mode is one of "v", "z", "b", "u" (bcftools -O); level -1 is the default; BGZF blocks are compressed on
     /// `threads` threads (--threads), 0 or less for none.
     pub fn create(name: &str, mode: char, level: i32, threads: i32) -> io::Result<Writer> {
-        let n = threads.max(0) as usize;
+        let name = name.split_once(IDX_DELIM).map_or(name, |n| n.0);
         let path = if name.is_empty() || name == "-" { None } else { Some(name) };
-        let hf = HFile::new(open_out(path)?, path);
+        Ok(Writer::on(HFile::new(open_out(path)?, path), mode, level, threads))
+    }
+
+    fn on(hf: HFile, mode: char, level: i32, threads: i32) -> Writer {
+        let n = threads.max(0) as usize;
         let discard = hf.discard.clone();
         let out: Box<dyn Write + Send> = Box::new(hf);
         let lvl = |l: i32| if l < 0 { None } else { Some(l.min(9) as u8) };
@@ -973,7 +1058,7 @@ impl Writer {
             'u' => (true, Some(BgzfOut::new(out, Some(0), n)), None),
             _ => (false, None, Some(out)),
         };
-        Ok(Writer { is_bcf, bg, plain, buf: Vec::new(), discard })
+        Writer { is_bcf, bg, plain, buf: Vec::new(), discard, index: None }
     }
 
     fn out(&mut self, b: &[u8]) -> io::Result<()> {
@@ -1041,7 +1126,11 @@ impl Writer {
         }
         .map_err(|_| ());
         self.buf = buf;
-        res
+        res?;
+        if let (Some(x), Some(bg)) = (&mut self.index, &mut self.bg) {
+            x.w.push(h, r.rid, r.pos, r.pos + r.rlen, bg.upos())?;
+        }
+        Ok(())
     }
 
     pub fn write_raw(&mut self, b: &[u8]) -> io::Result<()> {
@@ -1060,12 +1149,17 @@ impl Writer {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
     /// A file that takes `.0` bytes, as on a full disk.
-    struct Full(usize, Arc<Mutex<Vec<u8>>>);
+    pub struct Full(pub usize, pub Arc<Mutex<Vec<u8>>>);
+
+    /// An output on such a disk.
+    pub fn full_disk(room: usize, mode: char) -> Writer {
+        Writer::on(HFile::new(Box::new(Full(room, Arc::default())), None), mode, -1, 0)
+    }
 
     impl Write for Full {
         fn write(&mut self, b: &[u8]) -> io::Result<usize> {
