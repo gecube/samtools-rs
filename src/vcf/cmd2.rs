@@ -834,7 +834,7 @@ pub fn main_sort(args: &[String]) -> i32 {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    let mut w = match Writer::create(&out, mode, level) {
+    let mut w = match Writer::create(&out, mode, level, 0) {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),
     };
@@ -1018,7 +1018,7 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    let mut w = match Writer::create(&o.out, mode, level) {
+    let mut w = match Writer::create(&o.out, mode, level, o.n_threads) {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", o.out, e)),
     };
@@ -1523,9 +1523,10 @@ pub fn main_filter(args: &[String]) -> i32 {
         String::new(),
         String::new(),
     );
-    let (mut reg_file, mut tgt_file, mut no_version) = (false, false, false);
+    let (mut reg_file, mut tgt_file, mut no_version, mut n_threads) = (false, false, false, 0i32);
     for (n, a) in ps {
         match n.as_str() {
+            "threads" => n_threads = crate::getopt::strtol(a.as_bytes(), 0).0 as i32,
             "e" => excl = a,
             "i" => incl = a,
             "S" => set_gt = a,
@@ -1555,6 +1556,7 @@ pub fn main_filter(args: &[String]) -> i32 {
         Ok(s) => s,
         Err(e) => return fail(&format!("{}\n", e)),
     };
+    src.r.inflate_on(n_threads);
     let expr = if incl.is_empty() { excl.clone() } else { incl.clone() };
     let mut filt = None;
     if !expr.is_empty() {
@@ -1597,7 +1599,7 @@ pub fn main_filter(args: &[String]) -> i32 {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    let mut w = match Writer::create(&out, md, level) {
+    let mut w = match Writer::create(&out, md, level, n_threads) {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),
     };

@@ -1724,7 +1724,7 @@ fn main_view(args: &[String]) -> i32 {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    let mut w = match Writer::create(&out, mode, level) {
+    let mut w = match Writer::create(&out, mode, level, n_threads) {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),
     };

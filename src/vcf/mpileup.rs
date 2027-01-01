@@ -1303,6 +1303,7 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
     let mut fasta: Option<Fasta> = None;
     let mut noref = false;
     let mut record_cmd_line = true;
+    let mut n_threads = 0i32;
     let mut reg_fname: Option<String> = None;
     let mut reg_is_file = false;
     let mut output_type = 'v';
@@ -1349,7 +1350,7 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
             }
             "no-reference" => noref = true,
             "no-version" => record_cmd_line = false,
-            "threads" => {}
+            "threads" => n_threads = crate::getopt::strtol(v.as_bytes(), 0).0 as i32,
             "v" => {
                 if let Err(m) = super::cmd::apply_verbosity(v) {
                     return super::cmd::fail(&m);
@@ -1451,7 +1452,7 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
         eprintln!("[mpileup-call] -o/--output is not accepted in the mpileup part (call writes the output)");
         return 255;
     }
-    run(conf, files, bsmpl, fasta, fai_fname, record_cmd_line, reg_fname, reg_is_file, (output_type, clevel), output_fname, args, sink)
+    run(conf, files, bsmpl, fasta, fai_fname, record_cmd_line, reg_fname, reg_is_file, (output_type, clevel, n_threads), output_fname, args, sink)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1464,7 +1465,7 @@ fn run(
     record_cmd_line: bool,
     reg_fname: Option<String>,
     reg_is_file: bool,
-    (output_type, clevel): (char, i32),
+    (output_type, clevel, n_threads): (char, i32, i32),
     output_fname: Option<String>,
     args: &[String],
     sink: Option<Box<dyn MpOut>>,
@@ -1615,7 +1616,7 @@ fn run(
                     return 255;
                 }
             };
-            let opened = Writer::create(output_fname.as_deref().unwrap_or("-"), mode, level);
+            let opened = Writer::create(output_fname.as_deref().unwrap_or("-"), mode, level, n_threads);
             match opened {
                 Ok(w) => Out::W(w),
                 Err(e) => {

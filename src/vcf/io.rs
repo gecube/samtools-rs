@@ -7,6 +7,8 @@ use super::rec::*;
 use crate::hts::{open_src, Src};
 use crate::out::{open_out, BgzfOut};
 use crate::textin::Gunzip;
+use crate::tpool::Pool;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,11 +25,89 @@ pub enum OpenErr {
     Io(io::Error),
 }
 
+/// A BGZF block as read, before it is inflated.
+enum Frame {
+    /// The whole block is in the buffer; its deflate data starts at this offset (8 bytes of CRC and length follow it).
+    Block(usize),
+    /// The end of the data.
+    End,
+    /// The data ended within the block: in its header or not, the bytes there were, the bytes wanted.
+    Cut(bool, usize, usize),
+}
+
+/// A block read ahead of the caller, in file order.
+enum Ahead {
+    /// Given to the threads; the block's address and the next one's.
+    Block(u64, u64),
+    End,
+    Cut(bool, usize, usize),
+    Err(io::Error),
+}
+
+/// (the block, where its deflate data starts, a buffer for its data)
+type IJob = (Vec<u8>, usize, Vec<u8>);
+type IRes = (Vec<u8>, Vec<u8>, io::Result<()>);
+
+/// Blocks inflated on threads: the caller reads them, and takes their data in order.
+struct Inflater {
+    pool: Pool<IJob, IRes>,
+    queue: VecDeque<Ahead>,
+    /// Blocks in flight at most: two at the start and after a seek (a region may need no more), then up to `max`.
+    depth: usize,
+    max: usize,
+    spare: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Inflater {
+    fn new(threads: usize) -> Inflater {
+        let pool = Pool::new(threads, |(frame, at, mut data): IJob| {
+            thread_local!(static DEC: std::cell::RefCell<libdeflater::Decompressor> = std::cell::RefCell::new(libdeflater::Decompressor::new()));
+            data.clear();
+            let r = DEC.with(|d| inflate(&mut d.borrow_mut(), &frame, at, &mut data));
+            (frame, data, r)
+        });
+        Inflater { pool, queue: VecDeque::new(), depth: 2, max: 8 * threads.max(1), spare: Vec::new() }
+    }
+
+    /// Forgets what was read ahead (a seek).
+    fn clear(&mut self) {
+        while let Some((f, d, _)) = self.pool.next_result_wait() {
+            self.spare.push((f, d));
+        }
+        self.queue.clear();
+        self.depth = 2;
+    }
+}
+
+fn bad_block() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "bad BGZF block")
+}
+
+/// Appends the data of a block to `out`, which is left as it was on an error.
+fn inflate(dec: &mut libdeflater::Decompressor, frame: &[u8], at: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    let end = frame.len() - 8;
+    let crc = u32::from_le_bytes(frame[end..end + 4].try_into().unwrap());
+    let start = out.len();
+    out.resize(start + 65536, 0);
+    let r = match dec.deflate_decompress(&frame[at..end], &mut out[start..]) {
+        Ok(k) if libdeflater::crc32(&out[start..start + k]) == crc => Ok(k),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "CRC32 checksum mismatch")),
+        Err(_) => Err(bad_block()),
+    };
+    out.truncate(start + *r.as_ref().unwrap_or(&0));
+    r.map(|_| ())
+}
+
 /// BGZF blocks read one by one: (compressed address, data). Empty blocks are skipped as htslib does for tell.
 struct Blocks {
     src: Src,
+    /// The address after the last block handed on.
     addr: u64,
+    /// The address after the last block read from the file: past `addr` when blocks are read ahead.
+    raddr: u64,
     dec: libdeflater::Decompressor,
+    frame: Vec<u8>,
+    ahead: Option<Inflater>,
     ateof: bool,
     /// fp->last_block_eof: the last block read was empty (as the EOF block is).
     last_empty: bool,
@@ -42,10 +122,10 @@ struct Blocks {
 }
 
 impl Blocks {
-    fn read_exactish(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_exactish(src: &mut Src, buf: &mut [u8]) -> io::Result<usize> {
         let mut n = 0;
         while n < buf.len() {
-            match self.src.read(&mut buf[n..]) {
+            match src.read(&mut buf[n..]) {
                 Ok(0) => break,
                 Ok(k) => n += k,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -55,18 +135,101 @@ impl Blocks {
         Ok(n)
     }
 
-    /// The next block with data: Ok(Some((addr, data))), Ok(None) at EOF, Err on a damaged block.
-    fn next(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
+    /// Reads the next block of the file into `b`.
+    fn read_frame(&mut self, b: &mut Vec<u8>) -> io::Result<Frame> {
+        b.clear();
+        b.resize(18, 0);
+        let n = Self::read_exactish(&mut self.src, b)?;
+        if n == 0 {
+            return Ok(Frame::End);
+        }
+        if n < 18 {
+            return Ok(Frame::Cut(true, n, 0));
+        }
+        if b[0] != 0x1f || b[1] != 0x8b || b[2] != 8 || b[3] & 4 == 0 {
+            return Err(bad_block());
+        }
+        let xlen = u16::from_le_bytes([b[10], b[11]]) as usize;
+        if xlen < 6 || b[12] != b'B' || b[13] != b'C' {
+            return Err(bad_block());
+        }
+        let bsize = u16::from_le_bytes([b[16], b[17]]) as usize + 1;
+        if bsize < 18 + 8 + (xlen - 6) {
+            return Err(bad_block());
+        }
+        b.resize(bsize, 0);
+        let got = Self::read_exactish(&mut self.src, &mut b[18..])?;
+        if got < bsize - 18 {
+            return Ok(Frame::Cut(false, got, bsize - 18));
+        }
+        self.raddr += bsize as u64;
+        Ok(Frame::Block(12 + xlen))
+    }
+
+    /// Reads blocks and gives them to the threads, up to the depth or the end of the data.
+    fn read_ahead(&mut self, a: &mut Inflater) {
+        while a.queue.len() < a.depth && !matches!(a.queue.back(), Some(Ahead::End | Ahead::Cut(..) | Ahead::Err(_))) {
+            let (mut frame, data) = a.spare.pop().unwrap_or_default();
+            let addr = self.raddr;
+            a.queue.push_back(match self.read_frame(&mut frame) {
+                Ok(Frame::Block(at)) => {
+                    a.pool.dispatch((frame, at, data));
+                    Ahead::Block(addr, self.raddr)
+                }
+                Ok(Frame::End) => Ahead::End,
+                Ok(Frame::Cut(h, got, want)) => Ahead::Cut(h, got, want),
+                Err(e) => Ahead::Err(e),
+            });
+        }
+    }
+
+    /// The next block, its data appended to `out`: its address, None at the end of the data.
+    fn next_any(&mut self, out: &mut Vec<u8>) -> io::Result<Option<u64>> {
+        let base = self.addr;
+        let Some(mut a) = self.ahead.take() else {
+            let mut frame = std::mem::take(&mut self.frame);
+            let r = self.read_frame(&mut frame);
+            let r = match r {
+                Ok(Frame::Block(at)) => {
+                    self.addr = self.raddr;
+                    inflate(&mut self.dec, &frame, at, out).map(|_| Some(base))
+                }
+                Ok(Frame::End) => Ok(None),
+                Ok(Frame::Cut(h, got, want)) => Err(self.cut(h, got, want)),
+                Err(e) => Err(e),
+            };
+            self.frame = frame;
+            return r;
+        };
+        self.read_ahead(&mut a);
+        let r = match a.queue.pop_front() {
+            Some(Ahead::Block(addr, next)) => {
+                let (frame, data, r) = a.pool.next_result_wait().expect("a block given to the threads");
+                self.addr = next;
+                out.extend_from_slice(&data);
+                a.spare.push((frame, data));
+                a.depth = (a.depth + 1).min(a.max);
+                r.map(|_| Some(addr))
+            }
+            Some(Ahead::End) | None => Ok(None),
+            Some(Ahead::Cut(h, got, want)) => Err(self.cut(h, got, want)),
+            Some(Ahead::Err(e)) => Err(e),
+        };
+        self.ahead = Some(a);
+        r
+    }
+
+    /// The next block with data, appended to `out`: Ok(Some(addr)), Ok(None) at EOF, Err on a damaged block.
+    fn next(&mut self, out: &mut Vec<u8>) -> io::Result<Option<u64>> {
         if self.errcode != 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
         if self.ateof {
             return Ok(None);
         }
+        let had = out.len();
         loop {
-            let mut h = [0u8; 18];
-            let n = self.read_exactish(&mut h)?;
-            if n == 0 {
+            let Some(addr) = self.next_any(out)? else {
                 self.ateof = true;
                 // bgzf_read_block at the end of the data: a last block with data means there was no EOF block.
                 if !self.last_empty && !self.no_eof_block {
@@ -74,42 +237,11 @@ impl Blocks {
                     crate::hts::hts_log_warning("bgzf_read_block", "EOF marker is absent. The input may be truncated");
                 }
                 return Ok(None);
+            };
+            self.last_empty = out.len() == had;
+            if !self.last_empty {
+                return Ok(Some(addr));
             }
-            let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad BGZF block");
-            if n < 18 {
-                return Err(self.cut(true, n, 0));
-            }
-            if h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 || h[3] & 4 == 0 {
-                return Err(bad());
-            }
-            let xlen = u16::from_le_bytes([h[10], h[11]]) as usize;
-            if xlen < 6 || h[12] != b'B' || h[13] != b'C' {
-                return Err(bad());
-            }
-            let bsize = u16::from_le_bytes([h[16], h[17]]) as usize + 1;
-            if bsize < 18 + 8 + (xlen - 6) {
-                return Err(bad());
-            }
-            let mut rest = vec![0u8; bsize - 18];
-            let got = self.read_exactish(&mut rest)?;
-            if got < rest.len() {
-                return Err(self.cut(false, got, rest.len()));
-            }
-            let base = self.addr;
-            self.addr += bsize as u64;
-            let cdata = &rest[xlen - 6..rest.len() - 8];
-            let crc = u32::from_le_bytes(rest[rest.len() - 8..rest.len() - 4].try_into().unwrap());
-            let mut out = vec![0u8; 65536];
-            let k = self.dec.deflate_decompress(cdata, &mut out).map_err(|_| bad())?;
-            out.truncate(k);
-            if libdeflater::crc32(&out) != crc {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "CRC32 checksum mismatch"));
-            }
-            self.last_empty = out.is_empty();
-            if out.is_empty() {
-                continue;
-            }
-            return Ok(Some((base, out)));
         }
     }
 
@@ -132,8 +264,11 @@ impl Blocks {
     }
 
     fn seek(&mut self, addr: u64) -> io::Result<()> {
+        if let Some(a) = &mut self.ahead {
+            a.clear();
+        }
         self.src.seek(SeekFrom::Start(addr))?;
-        self.addr = addr;
+        (self.addr, self.raddr) = (addr, addr);
         self.ateof = false;
         Ok(())
     }
@@ -231,7 +366,10 @@ impl Reader {
                 r.bg = Some(Blocks {
                     src,
                     addr: 0,
+                    raddr: 0,
                     dec: libdeflater::Decompressor::new(),
+                    frame: Vec::new(),
+                    ahead: None,
                     ateof: false,
                     last_empty: false,
                     no_eof_block: false,
@@ -300,11 +438,23 @@ impl Reader {
         }
     }
 
-    /// What --threads changes for reading (bcf_sr_set_threads, hts_set_threads): how a BGZF block cut short is
-    /// reported.
+    /// --threads of a command that sets them on its input (bcf_sr_set_threads, hts_set_threads): BGZF blocks are
+    /// inflated on `n` threads, and one cut short is reported as htslib's multithreaded reader does.
     pub fn set_threads(&mut self, n: i32) {
+        self.inflate_on(n);
         if let Some(bg) = &mut self.bg {
             bg.mt = n > 0;
+        }
+    }
+
+    /// --threads of a command that gives them to its output only: the input's blocks are inflated on `n` threads too,
+    /// with the single-threaded reader's reports.
+    pub fn inflate_on(&mut self, n: i32) {
+        if let Some(bg) = &mut self.bg
+            && n > 0
+            && bg.ahead.is_none()
+        {
+            bg.ahead = Some(Inflater::new(n as usize));
         }
     }
 
@@ -337,18 +487,18 @@ impl Reader {
         if self.err.is_some() {
             return false;
         }
+        // what is left of the blocks before goes to the front; positions stay where they are (blk_off0 + blk_pos)
+        let carry = self.blk.len() - self.blk_pos;
+        self.blk.copy_within(self.blk_pos.., 0);
+        self.blk.truncate(carry);
+        self.blk_off0 += self.blk_pos as i64;
+        self.blk_pos = 0;
         let bg = self.bg.as_mut().unwrap();
-        match bg.next() {
-            Ok(Some((addr, data))) => {
-                let next_addr = bg.addr;
-                let carry: Vec<u8> = self.blk[self.blk_pos..].to_vec();
-                let carry_len = carry.len();
-                self.blk = carry;
-                self.blk.extend_from_slice(&data);
-                self.blk_pos = 0;
+        match bg.next(&mut self.blk) {
+            Ok(Some(addr)) => {
                 self.blk_base = addr;
-                self.blk_off0 = -(carry_len as i64);
-                self.next_tell = next_addr << 16;
+                self.blk_off0 = -(carry as i64);
+                self.next_tell = bg.addr << 16;
                 true
             }
             Ok(None) => {
@@ -774,17 +924,19 @@ impl Writer {
         self.discard.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// mode is one of "v", "z", "b", "u" (bcftools -O); level -1 is the default.
-    pub fn create(name: &str, mode: char, level: i32) -> io::Result<Writer> {
+    /// mode is one of "v", "z", "b", "u" (bcftools -O); level -1 is the default; BGZF blocks are compressed on
+    /// `threads` threads (--threads), 0 or less for none.
+    pub fn create(name: &str, mode: char, level: i32, threads: i32) -> io::Result<Writer> {
+        let n = threads.max(0) as usize;
         let path = if name.is_empty() || name == "-" { None } else { Some(name) };
         let hf = HFile::new(open_out(path)?, path);
         let discard = hf.discard.clone();
         let out: Box<dyn Write + Send> = Box::new(hf);
         let lvl = |l: i32| if l < 0 { None } else { Some(l.min(9) as u8) };
         let (is_bcf, bg, plain) = match mode {
-            'z' => (false, Some(BgzfOut::new(out, lvl(level), 0)), None),
-            'b' => (true, Some(BgzfOut::new(out, lvl(level), 0)), None),
-            'u' => (true, Some(BgzfOut::new(out, Some(0), 0)), None),
+            'z' => (false, Some(BgzfOut::new(out, lvl(level), n)), None),
+            'b' => (true, Some(BgzfOut::new(out, lvl(level), n)), None),
+            'u' => (true, Some(BgzfOut::new(out, Some(0), n)), None),
             _ => (false, None, Some(out)),
         };
         Ok(Writer { is_bcf, bg, plain, buf: Vec::new(), discard })
@@ -870,5 +1022,105 @@ impl Writer {
             p.flush()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HDR: &str = "##fileformat=VCFv4.2\n##contig=<ID=c>\n##INFO=<ID=S,Number=1,Type=String,Description=\"s\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+
+    /// A BGZF VCF of `n` records, some longer than a block, in blocks that end anywhere, some of them empty; the
+    /// offsets of its blocks.
+    fn file(path: &str, n: u32) -> Vec<u64> {
+        let mut x = 7u64;
+        let mut rnd = |m: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % m
+        };
+        let mut text = HDR.as_bytes().to_vec();
+        for i in 0..n {
+            let long = if rnd(50) == 0 { 150_000 } else { 300 };
+            let s: String = (0..rnd(long)).map(|_| (b'a' + rnd(26) as u8) as char).collect();
+            text.extend_from_slice(format!("c\t{}\t.\tA\tC\t.\t.\tS=x{s}\n", i + 1).as_bytes());
+        }
+        let (mut out, mut at, mut p) = (Vec::new(), Vec::new(), 0);
+        while p < text.len() {
+            let k = [0, 1, 200, 5000, 60000][rnd(5) as usize].min(text.len() - p);
+            at.push(out.len() as u64);
+            if k == 0 {
+                out.extend_from_slice(&crate::out::BGZF_EOF);
+            }
+            out.extend_from_slice(&crate::out::bgzf_blocks(&text[p..p + k]).unwrap());
+            p += k;
+        }
+        out.extend_from_slice(&crate::out::BGZF_EOF);
+        std::fs::write(path, out).unwrap();
+        at
+    }
+
+    /// Every line with the offset after it, then how the reading ended.
+    fn lines(r: &mut Reader, most: usize) -> Vec<(Vec<u8>, u64)> {
+        let mut v = Vec::new();
+        while v.len() < most {
+            match r.read_raw_line().map(|l| l.map(|l| l.to_vec())) {
+                Ok(Some(l)) => v.push((l, r.tell())),
+                Ok(None) => {
+                    v.push((b"end".to_vec(), r.tell()));
+                    break;
+                }
+                Err(e) => {
+                    v.push((format!("{:?} {}", e.kind(), r.bgzf_failed()).into_bytes(), 0));
+                    break;
+                }
+            }
+        }
+        v
+    }
+
+    fn open(path: &str, threads: i32) -> Option<Reader> {
+        let mut r = Reader::open(path).ok()?;
+        r.inflate_on(threads);
+        Some(r)
+    }
+
+    #[test]
+    fn threads_read_what_one_does() {
+        let dir = std::env::temp_dir().join(format!("vcfio{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.vcf.gz");
+        let p = p.to_str().unwrap();
+        let blocks = file(p, 600);
+        let whole = lines(&mut open(p, 0).unwrap(), usize::MAX);
+        assert_eq!(whole.len(), 601);
+        for n in [1, 2, 5] {
+            assert!(lines(&mut open(p, n).unwrap(), usize::MAX) == whole, "{n} threads");
+        }
+        // seeks, each after some lines have been read
+        let (mut one, mut many) = (open(p, 0).unwrap(), open(p, 3).unwrap());
+        for i in 0..200 {
+            let voff = if i % 20 == 19 { blocks[i % blocks.len()] << 16 } else { whole[i * 37 % 600].1 };
+            assert_eq!(one.seek(voff).is_ok(), many.seek(voff).is_ok());
+            let (a, b) = (lines(&mut one, i % 7 + 1), lines(&mut many, i % 7 + 1));
+            assert!(a == b, "after a seek to {voff}");
+        }
+        // cut short or damaged anywhere
+        let good = std::fs::read(p).unwrap();
+        let q = dir.join("b.vcf.gz");
+        let q = q.to_str().unwrap();
+        for i in 0..120 {
+            let at = blocks[2 + i * 11 % (blocks.len() - 2)] as usize + [0, 5, 18, 40][i % 4];
+            let mut bad = good.clone();
+            if i % 3 == 0 { bad[at] ^= 0x5a } else { bad.truncate(at) }
+            std::fs::write(q, bad).unwrap();
+            let (a, b) = (open(q, 0), open(q, 4));
+            assert_eq!(a.is_some(), b.is_some());
+            if let (Some(mut a), Some(mut b)) = (a, b) {
+                assert!(lines(&mut a, usize::MAX) == lines(&mut b, usize::MAX), "damaged at {at}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

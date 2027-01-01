@@ -207,6 +207,7 @@ struct Args {
     sex2ploidy_prev: Vec<i32>,
     nsex: usize,
     record_cmd_line: bool,
+    n_threads: i32,
 }
 
 /// parse_ped_samples: the "name sex" lines, or None when this is not a PED file.
@@ -575,6 +576,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
         sex2ploidy_prev: Vec::new(),
         nsex: 0,
         record_cmd_line: true,
+        n_threads: 0,
     };
     let mut aux_flag: u32 = 0;
     let mut output_tags: u32 = 0;
@@ -682,7 +684,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
             "t" | "T" => a.targets = Some(v),
             "s" => (a.samples_fname, a.samples_is_file) = (Some(v), false),
             "S" => (a.samples_fname, a.samples_is_file) = (Some(v), true),
-            "threads" => {}
+            "threads" => a.n_threads = crate::getopt::strtol(v.as_bytes(), 0).0 as i32,
             "no-version" => a.record_cmd_line = false,
             "regions-overlap" => {}
             "W" => return Err("Error: --write-index is not supported by this port\n".into()),
@@ -782,7 +784,10 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
             Input::Fused(fin)
         }
         None => match Source::open(&bcf_fname, &a.regions, a.regions_is_file, "", false) {
-            Ok(s) => Input::File(s),
+            Ok(mut s) => {
+                s.r.inflate_on(a.n_threads);
+                Input::File(s)
+            }
             Err(e) => {
                 let e = if bcf_fname == "-" { e.replacen("Failed to read from -:", "Failed to read from standard input:", 1) } else { e };
                 return Err(format!("{}\n", e));
@@ -932,7 +937,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
     let (mode, level) = wmode(a.output_type, &a.output_fname, a.clevel)?;
     // error() exits without hts_close: what htslib still had buffered never reaches the output, so the writer
     // is only closed on success (an early return leaves it unflushed).
-    let mut w = std::mem::ManuallyDrop::new(match Writer::create(&a.output_fname, mode, level) {
+    let mut w = std::mem::ManuallyDrop::new(match Writer::create(&a.output_fname, mode, level, a.n_threads) {
         Ok(w) => w,
         Err(e) => return Err(format!("Error: cannot write to \"{}\": {}\n", a.output_fname, e)),
     });
