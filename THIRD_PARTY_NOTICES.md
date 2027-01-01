@@ -1,6 +1,6 @@
 # Third-party notices
 
-Most of this port's logic is ported from the C sources of htslib 1.25, samtools 1.25 and bcftools 1.25, and (the `minibwa` binary) of minibwa r429 with the libsais it bundles, function by function. The files it derives from are listed below with the notice at the top of each, as it stands; the ported parts stay under them. They are under the MIT/Expat licence, except htslib's `header.c` and its CRAM code (`cram/`, 3-clause BSD) and the htscodecs library bundled with htslib (3-clause BSD; its rANS state code and range coder are public domain), and libsais (Apache-2.0).
+Most of this port's logic is ported from the C sources of htslib 1.25, samtools 1.25 and bcftools 1.25, and (the `minibwa` binary) of minibwa r429 with the libsais it bundles, function by function. The files it derives from are listed below with the notice at the top of each, as it stands; the ported parts stay under them. They are under the MIT/Expat licence, except htslib's `header.c` and its CRAM code (`cram/`, 3-clause BSD), the htscodecs library bundled with htslib (3-clause BSD; its rANS state code and range coder are public domain), the LZ4 bundled with samtools (`lz4/lz4.c`, 2-clause BSD), and libsais (Apache-2.0).
 
 The Rust crates compiled into the binary, and libdeflate inside libdeflate-sys, are listed with their licences in THIRD_PARTY_LICENSES.txt.
 
@@ -1670,6 +1670,75 @@ DEALINGS IN THE SOFTWARE
 
 Estimate library size derived from Picard DuplicationMetrics.java
 Copyright (c) 2009,2018 The Broad Institute.  MIT license.
+*/
+```
+
+### tmp_file.c
+
+```
+/*
+    tmp_file.c - write to and read from a temporary binary file
+    for fast storage plus added compression.
+
+    Copyright (C) 2017, 2018 Genome Research Ltd.
+
+    Author: Andrew Whitwham <aw7@sanger.ac.uk>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE
+*/
+```
+
+### lz4/lz4.c
+
+```
+/*
+   LZ4 - Fast LZ compression algorithm
+   Copyright (C) 2011-2017, Yann Collet.
+
+   BSD 2-Clause License (http://www.opensource.org/licenses/bsd-license.php)
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are
+   met:
+
+       * Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+       * Redistributions in binary form must reproduce the above
+   copyright notice, this list of conditions and the following disclaimer
+   in the documentation and/or other materials provided with the
+   distribution.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+   "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+   LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+   A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+   OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+   LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+   DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+   THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+   (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+   You can contact the author at :
+    - LZ4 homepage : http://www.lz4.org
+    - LZ4 source repository : https://github.com/lz4/lz4
 */
 ```
 
