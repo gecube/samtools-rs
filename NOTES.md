@@ -137,6 +137,18 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   once, and the output does not depend on `-@`. Duplicates may be missed, as with any `-l` that is too small; `-l` of
   at least the longest read finds them all.
 
+- `sort` leaves no temporary files behind. samtools removes them once they are merged, so a sort that is killed, by a
+  signal or by the reader of its output going away (`sort in.bam | head`), leaves all it has written: 12 files with
+  124 MB of a 126 MB BAM with `-m 30M` ([samtools#932](https://github.com/samtools/samtools/issues/932) is the same in
+  collate). The port removes each file's name as soon as it has made it and reads the file back through the handle it
+  wrote it with (tempfile.rs `TempFile`), so the space is given back however the process ends, by SIGKILL too; only a
+  kill between the two calls, microseconds apart, leaves an empty file. The names, the messages that name them, the
+  exit status, the signal it dies of and the output are samtools'. While sort runs the files do not show in the folder
+  (`lsof +L1` lists them). They stay open until they are merged, where samtools opens 32 or so at a time: never more
+  than the 65 that samtools needs at the most, and the same least `ulimit -n` at `-m 30M` and `-m 2M`, but up to 31
+  more than samtools at the peak of a sort that writes more than 65 of them. On a file system that does not remove an
+  open file they keep their names, and go when they are merged or sort fails.
+
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
   definition or the header container, nothing after the file definition, a major version above 4, a bad container
   or block CRC, no blocks, an unknown block compression method, a SAM header longer than its block, a container
