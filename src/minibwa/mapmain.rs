@@ -13,7 +13,7 @@ use crate::kseq::{bseq_open, bseq_read, bseq_read_frag, qname_same, BSeq, BSeqFi
 use crate::l2b::L2b;
 use crate::opt::*;
 use crate::align::{D2Batch, D2Mode};
-use crate::gpu::{Arena, D2Gpu, D2Job, D2Task, Gpu, Job};
+use crate::gpu::{Arena, D2Bufs, D2Gpu, D2Job, Gpu, Job};
 use crate::pe::{matesw_scoring, pair, pestat, FillRef, PairBuf, PeStat, RescueMode};
 use crate::util::{c_atof, c_atoi, c_strtod, c_strtol, die_abort, parse_num, percent_cpu, realtime, NT4};
 use std::io::Write;
@@ -199,11 +199,9 @@ enum Pending {
 /// A batch's extension-DP calls on the GPU, and its reads between map_sai_pre and map_sai_post.
 struct D2Pending {
     states: Vec<ReadState>,
-    tasks: Vec<D2Task>,
-    seq: Vec<u8>,
-    base: Vec<usize>, // per thread, its first call in tasks
+    base: Vec<usize>, // per thread, its first call in the job
+    calls: Option<D2Bufs>, // until the GPU has them
     job: Option<D2Job>,
-    submitted: bool,
     bid: u64,
 }
 
@@ -453,41 +451,48 @@ fn d2_start(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], gpu: &D2Gp
             // SAFETY: read r belongs to this sub-batch only.
             let rs = unsafe { st.get(r) };
             let t0 = b.mb.al.d2.tasks.len();
+            // mapped in the thread's buffers; the read waits for the GPU with what it needs and no more: its hits and
+            // anchors without the room they grew into, and its bases are made again
+            (rs.a, rs.seq) = (std::mem::take(&mut b.mb.v), std::mem::take(&mut b.mb.seq));
             map_sai_pre(&oa, &idx.l2b, &idx.bwt, t.seq.len() as i64, &t.seq, &mut u, Some(sa), &mut b.mb, &t.name, rs);
+            let a = if rs.hit.is_empty() { Vec::new() } else { rs.a.as_slice().into() };
+            b.mb.v = std::mem::replace(&mut rs.a, a);
+            b.mb.v.clear();
+            b.mb.seq = std::mem::take(&mut rs.seq);
+            rs.hit.shrink_to_fit();
             (rs.d2_st, rs.d2_en, rs.d2_tid) = (t0 as u32, b.mb.al.d2.tasks.len() as u32, b.tid as u32);
             u.clear();
             b.sai[k] = u;
         }
         b.mb.al.d2.mode = D2Mode::Off;
     });
-    // the threads' calls one after the other, with their bytes
+    // the threads' calls one after the other, with their bytes, where the GPU reads them; each thread's copy is freed
+    // as it goes, with room for as many (and a quarter more) for the next batch, which it gets a page at a time
     let n: usize = bufs.iter().map(|b| b.mb.al.d2.tasks.len()).sum();
     let l: usize = bufs.iter().map(|b| b.mb.al.d2.seq.len()).sum();
-    let mut tasks = Vec::with_capacity(n);
-    let mut seq = Vec::with_capacity(l);
+    let mut calls = gpu.bufs(n, l);
     let mut base = vec![0usize; bufs.len()];
     for b in bufs.iter_mut() {
         let d = &mut b.mb.al.d2;
-        base[b.tid] = tasks.len();
-        let off = seq.len() as u32;
-        tasks.extend(d.tasks.iter().map(|t| D2Task { q_off: t.q_off + off, t_off: t.t_off + off, ..*t }));
-        seq.extend_from_slice(&d.seq);
-        d.tasks.clear();
-        d.seq.clear();
+        base[b.tid] = calls.as_ref().map_or(0, |c| c.n_task());
+        if calls.as_mut().is_some_and(|c| !c.push(&d.tasks, &d.seq)) {
+            calls = None;
+        }
+        d.tasks = Vec::with_capacity(d.tasks.len() + d.tasks.len() / 4);
+        d.seq = Vec::with_capacity(d.seq.len() + d.seq.len() / 4);
     }
-    let job = if early { gpu.submit(&tasks, &seq) } else { None }; // else in d2_submit
-    D2Pending { states, tasks, seq, base, job, submitted: early, bid }
+    let job = if early { calls.take().and_then(|c| gpu.submit(c, false)) } else { None }; // else in d2_submit
+    D2Pending { states, base, calls, job, bid }
 }
 
 /// Starts the GPU on a collected batch's calls (after the batch before it has paired, so that a rescue job of that
 /// batch does not wait behind this one).
 fn d2_submit(p: &mut Option<Pending>, acc: Option<&Accel>) {
     if let (Some(Pending::Map(d)), Some(gpu)) = (p.as_mut(), acc.and_then(|a| a.d2)) {
-        if !d.submitted {
+        if let Some(c) = d.calls.take() {
             // whole: with mate rescue on the GPU, rescue jobs between its chunks made the chunks small (their time
             // counts in a chunk's), and the GPU took 45% longer on the extension than with one job (8M pairs, M4 Pro)
-            d.job = gpu.submit_whole(&d.tasks, &d.seq);
-            d.submitted = true;
+            d.job = gpu.submit(c, true);
         }
     }
 }
@@ -523,15 +528,13 @@ fn d2_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut d: D2
         st.jobs += 1;
         st.share += share;
     }
-    let batch = D2Batch {
-        task: d.tasks.as_ptr(),
-        n_task: d.tasks.len(),
-        seq: d.seq.as_ptr(),
-        n_seq: d.seq.len(),
-        out: match out {
-            Some((o, len)) if len == d.tasks.len() * crate::gpu::D2_OUT_N => o,
-            _ => std::ptr::null(),
-        },
+    // without answers every call is the CPU's
+    let batch = match (&d.job, out) {
+        (Some(j), Some((out, len))) if len == j.calls().0.len() * crate::gpu::D2_OUT_N => {
+            let (task, seq) = j.calls();
+            D2Batch { task: task.as_ptr(), n_task: task.len(), seq: seq.as_ptr(), n_seq: seq.len(), out }
+        }
+        _ => D2Batch::default(),
     };
     let n_seq = s.seqs.len();
     let hits = Slots(s.hits.as_mut_ptr(), n_seq);
@@ -547,7 +550,11 @@ fn d2_finish(opt: &Opt, idx: &Idx, s: &mut Step, bufs: &mut [WorkBuf], mut d: D2
         d2.batch = batch;
         d2.rpos = base[rs.d2_tid as usize] + rs.d2_st as usize;
         d2.rend = base[rs.d2_tid as usize] + rs.d2_en as usize;
+        rs.seq = std::mem::take(&mut b.mb.seq);
+        rs.seq.clear();
+        rs.seq.extend(t.seq.iter().map(|&c| NT4[c as usize]));
         *h = map_sai_post(&oa, &idx.l2b, t.seq.len() as i64, rs, &mut b.mb);
+        b.mb.seq = std::mem::take(&mut rs.seq);
         let d2 = &mut b.mb.al.d2;
         d2.mode = D2Mode::Off;
         d2.batch = D2Batch::default();
