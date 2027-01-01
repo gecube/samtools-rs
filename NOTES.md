@@ -14,7 +14,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `hrecs.rs` | header.c `sam_hrecs_*` (parse, `update_hashes`, `vadd`/`vupdate`, global/type line order, @SQ stubs from targets, `rebuild_text`), `sam_hdr_link_pg`, `sam_hdr_pg_id`, `sam_hdr_add_pg`; samtools `samtools_add_pg_line`, `stringify_argv` |
 | `samfmt.rs` | sam.c `sam_format1_append`, sam.h `sam_format_aux1` |
 | `numfmt.rs` | kstring.c `kputd` (B:f elements); `%g` / `%.2f` through libc `snprintf` |
-| `index.rs` | hts.c `hts_idx_init/push/finish`, `insert_to_b/l`, `update_loff`, `compress_binning`, `idx_save_core`; `hts_idx_check_local` (the index file lookup, BAM/SAM and VCF/BCF) and `hts_idx_load3`'s check of the index's age |
+| `index.rs` | hts.c `hts_idx_init/push/finish`, `insert_to_b/l`, `update_loff`, `compress_binning`, `idx_save_core`, the messages of `hts_idx_push` and `hts_idx_check_range`; `hts_idx_check_local` (the index file lookup, BAM/SAM and VCF/BCF) and `hts_idx_load3`'s check of the index's age |
 | `idxload.rs` | hts.c `idx_read`, `idx_read_core` (BAI and CSI), `hts_idx_load3`, `hts_idx_get_stat`, `hts_itr_query`, `reg2bins`, `hts_itr_off` |
 | `khash.rs` | klib khash.h (int keys), needed for the BAI bin order |
 | `region.rs` | hts.c `hts_parse_region` (braces `{name}`, whole-name-with-colon check), `hts_parse_decimal` |
@@ -39,7 +39,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `vcf/rec.rs` | vcf.c `bcf_enc_size`, `bcf_enc_int1`, `bcf_enc_vint`, `bcf_enc_vfloat`, `bcf_enc_vchar`, `bcf_dec_*`, `bcf_unpack`, `bcf1_sync`, `bcf_write1` body |
 | `vcf/text.rs` | vcf.c `vcf_parse` (`vcf_parse_filter`, `vcf_parse_info`, `vcf_parse_format_*` dict2/max3/alloc4/fill5/gt6/check7), dummy header lines, `get_rlen`, `vcf_format`, `bcf_fmt_array`, `bcf_fmt_array1`, `bcf_format_gt_v2`; `hts_str2int`, `hts_str2uint` |
 | `vcf/io.rs` | hts.c/vcf.c open and header read for VCF (plain, gzip, BGZF) and BCF, `bgzf_getline`/`bgzf_tell` virtual offsets (BGZF blocks read here with libdeflate, CRC checked), `bcf_read1`, `bcf_write`, `vcf_hdr_write`/`bcf_hdr_write` |
-| `vcf/csi.rs` | hts.c `hts_idx_*` with min_shift/n_lvls, `hts_adjust_csi_settings`, CSI/TBI save, `bcf_index_build3`, tbx.c `tbx_index`, `tbx_parse1` (VCF preset), index load |
+| `vcf/csi.rs` | hts.c `hts_idx_*` with min_shift/n_lvls, `hts_adjust_csi_settings`, CSI/TBI save (also the CSI of a BAM or BGZF SAM: cmds.rs `build_index_ms`, sam.c `sam_index` and `sam_index_build3`), `bcf_index_build3`, tbx.c `tbx_index`, `tbx_parse1` (VCF preset), index load |
 | `vcf/regions.rs` | synced_bcf_reader.c `bcf_sr_regions_init` (string and file), `_regions_parse_line`, `_regions_sort_and_merge` |
 | `vcf/filter.rs` | bcftools filter.c, the subset the contract uses (as the Go port: columns, INFO/FORMAT, TYPE, GT classes, computed AF/AC/AN/MAF/MAC, per-sample `&`/`|`), vcfutils.c `bcf_set_variant_type` |
 | `cram/mod.rs` | cram_io.c `cram_dopen` (reading), `cram_read_file_def`, `cram_seek` (draining the decode queue), `cram_check_EOF`, CRAM_OPT_REQUIRED_FIELDS/RANGE/NTHREADS/THREAD_POOL; cram_decode.c `cram_first_slice`, `cram_next_slice` (both loops: one slice at a time, and the thread pool's read-ahead with `job_pending` and fd->ctr / fd->ctr_mt), `cram_decode_slice_mt`, `cram_decode_slice_thread`, `cram_drain_rqueue`, `cram_get_seq`, `cram_get_bam_seq` (s->bl); cram_index.c `cram_seek_to_refpos`, `cram_index_build`, `cram_index_container`, `cram_index_slice`, `cram_index_build_multiref`; sam.c `cram_itr_query`, `sam_hdr_dup` of the CRAM header |
@@ -112,6 +112,11 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   open file "X" : Invalid argument`, then the command's own line ending in ": Invalid argument", on every platform
   (`CramReader::open`, `hts::log_hopen_failure`). A wrong magic number (a version byte htslib does not take for
   CRAM, an unknown binary format) stays "Exec format error", as in samtools, which sets that errno itself.
+- `samtools index -m INT` above 35 is refused ("min_shift 36 is too large: at most 35", exit status 1), and so is a CSI
+  of a reference longer than 2^62 - 256 bases. hts_adjust_csi_settings compares the longest reference with
+  1 << (min_shift + 27), which a 64-bit number no longer holds from 36 on. What samtools 1.25 does then is undefined: on
+  this Mac `-m 36` and `-m 100` never end, and `-m 37` to `-m 64` end with exit status 0 and (for a 249 Mb contig) an
+  index whose min_shift says 65.
 - SAM text (plain, gzip or BGZF) read with `-@`/`--threads`, by any command: the port reads it as samtools 1.25 reads
   it without threads, the same on every run and at any `-@` (`samin::SamIn::with_threads`). htslib 1.25's
   multithreaded SAM reader (sam_set_threads: sam_dispatcher_read cuts the text into 240000-byte chunks at line ends,
@@ -300,11 +305,17 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   by the faidx command, and from the block its `.gzi` names by the others; `.gzi` entries come from the noodles-bgzf
   block positions.
 - The BAI is built by the ported htslib algorithm with an emulated khash, written uncompressed like htslib's
-  ("wu"); `-c`/`-m` (CSI) are refused.
+  ("wu"). `-c` and `-m INT` (since 0.2.5) write a CSI with the code `--write-index` and `bcftools index` already used:
+  levels from the longest reference in the header, each bin's loff, the metadata bin, BGZF blocks at the default level.
+  The file is samtools' byte for byte. As in samtools the last of `-b`, `-c` and `-m` decides, a min_shift of 0 or less
+  gives a BAI (named .bai), and a CRAM gets its .crai whatever these options say.
 - `samtools index A B` takes B for the index to write only if B cannot be opened or is an index (textin.rs
   `is_index_file`, hts_detect_format2's index_file: BAI, CSI, TBI, a gzip CRAI, and .gzi, .fai and .fqi by extension);
   otherwise it asks for `-M`. Up to 0.2.4 the port took any BGZF or gzip file for an index, so `index a.bam b.bam`
   without `-M` wrote a.bam's index over b.bam.
+- What `samtools index` prints after "failed to create index" is the errno it finds. A read past the index's range sets
+  ERANGE, a missing second operand leaves ENOENT, `-m` and `-@` clear it (parse_int_value), and otherwise it is what the
+  process started with: ENOENT on macOS, nothing on Linux.
 - The index's final offset is the offset after the last record, not noodles' position after the EOF read.
 - A BGZF stream cut inside a block fails as htslib's bgzf_read_block does, with its message: "Failed to read BGZF
   header at offset N" (noodles takes a cut header for a clean EOF) or "Failed to read BGZF block data at offset N
@@ -750,7 +761,8 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   quickcheck): an uncompressed input that is neither a known format nor text (hts_detect_format2's unknown_format,
   e.g. "CRAM" with a version byte of 0) fails with EFTYPE, "Exec format error" (ENOEXEC: htslib's fallback, as it is
   built on Linux and macOS); uncompressed text of no known format is text_format, whose header read fails without a
-  BGZF error. `samtools index -` reads a CRAM from stdin as samtools does (the `-.crai` it writes is identical).
+  BGZF error. `samtools index -` reads a CRAM from stdin as samtools does (the `-.crai` it writes is identical), and
+  since 0.2.5 a BAM or BGZF SAM (`-.bai`, `-.csi`).
   collate, fastq, markdup and fixmate report the errno the open returned; samtools mpileup prints hts_open_format's
   line itself only for an I/O error (the open printed it otherwise). fastq's "Error writing to FASTx files." after a
   CRAM read error gives ERANGE, as samtools does with a CRAM input, or the error of syncing stdout when it was
