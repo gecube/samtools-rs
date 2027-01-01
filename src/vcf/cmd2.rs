@@ -1065,13 +1065,13 @@ pub fn main_filter(args: &[String]) -> i32 {
             }
             if w.write(h, &mut rec).is_err() {
                 // error() exits before the output is closed
-                std::mem::forget(w);
+                w.abandon();
                 eprintln!("[main_vcffilter] Error: cannot write to {}", if out.is_empty() { "-" } else { &out });
                 return 255;
             }
         }
     }
-    if src.err {
+    if src.err || src.r.no_eof {
         // error() exits before the output is closed: what htslib still had buffered never reaches it.
         w.abandon();
         return src.finish(false);

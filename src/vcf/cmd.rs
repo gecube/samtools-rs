@@ -1802,7 +1802,7 @@ pub fn main_view(args: &[String]) -> i32 {
     let mut rec = Record::default();
     while src.next(&mut rec) {
         if rec.errcode != 0 && out_h.is_some() {
-            std::mem::forget(w);
+            w.abandon();
             return fail("Undefined tags in the header, cannot proceed in the sample subset mode.\n");
         }
         if (min_al > 0 && rec.n_allele < min_al) || (max_al > 0 && rec.n_allele > max_al) {
@@ -1851,7 +1851,7 @@ pub fn main_view(args: &[String]) -> i32 {
             update_info_int(oh, &mut rec, b"AN", &[an as i32]);
         }
         if trim && trim_alleles(oh, &mut rec).is_err() {
-            std::mem::forget(w);
+            w.abandon();
             return fail(&format!(
                 "Error: Could not trim alleles at {}:{}\n",
                 String::from_utf8_lossy(oh.ctg_name(rec.rid)),
@@ -1863,7 +1863,7 @@ pub fn main_view(args: &[String]) -> i32 {
         }
         if w.write(oh, &mut rec).is_err() {
             // error() exits without hts_close: what htslib still had buffered never reaches the output.
-            std::mem::forget(w);
+            w.abandon();
             eprintln!("[main_vcfview] Error: cannot write to {}", if out.is_empty() { "(null)" } else { &out });
             return 255;
         }

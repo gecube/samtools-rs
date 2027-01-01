@@ -281,7 +281,7 @@ fn create_writer(a: &Args) -> Result<Writer, String> {
 /// The end of the input: the synced reader's errnum is an error() (the output is never closed).
 fn finish(src: &Source, w: Writer, out: &str) -> i32 {
     if src.err || src.r.no_eof {
-        std::mem::forget(w);
+        w.abandon();
         return src.finish(false);
     }
     let w = match w.index_done(&format!("Close failed: {out}\n")) {
@@ -306,11 +306,11 @@ fn vcf_to_vcf(a: &Args, infname: &str) -> i32 {
     };
     w.will_index(a.index);
     if w.write_header(&src.r.header).is_err() {
-        std::mem::forget(w);
+        w.abandon();
         return fail(&format!("[vcf_to_vcf] Error: cannot write to {}\n", a.out));
     }
     if let Err(e) = w.init_index(&src.r.header, &a.out, "-") {
-        std::mem::forget(w);
+        w.abandon();
         return fail(&e);
     }
     let mut rec = Record::default();
@@ -322,7 +322,7 @@ fn vcf_to_vcf(a: &Args, infname: &str) -> i32 {
             }
         }
         if w.write(&src.r.header, &mut rec).is_err() {
-            std::mem::forget(w);
+            w.abandon();
             return fail(&format!("[vcf_to_vcf] Error: cannot write to {}\n", a.out));
         }
     }
@@ -435,15 +435,15 @@ fn gvcf_to_vcf(args: &[String], a: &Args, infname: &str) -> i32 {
     }
     w.will_index(a.index);
     if w.write_header(&src.r.header).is_err() {
-        std::mem::forget(w);
+        w.abandon();
         return fail(&format!("[gvcf_to_vcf] Error: cannot write to {}\n", a.out));
     }
     if let Err(e) = w.init_index(&src.r.header, &a.out, "-") {
-        std::mem::forget(w);
+        w.abandon();
         return fail(&e);
     }
     let werr = |w: Writer| {
-        std::mem::forget(w);
+        w.abandon();
         fail(&format!("[gvcf_to_vcf] Error: cannot write to {}\n", a.out))
     };
     // vcfbuf in its dummy mode: the record and the one after it (`peek`).
@@ -545,7 +545,7 @@ fn gvcf_to_vcf(args: &[String], a: &Args, infname: &str) -> i32 {
                     fai.fetch_range(&name, pos, (pos + REF_WIN - 1).min(end1 - 1))
                 };
                 let Some(seq) = fetched else {
-                    std::mem::forget(w);
+                    w.abandon();
                     return fail(&format!("faidx_fetch_seq failed at {}:{}\n", String::from_utf8_lossy(&name), pos + 1));
                 };
                 win = RefWin { rid: cur.rid, beg: pos, seq, len: win.len };
