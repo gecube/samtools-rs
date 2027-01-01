@@ -99,6 +99,13 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   opens the output and works in both. A shell redirection (`> x.bam`) empties the file before the program starts, and
   nothing here can see it.
 
+- `markdup --input-fmt-option filter=EXPR` when the file's last records do not pass: samtools 1.25 still writes the
+  last record it passed over (write_out_end_of_list goes by the name;
+  [samtools#2464](https://github.com/samtools/samtools/issues/2464)): the BAM is broken, a CRAM output crashes it. The
+  port writes the same record from SAM and CRAM input, and the same line, without its tags, from BAM input to SAM;
+  from BAM input to BAM or CRAM, and with `-S`, it leaves the record out
+  (`markdup::tests::filtered_reads_at_the_end`). A file whose last record passes has none of this.
+
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
   definition or the header container, nothing after the file definition, a major version above 4, a bad container
   or block CRC, no blocks, an unknown block compression method, a SAM header longer than its block, a container
@@ -186,16 +193,34 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   default, 10, 12. A bad value prints get_int_kmg's error, an unknown key hts_opt_add's, and the command's usage. SAM
   output stays text, except that `-O sam` with a level option (and `-O sam.gz`) is BGZF SAM (parse_sam_global_opt);
   view writes its header for -b (out_mode 'b') even when -O makes the output SAM.
-- `--input-fmt-option OPT[=VAL]` (alnout::input_fmt_option, for view, sort, collate, fixmate, markdup, fastq/fasta,
-  import, coverage, mpileup, flagstat, idxstats): `reference=FILE` is the CRAM input's reference, and view also takes
-  `required_fields=N` (CRAM_OPT_REQUIRED_FIELDS; with -c view sets its own fields, as in the C). An option hts_opt_add
-  refuses (an unknown name, a bad value) prints its error and the command's usage. Every other option samtools takes is
-  refused with "not supported by this port" and exit status 1, never ignored: `filter=` chooses the records, so
-  ignoring it, as coverage, fastq, collate, fixmate, markdup and import did up to 0.2.3, gives a wrong result with exit
-  status 0. `--input-fmt` is the usage in all of them, as in the C (SAM_OPT_GLOBAL_OPTIONS declares it '-',
-  getopt_long's '?'). merge does not take `--input-fmt-option` here. htslib 1.25 reads the number of
+- `--input-fmt-option OPT[=VAL]` (alnout::input_fmt_option, for view, sort, merge, collate, fixmate, markdup,
+  fastq/fasta, import, coverage, mpileup, flagstat, idxstats): `reference=FILE` is the CRAM input's reference,
+  `filter=EXPR` chooses the records (the next item), and view also takes `required_fields=N`
+  (CRAM_OPT_REQUIRED_FIELDS; with -c view sets its own fields, as in the C). An option hts_opt_add refuses (an unknown
+  name, a bad value) prints its error and the command's usage. Every other option samtools takes is refused with "not
+  supported by this port" and exit status 1, never ignored. `--input-fmt` is the usage in all of them, as in the C
+  (SAM_OPT_GLOBAL_OPTIONS declares it '-', getopt_long's '?'), so `--input-fmt bam,filter=EXPR` is taken by none: in
+  samtools 1.25 only ampliconstats, checksum and addreplacerg have it, which are not ported. htslib 1.25 reads the number of
   `required_fields=` in base 10 only (1.24 took 0x1FF too, [htslib#2263](https://github.com/samtools/htslib/issues/2263)),
   and so does the port: 511, not 0x1FF.
+- `--input-fmt-option filter=EXPR` is htslib's fp->filter: the reader itself passes over the records the expression (the
+  language of `-e`, expr.rs) is not true for, so the command never sees them (`hts::Bgzf`, `samin::SamIn` and
+  `cram::CramReader` each keep an `expr::InFilter`, None without the option). As in htslib: the last one given counts,
+  `filter` without a value is "1"; the expression is not looked at before the first record, so a bad one is
+  `[E::sam_passes_filter] Couldn't process filter expression` and the command's own read-failure line (view's ends in the
+  errno of the last tag the filter did not find: `Filter::errno`), and nothing at all on an input without records;
+  import takes the option and its FASTQ records are not tested. idxstats with an index reads no records and counts all
+  of them. Three things follow from where htslib tests the record, and are kept:
+  - On CRAM a command that decodes only some fields tests the filter on those: fastq, idxstats and `view -c` do not
+    decode the mapping quality, so `mapq>20` is true for every read there (255), as in samtools.
+  - htslib's region iterator (hts_itr_next) checks whether the file position has left the index chunk before it reads,
+    and one read can now pass over many records. When it passes over all from the end of one chunk into the next, the
+    first record found is returned, and then the iterator goes to the start of the next chunk and returns it again:
+    `view FILE REGION` has the read twice, coverage counts it twice; `-M` does not
+    (`view::tests::region_with_a_filter_as_htslib`).
+  - `retrieval of region #N failed` takes N from the iterator's current record, and a bad expression fails before there
+    is one: it is #0 here. For a region of a CRAM, `.` and `*` samtools prints a variable that was never set (#1 in
+    the builds tried).
 - Records keep htslib's in-memory layout (`bam1_t`: qname padded to 4, cigar, seq, qual, aux), so the C
   logic (fix-ups, tag removal, formatting) ports line for line; noodles' record types are not used.
 - The header is parsed into a port of htslib's hrecs only where samtools does (@PG, sort order, merge, cat,
@@ -233,7 +258,7 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   floats, then `bam1_cmp_core` by position or with -n/-N by name) and `SS:unsorted:TAG:...`, cut at a NUL as
   snprintf leaves it for a one-letter tag. Not ported: `-M`/`-I` (minimiser order) and `--template-coordinate`
   (each says "not supported by this port", unless `-t` overrides the order as it does in samtools), and
-  `--input-fmt-option` other than `reference=`; `-K`, `-w`, `-R`, `-H` are checked and have no effect without `-M`.
+  `--input-fmt-option` other than `reference=` and `filter=`; `-K`, `-w`, `-R`, `-H` are checked and have no effect without `-M`.
 - sort speed, with samtools' order kept (every comparison gives samtools' result, or the order is one that any
   stable sort by the same total key gives): a coordinate chunk is one stable LSD radix sort of (key, index) on
   threads instead of per-thread blocks and a heap merge (the blocks' merge by (key, block) is that stable sort; the

@@ -312,6 +312,8 @@ pub struct Bgzf {
     errcode: i32,
     /// The source's history (Src::hist), when block errors are reported as the single-threaded reader does.
     hist: Option<Arc<std::sync::Mutex<Box<[u8]>>>>,
+    /// fp->filter of a BAM opened with one: what sam_read1 passes over (view::sam_read1).
+    pub filter: Option<Box<crate::expr::InFilter>>,
 }
 
 /// BGZF_ERR_ZLIB, BGZF_ERR_HEADER, BGZF_ERR_IO
@@ -365,7 +367,7 @@ impl Bgzf {
             Some(n) if crate::accel::bgzf() => Rd::Own(crate::bgzf_mt::MtReader::new(src, n.get())),
             Some(n) => Rd::Mt(bgzf::io::MultithreadedReader::with_worker_count(n, src)),
         };
-        Bgzf { rd, src_pos, src_tail, has_eof, no_eof_block: false, errcode: 0, hist }
+        Bgzf { rd, src_pos, src_tail, has_eof, no_eof_block: false, errcode: 0, hist, filter: None }
     }
 
     /// `n` bytes of the stream from offset `off`, while they are still in the history.

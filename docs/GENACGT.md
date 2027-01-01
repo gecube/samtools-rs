@@ -59,6 +59,12 @@ AlignmentStats reads a CRAM whose reference is missing with `view --input-fmt-op
 too): with 0x1FF both print `Unrecognised suffix 'x1FF'` and fail. `required_fields=511` is the same mask and works in
 1.24, 1.25 and the port.
 
+`--input-fmt-option 'filter=EXPR'` is taken by every command that reads alignments, merge among them (0.2.4 refused it
+with "not supported by this port"): the command works as if the reads the expression is not true for were not in the
+file, so `coverage --input-fmt-option 'filter=mapq>=20 && !flag.dup'` needs no `view -e ... |` before it. On CRAM,
+samtools' fastq, idxstats and `view -c` do not decode every field, and the filter is tested on what they decode: with
+`mapq>20` all reads pass there, in the port too. Use `view -e` into them, or BAM.
+
 ## The mitochondrion's sequence: `bcftools consensus` (since 0.2.0)
 
 Haplogroups.findMT's `bcftools consensus -f ref.fa [-m thin.bed] -o chrM.fa chrM.vcf.gz`, which GenACGT ran on the stock

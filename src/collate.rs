@@ -201,6 +201,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
     let mut oo = OutOpts::default();
     let mut nthreads = 0usize;
     let mut reference: Option<String> = None;
+    let mut filter: Option<Vec<u8>> = None;
     let p = match getopt_long(args, "n:l:uOo:@:fr:T:", &longs) {
         Ok(p) => p,
         Err(_) => return usage(n_files, store),
@@ -234,7 +235,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             2004 if oo.output_fmt_option(&a).is_err() => return usage(n_files, store),
-            2002 => match crate::alnout::input_fmt_option("collate", &a, &mut reference) {
+            2002 => match crate::alnout::input_fmt_option("collate", &a, &mut reference, &mut filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => return usage(n_files, store),
                 Err(crate::alnout::InOptErr::Unsupported) => return 1,
@@ -287,7 +288,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
         }
     };
     let fn_in = String::from_utf8_lossy(&ops[0]).into_owned();
-    match bamshuf(&fn_in, n_files as usize, &prefix, clevel, is_stdout, output_file.as_deref(), fast, store, out_fmt, &oo, nthreads, no_pg, reference.as_deref()) {
+    match bamshuf(&fn_in, n_files as usize, &prefix, clevel, is_stdout, output_file.as_deref(), fast, store, out_fmt, &oo, nthreads, no_pg, reference.as_deref(), filter.as_deref()) {
         Ok(()) => 0,
         Err(()) => 1,
     }
@@ -308,8 +309,11 @@ fn bamshuf(
     nthreads: usize,
     no_pg: bool,
     reference: Option<&str>,
+    filter: Option<&[u8]>,
 ) -> Result<(), ()> {
     let mut rd = AlnIn::open_ref(fn_in, nthreads, reference).map_err(|e| eprintln!("samtools collate: Cannot open input file \"{fn_in}\": {}", crate::hts::strerror_text(match &e { crate::samin::OpenErr::Io(e) => e.raw_os_error().unwrap_or(2) })))?;
+    // samtools opens its temporary files with the filter too; every record in them has passed it.
+    rd.set_filter(filter);
     if nthreads > 0 {
         rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
     }

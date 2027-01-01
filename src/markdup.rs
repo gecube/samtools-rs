@@ -1229,6 +1229,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
     let mut oo = OutOpts::default();
     let mut nthreads = 0usize;
     let mut reference: Option<String> = None;
+    let mut filter: Option<Vec<u8>> = None;
     // --reference is also an output option (sam_opts.c adds reference= to ga.out): a CRAM output's reference
     let mut out_ref: Option<String> = None;
     let mut also_opts = crate::alnout::AlsoOpts::default();
@@ -1298,7 +1299,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             2004 if oo.output_fmt_option(&a).is_err() => return usage(),
-            2002 => match crate::alnout::input_fmt_option("markdup", &a, &mut reference) {
+            2002 => match crate::alnout::input_fmt_option("markdup", &a, &mut reference, &mut filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => return usage(),
                 Err(crate::alnout::InOptErr::Unsupported) => return 1,
@@ -1383,6 +1384,7 @@ pub fn markdup_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    rd.set_filter(filter.as_deref());
     if nthreads > 0 {
         rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
     }
@@ -1840,7 +1842,18 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         in_read = st.kl.pushp();
         crate::alnout::RecQueue::renew(&mut st.kl.nodes[in_read].b);
     }
-    // write_out_end_of_list: the last slot is a fresh, empty record.
+    // write_out_end_of_list: the last slot is a fresh, empty record, or, when an input filter passed over the file's
+    // last records, the last of those. samtools 1.25 takes it for a read and writes it, and so does the port; from BAM
+    // input it has no tags any more, and is only written as SAM without -S (samtools#2464; NOTES.md, Deliberate
+    // differences).
+    if let AlnIn::Bam(_) = rd {
+        let b = &mut st.kl.nodes[in_read].b;
+        if matches!(out, AlnOut::Sam(_) | AlnOut::SamGz(..)) && tmp.is_none() && !b.data.is_empty() {
+            b.data.truncate(b.aux_off());
+        } else {
+            b.data.clear();
+        }
+    }
     loop {
         let rq = st.kl.head;
         if rq == st.kl.tail {
@@ -1993,4 +2006,40 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    /// A filter that passes over the file's last reads: samtools 1.25 writes the last of them all the same, without
+    /// its tags from BAM input to SAM (the expected lines are the C binary's). From BAM to BAM or CRAM, and with -S, the
+    /// port leaves the read out (NOTES.md, Deliberate differences).
+    #[test]
+    fn filtered_reads_at_the_end() {
+        let d = std::env::temp_dir().join(format!("samtools-rs-mdfilter-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+        let run = |main: fn(&[Vec<u8>]) -> i32, a: &[&str]| assert_eq!(main(&a.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>()), 0, "{a:?}");
+        let r = |n: &str, pos: u32, mq: u32, s: &str| format!("{n}\t0\tc\t{pos}\t{mq}\t4M\t*\t0\t0\t{s}\tIIII");
+        let (hd, rg) = ("@HD\tVN:1.6\n@SQ\tSN:c\tLN:100\n@RG\tID:g\n", "\tRG:Z:g\n");
+        let kept = format!("{}{rg}{}{rg}", r("r1", 1, 60, "ACGT"), r("r2", 41, 60, "TTTT"));
+        let last = r("r3", 51, 5, "GGGG");
+        std::fs::write(p("i.sam"), format!("{hd}{kept}{last}{rg}")).unwrap();
+        run(crate::view::main, &["view", "--no-PG", "-b", "-o", &p("i.bam"), &p("i.sam")]);
+        run(crate::view::main, &["view", "--no-PG", "-C", "--output-fmt-option", "no_ref=1", "-o", &p("i.cram"), &p("i.sam")]);
+        for (i, o, extra, want) in [
+            ("i.sam", "o.sam", "--no-PG", format!("{last}{rg}")),
+            ("i.sam", "o.bam", "--no-PG", format!("{last}{rg}")),
+            ("i.sam", "o.sam", "-S", format!("{last}{rg}")),
+            ("i.cram", "o.sam", "--no-PG", format!("{last}{rg}")),
+            ("i.cram", "o.bam", "--no-PG", format!("{last}{rg}")),
+            ("i.bam", "o.sam", "--no-PG", format!("{last}\n")),
+            ("i.bam", "o.bam", "--no-PG", String::new()),
+            ("i.bam", "o.sam", "-S", String::new()),
+        ] {
+            run(super::markdup_main, &["markdup", extra, "--no-PG", "--input-fmt-option", "filter=mapq>20", &p(i), &p(o)]);
+            run(crate::view::main, &["view", "--no-PG", "-o", &p("r.sam"), &p(o)]);
+            assert_eq!(std::fs::read_to_string(p("r.sam")).unwrap(), format!("{kept}{want}"), "{i} {o} {extra}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

@@ -82,7 +82,8 @@ and the region's reads encoded again (`-f` copies those whole instead); `-p N/M`
 Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for reheader), SAM text or FASTQ/FASTA, CRAM
 output only from `view`, `import`, `markdup`, `sort` and `merge`; BAM indexes are read as BAI or CSI, but `index` writes only
 BAI for a BAM (`--write-index` writes both). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
-besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
+besides `index`, `map` and `version`. Of `--input-fmt-option`, `reference=` and `filter=` are taken by every command that
+reads alignments, `required_fields=` by `view`; the others are refused. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
 (`STATUS.md` in hts-conformance).
 
 `markdup` and `sort` take `--rs-also-output FILE [--rs-also-output-fmt FMT] [--rs-also-output-optional]`, options of

@@ -120,7 +120,7 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
     };
     let mut nthreads = 0;
     let mut fmt = b"default".to_vec();
-    let mut reference = None;
+    let (mut reference, mut filter) = (None, None);
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         if c == b'@' as i32 {
@@ -134,7 +134,7 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
         } else if c == b'O' as i32 {
             fmt = a;
         } else if c == 1002 {
-            match crate::alnout::input_fmt_option("flagstat", &a, &mut reference) {
+            match crate::alnout::input_fmt_option("flagstat", &a, &mut reference, &mut filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => return crate::usage::print(&crate::usage::flagstat(), false, 1),
                 Err(crate::alnout::InOptErr::Unsupported) => return 1,
@@ -165,6 +165,7 @@ pub fn flagstat(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    rd.set_filter(filter.as_deref());
     if let Rd::Cram(c) = &mut rd {
         // hts_set_threads (CRAM_OPT_NTHREADS), then the required fields.
         if nthreads > 0 {
@@ -301,7 +302,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
     };
     let mut nthreads = 0;
     let mut has_index_file = false;
-    let mut reference = None;
+    let (mut reference, mut filter) = (None, None);
     for (c, a) in p.opts {
         if c == b'@' as i32 {
             match threads_arg(&a.unwrap_or_default()) {
@@ -311,7 +312,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
         } else if c == b'X' as i32 {
             has_index_file = true;
         } else if c == 1002 {
-            match crate::alnout::input_fmt_option("idxstats", &a.unwrap_or_default(), &mut reference) {
+            match crate::alnout::input_fmt_option("idxstats", &a.unwrap_or_default(), &mut reference, &mut filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => return crate::usage::print(&crate::usage::idxstats(), false, 1),
                 Err(crate::alnout::InOptErr::Unsupported) => return 1,
@@ -326,7 +327,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
         return crate::usage::print(&crate::usage::idxstats(), none, if none { 0 } else { 1 });
     }
     let fname = arg_str(&p.operands[0]);
-    let (rd0, h) = match open_bam_or_cram(&fname, 0, reference.as_deref()) {
+    let (mut rd0, h) = match open_bam_or_cram(&fname, 0, reference.as_deref()) {
         Ok(x) => x,
         Err((2, _)) => {
             let e = crate::hts::strerror_text(crate::hts::bad_reference(&fname));
@@ -342,6 +343,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    rd0.set_filter(filter.as_deref());
     let rd = match rd0 {
         Rd::Bam(r) => r,
         rd0 => {
@@ -396,6 +398,7 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
                 if Header::read_again(&mut rd).is_err() {
                     return 1;
                 }
+                rd.filter = filter.as_deref().map(crate::expr::InFilter::new);
                 rd
             };
             // slow_idxstats
@@ -404,17 +407,13 @@ pub fn idxstats(args: &[Vec<u8>]) -> i32 {
             let mut last_tid: i32 = -2;
             let mut b = Record::default();
             loop {
-                match b.read(&mut rd) {
+                match crate::view::sam_read1(&mut rd, &h, &mut b) {
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(_) => {
                         eprintln!("samtools idxstats: failed to process \"{fname}\"");
                         return 1;
                     }
-                }
-                if b.tid >= n as i32 || b.tid < -1 || b.mtid >= n as i32 || b.mtid < -1 {
-                    eprintln!("samtools idxstats: failed to process \"{fname}\"");
-                    return 1;
                 }
                 let ci = (b.tid + 1) as usize;
                 if b.tid != last_tid {
@@ -447,13 +446,15 @@ fn slow_idxstats(rd: &mut Rd, h: &Header) -> Option<Vec<u8>> {
     let mut counts = vec![[0u64; 2]; n + 1];
     let mut last_tid: i32 = -2;
     let mut b = Record::default();
-    if let Rd::Cram(c) = rd {
+    if let Rd::Cram(c) = rd
+        && c.filter.is_none()
+    {
         c.set_count_only();
     }
     loop {
-        // A CRAM record is only checked, not built: the counts need its tid and flag.
+        // A CRAM record is only checked, not built: the counts need its tid and flag (a filter needs the record).
         let (tid, flag) = match rd {
-            Rd::Cram(c) => match c.read_tid_flag(&mut b) {
+            Rd::Cram(c) if c.filter.is_none() => match c.read_tid_flag(&mut b) {
                 Ok(Some(r)) => r,
                 Ok(None) => break,
                 Err(_) => return None,

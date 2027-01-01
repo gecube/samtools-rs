@@ -1048,6 +1048,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let mut nthreads = 0usize;
     let mut tmp_prefix: Option<String> = None;
     let mut reference: Option<String> = None;
+    let mut filter: Option<Vec<u8>> = None;
     let mut out_fmt = OutFmt::Auto;
     // sam_order as the options leave it: -M, -I and --template-coordinate (which this port does not sort by) set
     // `other` to the option's name, -n/-N clear it; -t then turns QueryName into TagQueryName, the rest into
@@ -1160,7 +1161,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 usage();
                 return 1;
             }
-            1005 => match crate::alnout::input_fmt_option("sort", &a, &mut reference) {
+            1005 => match crate::alnout::input_fmt_option("sort", &a, &mut reference, &mut filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => {
                     usage();
@@ -1241,6 +1242,8 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    // samtools opens its temporary files with the filter too; every record in them has passed it.
+    rd.set_filter(filter.as_deref());
     // bam_sort_core_ext: a pool of n_threads on the input when n_threads > 1.
     if n_threads > 1 {
         rd.set_cram_threads(n_threads, crate::cram::qsize_pool(n_threads));
@@ -2199,6 +2202,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         lo("template-coordinate", No, 2),
         lo("output-fmt", Required, b'O' as i32),
         lo("input-fmt", Required, 1000),
+        lo("input-fmt-option", Required, 1005),
         lo("reference", Required, 1001),
         lo("write-index", No, 1002),
         lo("verbosity", Required, 1003),
@@ -2225,6 +2229,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     let mut no_pg = false;
     let mut write_index = false;
     let mut nthreads = 0usize;
+    let mut filter: Option<Vec<u8>> = None;
     // --reference is the CRAM inputs' reference, and a CRAM output's (sam_opts.c adds it to ga.in and ga.out)
     let mut reference: Option<String> = None;
     let mut out_ref: Option<String> = None;
@@ -2282,6 +2287,14 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             }
+            1005 => match crate::alnout::input_fmt_option("merge", &a, &mut reference, &mut filter) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => {
+                    usage();
+                    return 1;
+                }
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
+            },
             c if c == b'O' as i32 => {
                 if oo.output_fmt(&a).is_err() {
                     usage();
@@ -2405,6 +2418,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
             eprintln!("[bam_merge_core] Order of targets in file {f} caused coordinate sort to be lost");
             resetorder = true;
         }
+        rd.set_filter(filter.as_deref());
         // CRAM files with the same targets share their reference sequences (CRAM_OPT_SHARED_REF), and if all the
         // inputs have them, so does a CRAM output.
         if (t.lost_coord_sort && order == Order::Coordinate) || trans.first().is_some_and(|t0: &Trans| t0.tid_trans != t.tid_trans) {
