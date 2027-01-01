@@ -86,7 +86,7 @@ output only from `view`, `import`, `markdup`, `sort` and `merge`. BAM indexes ar
 besides `index`, `map` and `version`. Of `--input-fmt-option`, `reference=` and `filter=` are taken by every command
 that reads alignments, `required_fields=` by `view`; the others are refused. Speed matches samtools on the slice 1–2
 commands measured, with the same `-@` (`STATUS.md` in hts-conformance); `view` from or to SAM text takes 11 to 48%
-fewer cycles (NOTES.md), but SAM input with thousands of contigs in its header several times more.
+fewer cycles (NOTES.md).
 
 `markdup` keeps every read at a position in memory until it has passed it, as samtools does: 40 million reads at one
 position take tens of GB ([samtools#2296](https://github.com/samtools/samtools/issues/2296)).
