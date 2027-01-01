@@ -1510,17 +1510,21 @@ pub fn update_info_int(h: &Header, r: &mut Record, tag: &[u8], vals: &[i32]) {
     let idx = r.info.iter().rposition(|f| f.key == id);
     if vals.is_empty() {
         if let Some(i) = idx {
-            r.info.remove(i);
+            r.remove_info_at(i);
             r.repack();
         }
         return;
     }
     let (d, t) = enc_ints(vals);
-    let f = InfoField { key: id, typ: t, len: vals.len(), data: d };
-    match idx {
-        Some(i) => r.info[i] = f,
-        None => r.info.push(f),
-    }
+    let i = idx.unwrap_or_else(|| {
+        let f = r.new_info();
+        r.info.push(f);
+        r.info.len() - 1
+    });
+    let f = &mut r.info[i];
+    (f.key, f.typ, f.len) = (id, t, vals.len());
+    f.data.clear();
+    f.data.extend_from_slice(&d);
     r.repack();
 }
 

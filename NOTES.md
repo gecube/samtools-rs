@@ -471,6 +471,13 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   ("verbosity set to", "checking", "opened", "is sequence data", "has N targets", the EOF verdict), as the C. An empty
   input (nothing at all, not even a BGZF EOF block) is htslib's empty format: the header read fails before any BGZF
   read, so view/flagstat/idxstats on an empty pipe no longer warn that the EOF marker is absent.
+- Reading VCF text: a record is read into the buffers of the one before it (`Record::reset`), as `bcf_clear` keeps them
+  and as the port did for BCF; the FORMAT columns' buffers are kept from line to line (`FmtScratch`), and lists of up to
+  16 numbers need no allocation. rlen comes from the packed record, as the C's get_rlen takes it, so a record that is
+  only copied is never unpacked. The header's dictionaries hash eight bytes at a time. Before, every line built a new
+  record: on a single-sample VCF (1.5M records, 43 MB .vcf.gz, Apple M4 Pro, Gcycles) `view -Ou` took 6.3 against
+  bcftools' 3.0, now 3.2; `index -t` 2.0 against 1.2, now 1.1. `view -s` also kept two spare INFO fields for every
+  record it wrote (71 MB after 500,000 records, now 4).
 - SIMD: htscodecs' NEON rANS decoders for 32 states (order 0, and order 1's vector loop at shifts 10 and 12) are
   ported through `std::arch` with the C's shuffles and its table layout (a row per context, kept per thread), and
   picked on arm64 as `rans_dec_func` picks them; like the C, the order-0 one reads zeros past a cut input. Elsewhere

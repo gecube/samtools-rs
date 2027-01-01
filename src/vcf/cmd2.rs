@@ -1062,6 +1062,7 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
         r.set_threads(o.n_threads);
         if !r.is_bcf && matches!(mode, 'v' | 'z') {
             // VCF to VCF: each line as it is (hts_getline), checked by its CHROM and POS only.
+            let mut buf = Vec::new();
             while let Ok(Some(line)) = r.read_raw_line() {
                 let tab = line.iter().position(|&c| c == b'\t').unwrap_or(line.len());
                 let name = &line[..tab];
@@ -1084,15 +1085,16 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
                 let after = line.get(tab + 1..).unwrap_or(&[]);
                 if crate::getopt::strtol(after, 10).1 == 0 {
                     w.abandon();
-                    return fail(&format!("Could not parse line: {}\n", String::from_utf8_lossy(&line)));
+                    return fail(&format!("Could not parse line: {}\n", String::from_utf8_lossy(line)));
                 }
                 seen[chr as usize] = true;
                 prev_chr = chr;
-                let mut l = line;
-                l.push(b'\n');
-                if w.write_raw(&l).is_err() {
+                buf.clear();
+                buf.extend_from_slice(line);
+                buf.push(b'\n');
+                if w.write_raw(&buf).is_err() {
                     w.abandon();
-                    return fail(&format!("\nFailed to write {} bytes\n", l.len() - 1));
+                    return fail(&format!("\nFailed to write {} bytes\n", buf.len() - 1));
                 }
             }
         } else {

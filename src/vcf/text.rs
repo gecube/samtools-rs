@@ -3,6 +3,7 @@
 
 use super::hdr::*;
 use super::rec::*;
+use crate::cram::find_byte;
 use crate::numfmt::{c_strtod, put_i64, put_kputd};
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -112,6 +113,122 @@ struct FmtAux {
     buf: Vec<u8>,
 }
 
+/// A field of a packed record, as get_rlen looks at it.
+struct Packed<'a> {
+    typ: u8,
+    len: usize,
+    data: &'a [u8],
+}
+
+/// The typed value at the start of p (its length and bytes); p moves past it.
+fn skip_typed<'a>(p: &mut &'a [u8]) -> (usize, &'a [u8]) {
+    let (n, t, m) = dec_size(p);
+    let (d, rest) = p[m..].split_at(n << TYPE_SHIFT[t as usize]);
+    *p = rest;
+    (n, d)
+}
+
+/// The first of n packed INFO or FORMAT fields with this key, its values for ns samples.
+fn find_packed(mut p: &[u8], n: usize, ns: usize, id: i32) -> Option<Packed<'_>> {
+    for _ in 0..n {
+        if p.is_empty() {
+            break;
+        }
+        let (key, m) = dec_typed_int1(p);
+        let (len, typ, k) = dec_size(&p[m..]);
+        let (data, rest) = p[m + k..].split_at(ns * (len << TYPE_SHIFT[typ as usize]));
+        if key == id {
+            return Some(Packed { typ, len, data });
+        }
+        p = rest;
+    }
+    None
+}
+
+/// The parser's per-FORMAT-key scratch, kept with its buffers from line to line.
+#[derive(Default)]
+struct FmtScratch {
+    v: Vec<FmtAux>,
+    n: usize,
+    ints: Vec<i32>,
+}
+thread_local!(static FMT: std::cell::RefCell<FmtScratch> = const { std::cell::RefCell::new(FmtScratch { v: Vec::new(), n: 0, ints: Vec::new() }) });
+struct FmtGuard(FmtScratch);
+impl FmtScratch {
+    fn take() -> FmtGuard {
+        let mut f = FMT.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        f.n = 0;
+        FmtGuard(f)
+    }
+    fn add(&mut self, key: i32, is_gt: bool, y: u32) {
+        if self.n == self.v.len() {
+            self.v.push(FmtAux::default());
+        }
+        let f = &mut self.v[self.n];
+        (f.key, f.is_gt, f.y, f.max_m, f.max_l, f.max_g, f.size) = (key, is_gt, y, 0, 0, 0, 0);
+        self.n += 1;
+    }
+}
+impl Drop for FmtGuard {
+    fn drop(&mut self) {
+        let f = std::mem::take(&mut self.0);
+        FMT.with(|c| *c.borrow_mut() = f);
+    }
+}
+impl std::ops::Deref for FmtGuard {
+    type Target = FmtScratch;
+    fn deref(&self) -> &FmtScratch {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for FmtGuard {
+    fn deref_mut(&mut self) -> &mut FmtScratch {
+        &mut self.0
+    }
+}
+impl std::ops::Deref for FmtScratch {
+    type Target = [FmtAux];
+    fn deref(&self) -> &[FmtAux] {
+        &self.v[..self.n]
+    }
+}
+impl std::ops::DerefMut for FmtScratch {
+    fn deref_mut(&mut self) -> &mut [FmtAux] {
+        &mut self.v[..self.n]
+    }
+}
+/// Up to 16 values without an allocation.
+struct Small<T> {
+    a: [T; 16],
+    v: Vec<T>,
+    n: usize,
+}
+impl<T: Copy + Default> Small<T> {
+    fn new() -> Self {
+        Small { a: [T::default(); 16], v: Vec::new(), n: 0 }
+    }
+    fn zeros(n: usize) -> Self {
+        Small { a: [T::default(); 16], v: if n > 16 { vec![T::default(); n] } else { Vec::new() }, n }
+    }
+    fn push(&mut self, x: T) {
+        if self.n < 16 {
+            self.a[self.n] = x;
+        } else {
+            if self.n == 16 {
+                self.v = self.a.to_vec();
+            }
+            self.v.push(x);
+        }
+        self.n += 1;
+    }
+    fn as_slice(&self) -> &[T] {
+        if self.n > 16 { &self.v } else { &self.a[..self.n] }
+    }
+    fn as_mut(&mut self) -> &mut [T] {
+        if self.n > 16 { &mut self.v } else { &mut self.a[..self.n] }
+    }
+}
+
 fn put_u32(x: &mut [u8], i: usize, v: u32) {
     x[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
 }
@@ -125,42 +242,42 @@ impl Header {
     /// (BCF_UN_STR 1: up to QUAL, BCF_UN_FLT 2: FILTER, BCF_UN_INFO 4: INFO, BCF_UN_FMT 8: the samples), and the
     /// record's rlen then comes from what was parsed.
     pub fn parse_vcf_line(&mut self, line: &[u8], r: &mut Record, max_unpack: u8) -> Result<(), ()> {
-        *r = Record::default();
+        r.reset();
         if line.is_empty() {
             return Err(());
         }
         let next = |p: usize| -> (usize, usize) {
-            match line[p..].iter().position(|&c| c == b'\t') {
+            match find_byte(&line[p..], b'\t') {
                 Some(q) => (p, p + q),
                 None => (p, line.len()),
             }
         };
         let (mut b, mut e) = next(0);
-        let chrom = line[b..e].to_vec();
-        let mut rid = self.rid(&chrom);
+        let chrom = &line[b..e];
+        let mut rid = self.rid(chrom);
         if rid < 0 {
             warn(&format!(
                 "[W::vcf_parse] Contig '{}' is not defined in the header. (Quick workaround: index the file with tabix.)",
-                lossy(&chrom)
+                lossy(chrom)
             ));
             if r.errcode & (ERR_TAG_UNDEF | ERR_CTG_UNDEF) == 0 {
                 warn("[W::vcf_parse] Missing headers may cause later processing to fail");
             }
             r.errcode = ERR_CTG_UNDEF;
             let mut l = b"##contig=<ID=".to_vec();
-            l.extend_from_slice(&chrom);
+            l.extend_from_slice(chrom);
             l.push(b'>');
             let hr = parse_line(&l).0;
             let ok = match hr {
-                Some(hr) => self.add_hrec(hr) >= 0 && self.rid(&chrom) >= 0,
+                Some(hr) => self.add_hrec(hr) >= 0 && self.rid(chrom) >= 0,
                 None => false,
             };
             if !ok {
-                warn(&format!("[E::vcf_parse] Could not add dummy header for contig '{}'", lossy(&chrom)));
+                warn(&format!("[E::vcf_parse] Could not add dummy header for contig '{}'", lossy(chrom)));
                 r.errcode |= ERR_CTG_INVALID;
                 return Err(());
             }
-            rid = self.rid(&chrom);
+            rid = self.rid(chrom);
         }
         r.rid = rid;
         macro_rules! need {
@@ -187,7 +304,7 @@ impl Header {
         if r.pos >= i32::MAX as i64 {
             r.is_64bit = true;
         }
-        let mut s = Vec::new();
+        let mut s = std::mem::take(&mut r.shared);
         // ID
         need!();
         if !(e - b == 1 && line[b] == b'.') {
@@ -208,7 +325,7 @@ impl Header {
             loop {
                 if q == e || line[q] == b',' {
                     if r.n_allele == 65535 {
-                        warn(&format!("[E::vcf_parse] Too many ALT alleles at {}:{}", lossy(&chrom), r.pos + 1));
+                        warn(&format!("[E::vcf_parse] Too many ALT alleles at {}:{}", lossy(chrom), r.pos + 1));
                         r.errcode |= ERR_LIMITS;
                         return Err(());
                     }
@@ -244,8 +361,8 @@ impl Header {
         // FILTER
         need!();
         if !(e - b == 1 && line[b] == b'.') {
-            let f = line[b..e].to_vec();
-            if self.parse_filter(&mut s, r, &chrom, &f).is_err() {
+            let f = &line[b..e];
+            if self.parse_filter(&mut s, r, chrom, f).is_err() {
                 r.shared = s;
                 return Err(());
             }
@@ -259,8 +376,8 @@ impl Header {
         // INFO
         need!();
         if !(e - b == 1 && line[b] == b'.') {
-            let f = line[b..e].to_vec();
-            if self.parse_info(&mut s, r, &chrom, &f).is_err() {
+            let f = &line[b..e];
+            if self.parse_info(&mut s, r, chrom, f).is_err() {
                 r.shared = s;
                 return Err(());
             }
@@ -273,7 +390,7 @@ impl Header {
         // FORMAT
         if e < line.len() {
             let (nb, ne) = next(e + 1);
-            self.parse_format(line, nb, ne, r, &chrom)?;
+            self.parse_format(line, nb, ne, r, chrom)?;
         }
         r.rlen = self.get_rlen(r);
         Ok(())
@@ -307,7 +424,7 @@ impl Header {
         if f.last() == Some(&b';') {
             f = &f[..f.len() - 1];
         }
-        let mut ids = Vec::new();
+        let mut ids: Small<i32> = Small::new();
         for t in f.split(|&c| c == b';') {
             if t.is_empty() {
                 continue;
@@ -336,7 +453,7 @@ impl Header {
             }
             ids.push(id);
         }
-        enc_vint(s, &ids, -1);
+        enc_vint(s, ids.as_slice(), -1);
         Ok(())
     }
 
@@ -412,7 +529,8 @@ impl Header {
             } else {
                 let nval = 1 + val.iter().filter(|&&c| c == b',').count();
                 if typ == HT_INT {
-                    let mut a = vec![0i32; nval];
+                    let mut sm = Small::<i32>::zeros(nval);
+                    let a = sm.as_mut();
                     let mut t = 0;
                     for j in 0..nval {
                         let (mut v, te, over) = str2int(val, t);
@@ -440,7 +558,7 @@ impl Header {
                     if nval == 1 {
                         enc_int1(s, a[0]);
                     } else {
-                        enc_vint(s, &a, -1);
+                        enc_vint(s, a, -1);
                     }
                     if nval == 1 && a[0] != INT32_MISSING && key == b"END" && (a[0] as i64) <= r.pos {
                         warn_once(
@@ -454,7 +572,8 @@ impl Header {
                         );
                     }
                 } else if typ == HT_REAL {
-                    let mut a = vec![0u32; nval];
+                    let mut sm = Small::<u32>::zeros(nval);
+                    let a = sm.as_mut();
                     let mut t = 0;
                     for j in 0..nval {
                         let (d, te) = strtod_at(val, t.min(val.len()));
@@ -472,7 +591,7 @@ impl Header {
                         }
                         t += 1;
                     }
-                    enc_vfloat(s, &a);
+                    enc_vfloat(s, a);
                 }
             }
             if end >= f.len() {
@@ -497,7 +616,7 @@ impl Header {
             r.n_sample = self.n_samples();
             return Ok(());
         }
-        let mut fmts: Vec<FmtAux> = Vec::new();
+        let mut fmts = FmtScratch::take();
         for t in line[b..e].split(|&c| c == b':') {
             if t.is_empty() {
                 continue;
@@ -545,7 +664,7 @@ impl Header {
                     }
                 }
             }
-            fmts.push(FmtAux { key: id, is_gt: t == b"GT", y: self.id_info(id, HL_FMT), ..Default::default() });
+            fmts.add(id, t == b"GT", self.id_info(id, HL_FMT));
         }
         r.n_fmt = fmts.len();
         let nsamp = self.n_samples();
@@ -619,7 +738,8 @@ impl Header {
                     return Err(());
                 }
             }
-            f.buf = vec![0u8; r.n_sample * f.size as usize];
+            f.buf.clear();
+            f.buf.resize(r.n_sample * f.size as usize, 0);
         }
         for i in 1..fmts.len() {
             if fmts[i].size == -1 {
@@ -911,9 +1031,11 @@ impl Header {
             m += 1;
         }
         // gt6
-        let mut d = Vec::new();
+        let mut d = std::mem::take(&mut r.indiv);
+        d.clear();
         if r.n_sample > 0 {
-            for z in &fmts {
+            let mut a = std::mem::take(&mut fmts.ints);
+            for z in fmts.iter() {
                 if z.size == -1 {
                     continue;
                 }
@@ -924,13 +1046,15 @@ impl Header {
                     d.extend_from_slice(&z.buf[..size * r.n_sample]);
                 } else if type_of(z.y) == HT_INT || z.is_gt {
                     let n = (size >> 2) * r.n_sample;
-                    let a: Vec<i32> = (0..n).map(|k| get_u32(&z.buf, k) as i32).collect();
+                    a.clear();
+                    a.extend(z.buf[..4 * n].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())));
                     enc_vint(&mut d, &a, (size >> 2) as i64);
                 } else {
                     enc_size(&mut d, size >> 2, BT_FLOAT);
                     d.extend_from_slice(&z.buf[..size * r.n_sample]);
                 }
             }
+            fmts.ints = a;
         }
         r.n_fmt = fmts.iter().filter(|f| f.size != -1).count();
         r.indiv = d;
@@ -948,20 +1072,26 @@ impl Header {
         Ok(())
     }
 
-    /// get_rlen.
-    pub fn get_rlen(&self, r: &mut Record) -> i64 {
-        r.unpacked = false;
-        r.unpack();
-        let len_ref = if r.n_allele > 0 { r.al_len[0] as i64 } else { 0 };
+    /// get_rlen, from the packed record as the C reads it: nothing is unpacked for it.
+    pub fn get_rlen(&self, r: &Record) -> i64 {
+        let mut p: &[u8] = &r.shared;
+        skip_typed(&mut p); // ID
+        let mut len_ref = 0i64;
         let mut use_svlen = false;
         let mut gvcf = false;
-        let mut svl = vec![false; r.n_allele];
-        for i in 1..r.n_allele {
-            let a = &r.alleles[i];
-            if r.al_len[i] == 0 || a.first() != Some(&b'<') {
+        let mut svl: Vec<bool> = Vec::new();
+        for i in 0..r.n_allele {
+            let (n, a) = skip_typed(&mut p);
+            if i == 0 {
+                len_ref = n as i64;
                 continue;
             }
+            if a.first() != Some(&b'<') {
+                continue;
+            }
+            let a = &a[..find_byte(a, 0).unwrap_or(a.len())];
             if svlen_on_ref(a) {
+                svl.resize(r.n_allele, false);
                 svl[i] = true;
                 use_svlen = true;
             } else if a == b"<*>" || a == b"<NON_REF>" {
@@ -971,11 +1101,13 @@ impl Header {
         let is_int = |t: u8| matches!(t, BT_INT8 | BT_INT16 | BT_INT32 | BT_INT64);
         let mut end: i64 = 0;
         let mut lenv: i64 = 0;
-        let end_id = self.id(b"END");
+        skip_typed(&mut p); // FILTER
+        let info = p;
+        let end_id = if r.n_info > 0 { self.id(b"END") } else { -1 };
         if end_id >= 0 {
-            if let Some(f) = r.find_info(end_id) {
+            if let Some(f) = find_packed(info, r.n_info, 1, end_id) {
                 if f.len == 1 && is_int(f.typ) {
-                    let v = get_int(f.typ, &f.data, 0);
+                    let v = get_int(f.typ, f.data, 0);
                     end = if v == INT32_MISSING as i64 { 0 } else { v };
                 }
             }
@@ -983,7 +1115,7 @@ impl Header {
         if use_svlen {
             let id = self.id(b"SVLEN");
             if id >= 0 {
-                if let Some(f) = r.find_info(id) {
+                if let Some(f) = find_packed(info, r.n_info, 1, id) {
                     if f.len > 0 {
                         let mut i = 0;
                         while i < f.len && i + 1 < r.n_allele {
@@ -992,7 +1124,7 @@ impl Header {
                                     lenv = 0;
                                     break;
                                 }
-                                let mut tmp = get_int(f.typ, &f.data, i);
+                                let mut tmp = get_int(f.typ, f.data, i);
                                 if tmp == INT32_MISSING as i64 || tmp == INT32_VEC_END as i64 {
                                     tmp = 0;
                                 }
@@ -1017,12 +1149,12 @@ impl Header {
         if gvcf {
             let id = self.id(b"LEN");
             if id >= 0 {
-                if let Some(f) = r.find_fmt(id) {
+                if let Some(f) = find_packed(&r.indiv, r.n_fmt, r.n_sample, id) {
                     for i in 0..r.n_sample {
-                        for j in 0..f.n {
+                        for j in 0..f.len {
                             let mut tmp = 0;
                             if is_int(f.typ) {
-                                tmp = get_int(f.typ, &f.data, i * f.n + j);
+                                tmp = get_int(f.typ, f.data, i * f.len + j);
                                 if tmp == INT32_MISSING as i64 || tmp == INT32_VEC_END as i64 {
                                     tmp = 0;
                                 }
@@ -1354,5 +1486,87 @@ pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usi
                 ins(s, b'/');
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HDR: &[u8] = b"##fileformat=VCFv4.5\n##contig=<ID=c,length=100000>\n##FILTER=<ID=q,Description=\"q\">\n\
+##ALT=<ID=DEL,Description=\"d\">\n##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n\
+##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"l\">\n##INFO=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n\
+##INFO=<ID=S,Number=.,Type=String,Description=\"s\">\n##INFO=<ID=V,Number=.,Type=Integer,Description=\"v\">\n\
+##INFO=<ID=F,Number=.,Type=Float,Description=\"f\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+##FORMAT=<ID=LEN,Number=1,Type=Integer,Description=\"l\">\n##FORMAT=<ID=FT,Number=1,Type=String,Description=\"t\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\n";
+
+    /// Lines with the rlen bcftools 1.25 writes for them in BCF (view -Ou).
+    const LINES: [(&str, i64); 10] = [
+        ("c\t10\trs1\tACG\tA\t3\tPASS\tDP=5;S=x,y\tGT\t0/1\t0/0", 3),
+        ("c\t20\t.\tA\t<DEL>\t3\tq\tSVLEN=-40\tGT\t0/1\t0/0", 41),
+        ("c\t30\t.\tA\tC,<DUP:TANDEM>\t3\tq\tDP=300;SVLEN=7,90\tGT\t0/1\t0/0", 91),
+        ("c\t40\t.\tA\t<DEL>\t3\t.\tEND=55;SVLEN=.\tGT\t0/1\t0/0", 16),
+        ("c\t50\t.\tAC\t<*>\t3\t.\tDP=70000;END=60\tGT:LEN\t0/1:25\t0/0:.", 25),
+        ("c\t60\t.\tAC\t<NON_REF>\t3\t.\t.\tGT:LEN\t0/1:3\t0/0:400", 400),
+        ("c\t70\t.\tACGTACGTACGTACGTA\tC\t3\t.\tEND=72\tGT\t0/1\t0/0", 17),
+        ("c\t80\t.\tA\t<INS>\t3\t.\tSVLEN=50\tGT\t0/1\t0/0", 1),
+        ("c\t90\t.\tA\t.\t3\t.\tEND=90000\tGT\t0/0\t0/0", 89911),
+        ("c\t100\t.\tA\tT\t.\t.\tDP=3\tGT\t0/0\t0/0", 1),
+    ];
+
+    #[test]
+    fn rlen_as_bcftools() {
+        let mut h = Header::parse(HDR).unwrap();
+        for (l, want) in LINES {
+            let mut r = Record::default();
+            h.parse_vcf_line(l.as_bytes(), &mut r, 0).unwrap();
+            assert_eq!(r.rlen, want, "{l}");
+        }
+    }
+
+    /// A record read into again holds what a new one would: nothing of the lines before it, whatever they had more of.
+    #[test]
+    fn a_reused_record_is_a_new_one() {
+        let many: String = (0..40).map(|i| (i * 1000).to_string()).collect::<Vec<_>>().join(",");
+        let mut lines: Vec<String> = LINES.iter().map(|l| l.0.to_string()).collect();
+        lines.push(format!("c\t110\tx;y\tA\tC,G,T\t3\tq;PASS\tV={many};F={many};S=abc;DP=.;END=120\tGT:FT:LEN\t0/1:long:7\t1|1:s:."));
+        lines.push("c\t120\t.\tA\t.\t.\t.\t.\tGT:FT\t./.\t0:x".into());
+        lines.push("c\t121\t.\tA\t.\t.\t.\tV=1,2;F=.,3\tFT:GT\tab".into()); // a sample is missing: an error
+        lines.push("c\t122\t.\tA\tC\t.\tq\tF=1.5\t.\t.\t.".into());
+        let mut h = Header::parse(HDR).unwrap();
+        let mut one = Record::default();
+        let text = |h: &Header, r: &mut Record| {
+            let mut s = Vec::new();
+            h.format_line(&mut s, r).unwrap();
+            String::from_utf8(s).unwrap()
+        };
+        for i in 0..lines.len() * 3 {
+            let l = lines[i * 5 % lines.len()].as_bytes();
+            let mut new = Record::default();
+            let (a, b) = (h.parse_vcf_line(l, &mut one, 0), h.parse_vcf_line(l, &mut new, 0));
+            assert_eq!(a, b);
+            if a.is_err() {
+                continue;
+            }
+            assert_eq!((&one.shared, &one.indiv), (&new.shared, &new.indiv), "{}", lossy(l));
+            let counts = |r: &Record| (r.n_allele, r.n_info, r.n_fmt, r.n_sample, r.rlen, r.qual, r.errcode, r.is_64bit);
+            assert_eq!(counts(&one), counts(&new), "{}", lossy(l));
+            assert_eq!(text(&h, &mut one), text(&h, &mut new));
+        }
+    }
+
+    /// view -s writes AC and AN into every record: the record's spare fields must not pile up.
+    #[test]
+    fn updated_info_keeps_no_spare_fields() {
+        let mut h = Header::parse(HDR).unwrap();
+        let mut r = Record::default();
+        for _ in 0..100 {
+            h.parse_vcf_line(LINES[0].0.as_bytes(), &mut r, 0).unwrap();
+            super::super::cmd::update_info_int(&h, &mut r, b"V", &[1, 2]);
+            super::super::cmd::update_info_int(&h, &mut r, b"END", &[12]);
+            super::super::cmd::update_info_int(&h, &mut r, b"V", &[]);
+        }
+        assert!(r.info.len() + r.info_pool.len() <= 4, "{} fields kept", r.info.len() + r.info_pool.len());
     }
 }

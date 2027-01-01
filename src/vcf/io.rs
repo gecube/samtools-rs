@@ -408,7 +408,7 @@ impl Reader {
             return Ok(true);
         }
         loop {
-            if let Some(i) = self.blk[self.blk_pos..].iter().position(|&c| c == b'\n') {
+            if let Some(i) = crate::cram::find_byte(&self.blk[self.blk_pos..], b'\n') {
                 self.line.extend_from_slice(&self.blk[self.blk_pos..self.blk_pos + i]);
                 self.blk_pos += i + 1;
                 self.set_tell();
@@ -579,11 +579,12 @@ impl Reader {
     }
 
     /// The next raw data line (text input), for tabix indexing.
-    pub fn read_raw_line(&mut self) -> io::Result<Option<Vec<u8>>> {
+    pub fn read_raw_line(&mut self) -> io::Result<Option<&[u8]>> {
         if let Some(l) = self.pending.take() {
-            return Ok(Some(l));
+            self.line = l;
+            return Ok(Some(&self.line));
         }
-        if self.read_line_inner()? { Ok(Some(std::mem::take(&mut self.line))) } else { Ok(None) }
+        if self.read_line_inner()? { Ok(Some(&self.line)) } else { Ok(None) }
     }
 
     fn read_bcf(&mut self, rec: &mut Record) -> Result<bool, ()> {

@@ -240,6 +240,15 @@ impl Record {
     }
 
     /// bcf_unpack(BCF_UN_ALL).
+    /// An empty record with this one's buffers.
+    pub fn reset(&mut self) {
+        (self.rid, self.pos, self.rlen, self.qual) = (0, 0, 0, 0);
+        (self.n_allele, self.n_info, self.n_fmt, self.n_sample) = (0, 0, 0, 0);
+        (self.errcode, self.is_64bit, self.unpacked) = (0, false, false);
+        self.shared.clear();
+        self.indiv.clear();
+    }
+
     pub fn unpack(&mut self) {
         if self.unpacked {
             return;
@@ -357,7 +366,8 @@ impl Record {
 
     /// bcf1_sync: shared/indiv rebuilt from the unpacked fields.
     pub fn repack(&mut self) {
-        let mut s = Vec::new();
+        let mut s = std::mem::take(&mut self.shared);
+        s.clear();
         if self.id == b"." || self.id.is_empty() {
             enc_size(&mut s, 0, BT_CHAR);
         } else {
@@ -376,7 +386,8 @@ impl Record {
             enc_size(&mut s, f.len, f.typ);
             s.extend_from_slice(&f.data);
         }
-        let mut d = Vec::new();
+        let mut d = std::mem::take(&mut self.indiv);
+        d.clear();
         for f in &self.fmt {
             enc_int1(&mut d, f.id);
             enc_size(&mut d, f.n, f.typ);

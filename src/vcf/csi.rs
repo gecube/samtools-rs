@@ -5,6 +5,7 @@ use super::hdr::*;
 use super::io::{Comp, Reader};
 use super::rec::Record;
 use crate::bam::reg2bin;
+use crate::cram::find_byte;
 use crate::khash::KHash;
 use std::collections::HashMap;
 
@@ -521,6 +522,7 @@ pub fn build_index(path: &str, min_shift: i32, n_threads: i32) -> Result<Vec<u8>
     let mut idx: Option<Index> = None;
     let mut tids: HashMap<Vec<u8>, i32> = HashMap::new();
     let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut last = -1;
     loop {
         let line = match r.read_raw_line() {
             Err(_) => return Err(-1),
@@ -550,16 +552,18 @@ pub fn build_index(path: &str, min_shift: i32, n_threads: i32) -> Result<Vec<u8>
             }
             idx = Some(Index::new(0, last_off, min_shift, n_lvls));
         }
-        let Some((name, beg, end)) = tbx_parse(&line) else { return Err(-1) };
-        let tid = match tids.get(&name) {
+        let Some((name, beg, end)) = tbx_parse(line) else { return Err(-1) };
+        let tid = match tids.get(name) {
+            _ if last >= 0 && names[last as usize] == name => last,
             Some(&t) => t,
             None => {
                 let t = names.len() as i32;
-                tids.insert(name.clone(), t);
-                names.push(name);
+                tids.insert(name.to_vec(), t);
+                names.push(name.to_vec());
                 t
             }
         };
+        last = tid;
         let t = r.tell();
         if idx.as_mut().unwrap().push(tid, beg, end, t, true).is_err() {
             return Err(-1);
@@ -573,15 +577,17 @@ pub fn build_index(path: &str, min_shift: i32, n_threads: i32) -> Result<Vec<u8>
 
 /// "KEY=" at the start of INFO or after ';' (strstr semantics of tbx_parse1).
 fn info_value(s: &[u8], key: &[u8]) -> Option<usize> {
-    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
-    let i = find(s, key)?;
-    if i == 0 {
+    if s.starts_with(key) {
         return Some(key.len());
     }
-    let mut k = vec![b';'];
-    k.extend_from_slice(key);
-    let j = find(s, &k)?;
-    Some(j + 1 + key.len())
+    let mut p = 0;
+    while let Some(i) = find_byte(&s[p..], b';') {
+        p += i + 1;
+        if s[p..].starts_with(key) {
+            return Some(p + key.len());
+        }
+    }
+    None
 }
 
 fn svlen_on_ref(a: &[u8]) -> bool {
@@ -592,27 +598,23 @@ fn svlen_on_ref(a: &[u8]) -> bool {
 }
 
 /// tbx_parse1 for the VCF preset: name, 0-based begin, end.
-fn tbx_parse(line: &[u8]) -> Option<(Vec<u8>, i64, i64)> {
-    let mut name: Option<Vec<u8>> = None;
+fn tbx_parse(line: &[u8]) -> Option<(&[u8], i64, i64)> {
+    let mut name: Option<&[u8]> = None;
     let mut beg: i64 = -1;
     let mut end: i64 = -1;
     let mut alcnt = 0usize;
     let mut use_svlen = false;
     let mut getlen = false;
-    let mut svl: HashMap<usize, bool> = HashMap::new();
+    let mut svl: Vec<usize> = Vec::new();
     let (mut reflen, mut svlen, mut fmtlen) = (0i64, 0i64, 0i64);
     let mut lenpos: i64 = -1;
     let mut id = 1;
     let mut b = 0usize;
-    let mut i = 0usize;
-    while i <= line.len() {
-        if i < line.len() && line[i] != b'\t' {
-            i += 1;
-            continue;
-        }
+    while b <= line.len() {
+        let i = find_byte(&line[b..], b'\t').map_or(line.len(), |n| b + n);
         let f = &line[b..i];
         if id == 1 {
-            name = Some(f.to_vec());
+            name = Some(f);
         } else if id == 2 {
             let (v, n) = strtoll(f);
             if n == 0 {
@@ -641,7 +643,7 @@ fn tbx_parse(line: &[u8]) -> Option<(Vec<u8>, i64, i64)> {
                     break;
                 }
                 if svlen_on_ref(a) {
-                    svl.insert(alcnt - 1, true);
+                    svl.push(alcnt - 1);
                     use_svlen = true;
                 } else if a == b"<*>" || a == b"<NON_REF>" {
                     getlen = true;
@@ -657,7 +659,7 @@ fn tbx_parse(line: &[u8]) -> Option<(Vec<u8>, i64, i64)> {
                             &format!(
                                 "[W::tbx_parse1] VCF INFO/END={} is smaller than POS at {}:{}\nThis tag will be ignored. Note: only one invalid END tag will be reported.",
                                 v,
-                                String::from_utf8_lossy(name.as_deref().unwrap_or(b"")),
+                                String::from_utf8_lossy(name.unwrap_or(b"")),
                                 beg
                             ),
                         );
@@ -671,7 +673,7 @@ fn tbx_parse(line: &[u8]) -> Option<(Vec<u8>, i64, i64)> {
                 let mut rest = &f[p..];
                 while d < alcnt {
                     let mut tmp;
-                    if use_svlen && svl.get(&d).copied().unwrap_or(false) {
+                    if use_svlen && svl.contains(&d) {
                         tmp = strtoll(rest).0;
                         if tmp < 0 {
                             tmp = -tmp;
@@ -709,7 +711,6 @@ fn tbx_parse(line: &[u8]) -> Option<(Vec<u8>, i64, i64)> {
         }
         b = i + 1;
         id += 1;
-        i += 1;
     }
     let mut tmp = reflen.max(svlen).max(fmtlen);
     tmp += beg;
@@ -872,4 +873,29 @@ pub fn write_index_file(path: &str, data: &[u8]) -> std::io::Result<()> {
     let mut w = crate::out::BgzfOut::new(Box::new(f), None, 0);
     w.write_all(data)?;
     w.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// info_value as tbx_parse1 has it: strstr for the key, then, unless the line starts with it, for ";" and the key.
+    fn strstr_twice(s: &[u8], key: &[u8]) -> Option<usize> {
+        let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+        if find(s, key)? == 0 {
+            return Some(key.len());
+        }
+        Some(find(s, &[b";", key].concat())? + 1 + key.len())
+    }
+
+    #[test]
+    fn info_value_is_strstr() {
+        let parts = ["END=5", "CIEND=7", "END", "DP=3", "", "END=", "XEND=1", "SVLEN=3", "END=9"];
+        for n in 0..parts.len().pow(3) {
+            let s = [parts[n % 9], parts[n / 9 % 9], parts[n / 81]].join(";");
+            for key in ["END=", "SVLEN="] {
+                assert_eq!(info_value(s.as_bytes(), key.as_bytes()), strstr_twice(s.as_bytes(), key.as_bytes()), "{s}");
+            }
+        }
+    }
 }

@@ -521,7 +521,7 @@ fn gvcf_to_vcf(args: &[String], a: &Args, infname: &str) -> i32 {
             cur.remove_info_at(i);
         }
         cur.repack();
-        cur.rlen = h.get_rlen(&mut cur);
+        cur.rlen = h.get_rlen(&cur);
         let ref_off = {
             let sh = &cur.shared;
             let (n, t, m) = dec_size(sh);
