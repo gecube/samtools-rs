@@ -76,6 +76,9 @@ mod out;
 #[path = "../samparse.rs"]
 mod samparse;
 #[allow(dead_code)]
+#[path = "../seqtext.rs"]
+mod seqtext;
+#[allow(dead_code)]
 #[path = "../tpool.rs"]
 mod tpool;
 

@@ -51,6 +51,7 @@ mod region;
 mod samfmt;
 mod samin;
 mod samparse;
+mod seqtext;
 mod sort;
 mod textin;
 mod tpool;

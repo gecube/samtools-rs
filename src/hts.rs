@@ -542,7 +542,7 @@ impl Bgzf {
                 break;
             }
             any = true;
-            let (n, done) = match buf.iter().position(|&c| c == b'\n') {
+            let (n, done) = match crate::seqtext::find_byte(buf, b'\n') {
                 Some(p) => {
                     line.extend_from_slice(&buf[..p]);
                     (p + 1, true)
