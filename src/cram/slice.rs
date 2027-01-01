@@ -915,6 +915,7 @@ impl Slice {
             return Err(());
         }
         self.blocks.b[0].bit = 7;
+        self.blocks.resolve(&ch.codecs, ch.tags.iter().map(|t| &t.1));
         let nrec = self.hdr.num_records.max(0) as usize;
         // Filled in record order (pushed: a zeroed array of them costs as much as the decoding here).
         self.crecs = Vec::with_capacity(nrec);
@@ -1006,7 +1007,7 @@ impl Slice {
             let mut cr = CRec::default();
             let bf;
             if ds & CRAM_BF != 0 {
-                let v = cdc(DS_BF)?.dec_int(&mut self.blocks)?;
+                let v = self.blocks.int(DS_BF, cdc(DS_BF)?)?;
                 if !(0..0x1000).contains(&v) {
                     return Err(());
                 }
@@ -1018,7 +1019,7 @@ impl Slice {
             }
             let cf: i32;
             if ds & CRAM_CF != 0 {
-                cr.cram_flags = cdc(DS_CF)?.dec_int(&mut self.blocks)?;
+                cr.cram_flags = self.blocks.int(DS_CF, cdc(DS_CF)?)?;
                 cf = cr.cram_flags & 0xff;
             } else {
                 cr.cram_flags = 0;
@@ -1026,7 +1027,7 @@ impl Slice {
             }
             if ctx.major != 1 && ref_id == -2 {
                 if ds & CRAM_RI != 0 {
-                    cr.ref_id = cdc(DS_RI)?.dec_int(&mut self.blocks)?;
+                    cr.ref_id = self.blocks.int(DS_RI, cdc(DS_RI)?)?;
                     if cr.ref_id < -1 || cr.ref_id >= ctx.ref_lens.len() as i32 {
                         hts_err!("[E::cram_decode_slice] Requested unknown reference ID {}", cr.ref_id);
                         return Err(());
@@ -1058,14 +1059,14 @@ impl Slice {
                 return Err(());
             }
             if ds & CRAM_RL != 0 {
-                cr.len = cdc(DS_RL)?.dec_int(&mut self.blocks)?;
+                cr.len = self.blocks.int(DS_RL, cdc(DS_RL)?)?;
                 if cr.len < 0 {
                     hts_err!("[E::cram_decode_slice] Read has negative length");
                     return Err(());
                 }
             }
             if ds & CRAM_AP != 0 {
-                let v = cdc(DS_AP)?.dec_int(&mut self.blocks)?;
+                let v = self.blocks.int(DS_AP, cdc(DS_AP)?)?;
                 cr.apos = v as i64;
                 if ch.ap_delta {
                     if cr.apos < 0 && !*c.unsorted {
@@ -1082,7 +1083,7 @@ impl Slice {
                 cr.apos = c.ref_seq_start;
             }
             if ds & CRAM_RG != 0 {
-                cr.rg = cdc(DS_RG)?.dec_int(&mut self.blocks)?;
+                cr.rg = self.blocks.int(DS_RG, cdc(DS_RG)?)?;
                 if cr.rg == unknown_rg {
                     cr.rg = -1;
                 }
@@ -1106,7 +1107,7 @@ impl Slice {
             cr.mate_ref_id = -1;
             cr.explicit_tlen = i64::MIN;
             if ds & CRAM_CF != 0 && cf & CRAM_FLAG_DETACHED != 0 {
-                cr.mate_flags = if ds & CRAM_MF != 0 { cdc(DS_MF)?.dec_int(&mut self.blocks)? } else { 0 };
+                cr.mate_flags = if ds & CRAM_MF != 0 { self.blocks.int(DS_MF, cdc(DS_MF)?)? } else { 0 };
                 if !ch.read_names_included {
                     cr.name = self.names.len() as u32;
                     if ds & CRAM_RN != 0 {
@@ -1119,23 +1120,23 @@ impl Slice {
                     }
                 }
                 if ds & CRAM_NS != 0 {
-                    cr.mate_ref_id = cdc(DS_NS)?.dec_int(&mut self.blocks)?;
+                    cr.mate_ref_id = self.blocks.int(DS_NS, cdc(DS_NS)?)?;
                     if cr.mate_ref_id < -1 || cr.mate_ref_id >= ctx.ref_lens.len() as i32 {
                         hts_err!("[E::cram_decode_slice] Requested unknown mate reference ID {}", cr.mate_ref_id);
                         return Err(());
                     }
                 }
                 if ds & CRAM_NP != 0 {
-                    cr.mate_pos = cdc(DS_NP)?.dec_int(&mut self.blocks)? as i64;
+                    cr.mate_pos = self.blocks.int(DS_NP, cdc(DS_NP)?)? as i64;
                 }
                 if ds & CRAM_TS != 0 {
-                    cr.tlen = cdc(DS_TS)?.dec_int(&mut self.blocks)? as i64;
+                    cr.tlen = self.blocks.int(DS_TS, cdc(DS_TS)?)? as i64;
                 } else {
                     cr.tlen = i64::MIN;
                 }
             } else if ds & CRAM_CF != 0 && cf & CRAM_FLAG_MATE_DOWNSTREAM != 0 {
                 if ds & CRAM_NF != 0 {
-                    cr.mate_line = cdc(DS_NF)?.dec_int(&mut self.blocks)?;
+                    cr.mate_line = self.blocks.int(DS_NF, cdc(DS_NF)?)?;
                     cr.mate_line = cr.mate_line.wrapping_add(rec as i32 + 1);
                     cr.mate_ref_id = -1;
                     cr.tlen = i64::MIN;
@@ -1146,7 +1147,7 @@ impl Slice {
                 }
                 if ds & CRAM_CF != 0 && cf & CRAM_FLAG_EXPLICIT_TLEN != 0 {
                     if ds & CRAM_TS != 0 {
-                        cr.explicit_tlen = cdc(DS_TS)?.dec_int(&mut self.blocks)? as i64;
+                        cr.explicit_tlen = self.blocks.int(DS_TS, cdc(DS_TS)?)? as i64;
                     } else {
                         cr.mate_flags = 0;
                         cr.tlen = i64::MIN;
@@ -1154,7 +1155,7 @@ impl Slice {
                 }
             } else if ds & CRAM_CF != 0 && cf & CRAM_FLAG_EXPLICIT_TLEN != 0 {
                 if ds & CRAM_TS != 0 {
-                    cr.explicit_tlen = cdc(DS_TS)?.dec_int(&mut self.blocks)? as i64;
+                    cr.explicit_tlen = self.blocks.int(DS_TS, cdc(DS_TS)?)? as i64;
                 } else {
                     cr.mate_flags = 0;
                     cr.tlen = i64::MIN;
@@ -1246,7 +1247,7 @@ impl Slice {
             cr.aux_size = 0;
             return Ok(());
         }
-        let tl = ch.codecs[DS_TL].as_ref().ok_or(())?.dec_int(&mut self.blocks)?;
+        let tl = self.blocks.int(DS_TL, ch.codecs[DS_TL].as_ref().ok_or(())?)?;
         if tl < 0 || tl as usize >= ch.tl.len() {
             return Err(());
         }
@@ -1268,13 +1269,14 @@ impl Slice {
             if k[0] == b'C' && k[1] == b'G' {
                 cr.has_cg = 1;
             }
-            let m = &ch.tags[ch.tl_codec[tl as usize][t].ok_or(())?].1;
+            let tag = ch.tl_codec[tl as usize][t].ok_or(())?;
+            let m = &ch.tags[tag].1;
             self.aux.extend_from_slice(k);
             let mut out_sz = 1;
             if m.kind() == E_BYTE_ARRAY_LEN || m.kind() == E_BYTE_ARRAY_STOP {
                 out_sz *= aux_ele_size(k[2]);
             }
-            let got = m.dec_block(&mut self.blocks, &mut self.aux, out_sz)?;
+            let got = self.blocks.tag_block(tag, m, &mut self.aux, out_sz)?;
             cr.aux_size += got as u32 + 3;
             if k == b"cFC" && got == 1 {
                 let cflag = *self.aux.last().unwrap();
@@ -1341,7 +1343,7 @@ impl Slice {
                 self.aux.extend_from_slice(b"MDZ");
             }
         }
-        let fnum = if ds & CRAM_FN != 0 { cdc(DS_FN)?.dec_int(&mut self.blocks)? } else { 0 };
+        let fnum = if ds & CRAM_FN != 0 { self.blocks.int(DS_FN, cdc(DS_FN)?)? } else { 0 };
         let mut ref_pos: i64 = cr.apos - 1;
         cr.cigar = self.cigar.len() as u32;
         let mut seq_pos: i32 = 1;
@@ -1384,14 +1386,12 @@ impl Slice {
             for _ in 0..fnum {
                 let mut op: u8 = 0;
                 if ds & CRAM_FC != 0 {
-                    let mut b = [0u8; 1];
-                    cdc(DS_FC)?.dec_chars(&mut self.blocks, Some(&mut b), 1)?;
-                    op = b[0];
+                    op = self.blocks.byte(DS_FC, cdc(DS_FC)?)?;
                 }
                 if ds & CRAM_FP == 0 {
                     continue;
                 }
-                let mut pos = cdc(DS_FP)?.dec_int(&mut self.blocks)?;
+                let mut pos = self.blocks.int(DS_FP, cdc(DS_FP)?)?;
                 pos = pos.wrapping_add(prev_pos);
                 if pos <= 0 {
                     hts_err!("[E::cram_decode_seq] Feature position {pos} before start of read");
@@ -1505,10 +1505,7 @@ impl Slice {
                     b'X' => {
                         flush_unless!(0);
                         if ds & CRAM_BS != 0 {
-                            let c = cdc(DS_BS)?;
-                            let mut b = [0u8; 1];
-                            c.dec_chars(&mut self.blocks, Some(&mut b), 1)?;
-                            let base = b[0] as usize;
+                            let base = self.blocks.byte(DS_BS, cdc(DS_BS)?)? as usize;
                             if cr.ref_id < 0 || ref_pos >= rlen_ref || !have_ref {
                                 if (pos - 1) < cr.len {
                                     self.seqs[seq_o + at] = ch.sub[L1[b'N' as usize] as usize][base & 3];
@@ -1538,7 +1535,7 @@ impl Slice {
                     b'D' => {
                         flush_unless!(2);
                         if ds & CRAM_DL != 0 {
-                            let i32v = cdc(DS_DL)?.dec_int(&mut self.blocks)?;
+                            let i32v = self.blocks.int(DS_DL, cdc(DS_DL)?)?;
                             if i32v < 0 {
                                 beyond!();
                             }
@@ -1707,7 +1704,7 @@ impl Slice {
                     b'H' => {
                         flush_unless!(5);
                         if ds & CRAM_HC != 0 {
-                            let v = cdc(DS_HC)?.dec_int(&mut self.blocks)?;
+                            let v = self.blocks.int(DS_HC, cdc(DS_HC)?)?;
                             if v < 0 {
                                 beyond!();
                             }
@@ -1718,7 +1715,7 @@ impl Slice {
                     b'P' => {
                         flush_unless!(6);
                         if ds & CRAM_PD != 0 {
-                            let v = cdc(DS_PD)?.dec_int(&mut self.blocks)?;
+                            let v = self.blocks.int(DS_PD, cdc(DS_PD)?)?;
                             if v < 0 {
                                 beyond!();
                             }
@@ -1729,7 +1726,7 @@ impl Slice {
                     b'N' => {
                         flush_unless!(3);
                         if ds & CRAM_RS != 0 {
-                            let v = cdc(DS_RS)?.dec_int(&mut self.blocks)?;
+                            let v = self.blocks.int(DS_RS, cdc(DS_RS)?)?;
                             if v < 0 {
                                 beyond!();
                             }
@@ -1822,7 +1819,7 @@ impl Slice {
         cr.ncigar = (self.cigar.len() - cr.cigar as usize) as i32;
         cr.aend = if ref_pos > cr.apos { ref_pos } else { cr.apos };
         if ds & CRAM_MQ != 0 {
-            cr.mqual = cdc(DS_MQ)?.dec_int(&mut self.blocks)?;
+            cr.mqual = self.blocks.int(DS_MQ, cdc(DS_MQ)?)?;
         } else {
             cr.mqual = 40;
         }

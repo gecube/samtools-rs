@@ -2,7 +2,7 @@
 //! BYTE_ARRAY_LEN and BYTE_ARRAY_STOP (`cram_*_decode_init` and the decode functions chosen by the data series'
 //! type), `cram_codec_to_id`, and the CORE block's bit reader (`get_bits_MSB`, `get_one_bits_MSB`, ...).
 
-use super::io::{Block, TOK3, itf8_get, ltf8_get};
+use super::io::{Block, RAW, TOK3, itf8_get, ltf8_get};
 
 pub const E_EXTERNAL: i32 = 1;
 pub const E_HUFFMAN: i32 = 3;
@@ -51,6 +51,25 @@ pub enum Codec {
 pub struct Blocks {
     pub b: Vec<Block>,
     by_id: Vec<Option<usize>>,
+    /// How the values of each data series and of each tag are read, as `resolve` found it.
+    series: Vec<Quick>,
+    tags: Vec<Quick>,
+}
+
+/// The usual codecs, worked out once per slice: a data series or a tag in an EXTERNAL block of its own, or one value
+/// for all records. A value that is not read whole this way is left to the codec, which has the C's answer to it.
+/// (The idea is from OpaqWorks/opaqs-rusty-samtools, cram/quick.rs.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Quick {
+    General,
+    /// ITF8 numbers, or bytes, of this block
+    Ext(u32),
+    /// A HUFFMAN code of one symbol, which takes no bits
+    Const(i32),
+    /// BYTE_ARRAY_LEN of a constant and an EXTERNAL: this many bytes of this block
+    Fixed(u32, u32),
+    /// BYTE_ARRAY_STOP: up to this byte in this block
+    Text(u32, u8),
 }
 
 impl Blocks {
@@ -66,7 +85,110 @@ impl Blocks {
             }
             by_id[v as usize] = Some(i);
         }
-        Blocks { b, by_id }
+        Blocks { b, by_id, series: Vec::new(), tags: Vec::new() }
+    }
+
+    /// Before the records of a slice are read and after its blocks are uncompressed: `series` by data series, `tags` in
+    /// the order `tag_block` numbers them.
+    pub fn resolve<'c>(&mut self, series: &[Option<Codec>], tags: impl Iterator<Item = &'c Codec>) {
+        self.series = series.iter().map(|c| c.as_ref().map_or(Quick::General, |c| self.quick(c))).collect();
+        self.tags = tags.map(|c| self.quick(c)).collect();
+    }
+
+    fn quick(&self, c: &Codec) -> Quick {
+        // the block's bytes are there, all of them
+        let whole = |id: i32| {
+            let i = self.by_id(id)?;
+            let b = &self.b[i];
+            (b.method == RAW && b.uncomp_size as usize == b.data.len()).then_some(i as u32)
+        };
+        let one = |c: &Codec| match c {
+            Codec::Huffman { codes } if codes.first().is_some_and(|h| h.len == 0) => Some(codes[0].symbol as i32),
+            _ => None,
+        };
+        let q = match c {
+            Codec::External { id, ty } if *ty != Ty::Long => whole(*id).map(Quick::Ext),
+            Codec::Huffman { .. } => one(c).map(Quick::Const),
+            Codec::ByteArrayLen { len, val } => match (one(len), &**val) {
+                (Some(n), Codec::External { id, ty: Ty::ByteArrayBlock }) if n >= 0 => whole(*id).map(|i| Quick::Fixed(i, n as u32)),
+                _ => None,
+            },
+            Codec::ByteArrayStop { stop, id } => {
+                // the name tokeniser's decoder ends names with NUL whatever stop byte was asked for
+                whole(*id).map(|i| Quick::Text(i, if self.b[i as usize].orig_method == TOK3 { 0 } else { *stop }))
+            }
+            _ => None,
+        };
+        q.unwrap_or(Quick::General)
+    }
+
+    /// The next number of data series `ds`, whose codec is `c`.
+    #[inline(always)]
+    pub fn int(&mut self, ds: usize, c: &Codec) -> Result<i32, ()> {
+        match self.series[ds] {
+            Quick::Ext(i) => {
+                let b = &mut self.b[i as usize];
+                match b.data.get(b.idx) {
+                    Some(&v) if v < 0x80 => {
+                        b.idx += 1;
+                        Ok(v as i32)
+                    }
+                    Some(&v) if v < 0xc0 && b.idx + 1 < b.data.len() => {
+                        let w = b.data[b.idx + 1];
+                        b.idx += 2;
+                        Ok((v as i32 & 0x3f) << 8 | w as i32)
+                    }
+                    _ => itf8_get(&b.data, &mut b.idx).ok_or(()),
+                }
+            }
+            Quick::Const(v) => Ok(v),
+            _ => c.dec_int(self),
+        }
+    }
+
+    /// The next byte of data series `ds`, whose codec is `c`.
+    #[inline(always)]
+    pub fn byte(&mut self, ds: usize, c: &Codec) -> Result<u8, ()> {
+        if let Quick::Ext(i) = self.series[ds] {
+            let b = &mut self.b[i as usize];
+            if let Some(&v) = b.data.get(b.idx) {
+                b.idx += 1;
+                return Ok(v);
+            }
+        }
+        let mut v = [0u8; 1];
+        c.dec_chars(self, Some(&mut v), 1)?;
+        Ok(v[0])
+    }
+
+    /// The next value of tag `t`, whose codec is `c`, to the end of `out`; `n` the size asked for. Returns its size.
+    #[inline]
+    pub fn tag_block(&mut self, t: usize, c: &Codec, out: &mut Vec<u8>, n: i32) -> Result<i32, ()> {
+        match self.tags[t] {
+            Quick::Fixed(i, l) => {
+                let b = &mut self.b[i as usize];
+                if let Some(v) = b.data.get(b.idx..b.idx + l as usize) {
+                    match *v {
+                        [v] => out.push(v),
+                        _ => out.extend_from_slice(v),
+                    }
+                    b.idx += l as usize;
+                    return Ok(l as i32);
+                }
+            }
+            Quick::Text(i, stop) => {
+                let b = &mut self.b[i as usize];
+                if b.idx < b.data.len() {
+                    let v = &b.data[b.idx..];
+                    let l = super::find_byte(v, stop).unwrap_or(v.len());
+                    out.extend_from_slice(&v[..l]);
+                    b.idx += l + 1;
+                    return Ok(l as i32);
+                }
+            }
+            _ => {}
+        }
+        c.dec_block(self, out, n)
     }
 
     /// cram_get_block_by_id
