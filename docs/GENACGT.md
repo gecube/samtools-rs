@@ -68,8 +68,9 @@ After 0.2.4 `bcftools sort` keeps to `-m` (768M by default, as bcftools) and put
 0.2.4 it held the whole input in memory, 2 GB for 1.5M records. It prints bcftools' lines on stderr now (`Writing to
 DIR`, `Merging N temporary files`, `Done`, `Cleaning`), and a sort that is killed leaves no temporary files behind.
 `bcftools view`, `filter`, `concat` and `sort` also fail when the last piece of the output cannot be written (a full
-disk); they used to end with exit status 0. `bcftools sort -W[=csi|tbi]` writes the index too (up to 0.2.4 it ignored
--W), the same bytes as bcftools', so `bcftools index` need not read the output again.
+disk); they used to end with exit status 0. After 0.2.4 `-W[=csi|tbi]` (`--write-index`) works
+in `view`, `filter`, `concat`, `sort`, `call`, `mpileup` and `convert`: the index is written with the output, the same
+bytes as bcftools', so `bcftools index` need not read the output again.
 
 ## The mitochondrion's sequence: `bcftools consensus` (since 0.2.0)
 

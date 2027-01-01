@@ -618,6 +618,16 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   sample, Apple M4 Pro, `--threads 4`, seconds (bcftools / before / now): `view -Ob` of a BCF 0.43 / 1.83 / 0.34,
   `concat -Oz` of two .vcf.gz 1.46 / 6.06 / 0.97, `view -Oz` of a .vcf.gz 1.07 / 2.83 / 1.07. Records are still parsed
   and formatted on one thread. `sort --threads` compresses its output that way too, as the C does.
+- `-W[=FMT]` (`--write-index`) in view, filter, concat, sort, call, mpileup and convert (since 0.2.5; before, sort
+  ignored it and the others refused it) writes the index while the output is written, as `init_index2` and
+  `bcf_idx_save` do (`vcf/csi.rs` `Writing`, `vcf/io.rs` `Writer::init_index` and `index_done`): a CSI, or a TBI of a
+  VCF, beside the output or where `##idx##FILE` says. Records are pushed at their place in the uncompressed data and
+  turned into file offsets when the blocks are written, so `--threads` changes nothing. The CSI of a VCF is not the
+  one `bcftools index` makes: -W counts its levels from the contigs' lengths (6 when the header gives none), index
+  always takes 8. Like the C's, a BCF, and any output with -W, can have only one record at POS 0 on a contig
+  ("Unsorted positions .. 1 followed by 0", exit status 255), while `bcftools index` of a VCF takes them. With
+  `view -H` and a compressed VCF, where bcftools 1.25 crashes or writes no index, the port writes one. `mpileup-call`
+  takes -W in the call part.
 - Reading VCF text: a record is read into the buffers of the one before it (`Record::reset`), as `bcf_clear` keeps them
   and as the port did for BCF; the FORMAT columns' buffers are kept from line to line (`FmtScratch`), and lists of up to
   16 numbers need no allocation. rlen comes from the packed record, as the C's get_rlen takes it, so a record that is
@@ -766,13 +776,6 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   that fits in `-m` makes no temporary file. The messages are still the C's (`Merging 1 temporary files`).
 - Temporary files are BGZF at level 1, as the C's. Uncompressed they made a sort that spills cost 12% to 27% fewer
   cycles, but took the disk the C's compression saves.
-- `-W[=FMT]` writes the index while the output is written, as `init_index2` and `bcf_idx_save` do (`vcf/csi.rs`
-  `Writing`, `vcf/io.rs` `Writer::init_index` and `save_index`): a CSI, or a TBI of a VCF, beside the output or where
-  `##idx##FILE` says. Records are pushed at their place in the uncompressed data and turned into file offsets when the
-  blocks are written, so `--threads` changes nothing. The CSI of a VCF is not the one `bcftools index` makes: -W
-  counts its levels from the contigs' lengths (6 when the header gives none), index always takes 8. Like the C's, a
-  BCF, and any output with -W, can have only one record at POS 0 on a contig ("Unsorted positions .. 1 followed by
-  0", exit status 255), while `bcftools index` of a VCF takes them.
 - Each temporary file loses its name as soon as it is open, and the directory (`-T`, else `$TMPDIR` or `/tmp`, as the
   C makes it) is on the disk only while a file is made in it. So a sort stopped by a signal or a closed pipe leaves
   nothing; the C leaves the directory with its files. `ls` does not show the files while the sort runs, either.

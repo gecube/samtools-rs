@@ -715,15 +715,9 @@ fn run_to(o: &Opts, open: impl FnOnce(char, i32) -> io::Result<Writer>) -> Resul
     eprintln!("Merging {n} temporary files");
     let failed = || Stop::Throw(format!("[merge_blocks] Error: cannot write to {out}\n"));
     let mut rec = Record::default();
-    if o.index.is_some() {
-        w.will_index();
-    }
+    w.will_index(o.index);
     let r = w.write_header(&h).map_err(|_| failed()).and_then(|()| {
-        if let Some(f) = o.index
-            && w.init_index(&h, out, f).is_err()
-        {
-            return Err(Stop::Error(format!("Error: failed to initialise index for {out}\n")));
-        }
+        w.init_index(&h, out, "-").map_err(Stop::Error)?;
         merge(src, |p| {
             Packed::new(p).fill(&mut rec);
             w.write(&h, &mut rec).map_err(|()| failed())
@@ -733,12 +727,7 @@ fn run_to(o: &Opts, open: impl FnOnce(char, i32) -> io::Result<Writer>) -> Resul
         w.abandon();
         return Err(e);
     }
-    if let Err(name) = w.save_index() {
-        return Err(Stop::Error(match w.close() {
-            Ok(()) => format!("Error: cannot write to index {name}\n"),
-            Err(_) => format!("Error: close failed .. {out}\n"),
-        }));
-    }
+    let w = w.index_done(&format!("Error: close failed .. {out}\n")).map_err(Stop::Error)?;
     eprintln!("Done");
     if w.close().is_err() {
         return throw(format!("Close failed: {out}\n"));

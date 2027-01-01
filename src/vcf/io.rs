@@ -949,6 +949,7 @@ pub struct Writer {
     plain: Option<Box<dyn Write + Send>>,
     buf: Vec<u8>,
     discard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    index_fmt: Option<IndexFmt>,
     index: Option<Box<WIndex>>,
 }
 
@@ -981,16 +982,26 @@ struct WIndex {
 const IDX_DELIM: &str = "##idx##";
 
 impl Writer {
-    /// -W, called before the header is written: where the blocks end is kept from here on.
-    pub fn will_index(&mut self) {
-        if let Some(bg) = &mut self.bg {
+    /// -W, or None without it, called before the header is written: where the blocks end is kept from here on.
+    pub fn will_index(&mut self, fmt: Option<IndexFmt>) {
+        self.index_fmt = fmt;
+        if let (Some(_), Some(bg)) = (fmt, &mut self.bg) {
             bg.track_blocks();
         }
     }
 
-    /// init_index2, after the header (and `will_index` before it): an index of what follows, `name`.csi or .tbi (a
-    /// TBI only for a VCF), or the file `name` gives after ##idx##.
-    pub fn init_index(&mut self, h: &Header, name: &str, fmt: IndexFmt) -> Result<(), ()> {
+    /// init_index2, after the header: an index of what follows when `will_index` asked for one, `name`.csi or .tbi (a
+    /// TBI only for a VCF), or the file `name` gives after ##idx##. The error is the C's message, which prints an
+    /// output that was not named as `unnamed`.
+    pub fn init_index(&mut self, h: &Header, name: &str, unnamed: &str) -> Result<(), String> {
+        let Some(fmt) = self.index_fmt else { return Ok(()) };
+        self.start_index(h, name, fmt).map_err(|()| {
+            let name = if name.is_empty() { unnamed } else { name };
+            format!("Error: failed to initialise index for {name}\n")
+        })
+    }
+
+    fn start_index(&mut self, h: &Header, name: &str, fmt: IndexFmt) -> Result<(), ()> {
         if name.is_empty() || name == "-" {
             return Err(());
         }
@@ -1011,8 +1022,19 @@ impl Writer {
         Ok(())
     }
 
-    /// bcf_idx_save, after the last record: the index written. An error gives its name.
-    pub fn save_index(&mut self) -> Result<(), String> {
+    /// bcf_idx_save after the last record, for the output to be closed next. When the index cannot be written, the C
+    /// closes the output and names the index in its message, or prints `not_closed` if that fails too.
+    pub fn index_done(mut self, not_closed: &str) -> Result<Writer, String> {
+        match self.save_index() {
+            Ok(()) => Ok(self),
+            Err(name) => Err(match self.close() {
+                Ok(()) => format!("Error: cannot write to index {name}\n"),
+                Err(_) => not_closed.to_string(),
+            }),
+        }
+    }
+
+    fn save_index(&mut self) -> Result<(), String> {
         let (Some(x), Some(bg)) = (self.index.take(), &mut self.bg) else { return Ok(()) };
         let WIndex { w, path } = *x;
         let end = bg.upos();
@@ -1058,7 +1080,7 @@ impl Writer {
             'u' => (true, Some(BgzfOut::new(out, Some(0), n)), None),
             _ => (false, None, Some(out)),
         };
-        Writer { is_bcf, bg, plain, buf: Vec::new(), discard, index: None }
+        Writer { is_bcf, bg, plain, buf: Vec::new(), discard, index_fmt: None, index: None }
     }
 
     fn out(&mut self, b: &[u8]) -> io::Result<()> {

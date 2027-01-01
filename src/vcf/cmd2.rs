@@ -236,6 +236,7 @@ pub fn main_concat(args: &[String]) -> i32 {
         o(0, "threads", true),
         o(b'v', "verbose", true),
         o(b'v', "verbosity", true),
+        o(b'W', "write-index", false),
         o(b'h', "", true),
         o(b'?', "", false),
     ];
@@ -248,7 +249,7 @@ pub fn main_concat(args: &[String]) -> i32 {
     // --naive's view of -O: whether one was given, and the type it last named (FT_VCF by default).
     let (mut explicit, mut naive_type) = (false, 'v');
     let mut verbose = true;
-    let (mut remove_dups, mut n_threads) = (None::<String>, 0i32);
+    let (mut remove_dups, mut n_threads, mut index) = (None::<String>, 0i32, None);
     for (n, a) in ps {
         match n.as_str() {
             "o" => out = a,
@@ -268,6 +269,10 @@ pub fn main_concat(args: &[String]) -> i32 {
             "no-version" => no_version = true,
             "d" => remove_dups = Some(a),
             "D" => remove_dups = Some("exact".into()),
+            "W" => match IndexFmt::parse(&a) {
+                Ok(f) => index = Some(f),
+                Err(e) => return fail(&e),
+            },
             "threads" => n_threads = crate::getopt::strtol(a.as_bytes(), 0).0 as i32,
             // args->verbose (strtol base 0): 0 or 1 only; 1 prints the progress lines (concat_files).
             "v" => {
@@ -293,13 +298,16 @@ pub fn main_concat(args: &[String]) -> i32 {
         return fail("The -D option is supported only with -a\n");
     }
     if naive {
+        if index.is_some() {
+            return fail(&format!("Error: cannot --write-index in the {} mode\n", if trust { "--naive-force" } else { "--naive" }));
+        }
         if overlaps {
             return fail("The option --naive cannot be combined with --allow-overlaps\n");
         }
         let ot = explicit.then_some((naive_type == 'v' || naive_type == 'z', naive_type == 'z' || naive_type == 'b'));
         return concat_naive(&files, &out, trust, ot, verbose);
     }
-    let o = ConcatOpts { out, otype, no_version, verbose, allow_overlaps: overlaps, remove_dups, n_threads };
+    let o = ConcatOpts { out, otype, no_version, verbose, allow_overlaps: overlaps, remove_dups, n_threads, index };
     concat_files(args, &files, &o)
 }
 
@@ -346,6 +354,7 @@ struct ConcatOpts {
     allow_overlaps: bool,
     remove_dups: Option<String>,
     n_threads: i32,
+    index: Option<IndexFmt>,
 }
 
 /// vcfconcat.c init_data and concat() without --naive. The headers are read first ("Checking the headers ..."):
@@ -393,7 +402,12 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", o.out, e)),
     };
+    w.will_index(o.index);
     let _ = w.write_header(&h);
+    if let Err(e) = w.init_index(&h, &o.out, "-") {
+        w.abandon();
+        return fail(&e);
+    }
     if o.allow_overlaps {
         if let Some(d) = &o.remove_dups
             && !matches!(d.as_str(), "snps" | "indels" | "both" | "any" | "all" | "none" | "exact")
@@ -431,7 +445,7 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
             }
         };
         r.set_threads(o.n_threads);
-        if !r.is_bcf && matches!(mode, 'v' | 'z') {
+        if !r.is_bcf && matches!(mode, 'v' | 'z') && o.index.is_none() {
             // VCF to VCF: each line as it is (hts_getline), checked by its CHROM and POS only.
             let mut buf = Vec::new();
             while let Ok(Some(line)) = r.read_raw_line() {
@@ -510,6 +524,10 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
             eprintln!("\t{:.6} seconds", t0.elapsed().as_secs_f64());
         }
     }
+    let w = match w.index_done(&format!("Error: close failed .. {}\n", if o.out.is_empty() { "-" } else { &o.out })) {
+        Ok(w) => w,
+        Err(e) => return fail(&e),
+    };
     if w.close().is_err() {
         return 1;
     }
@@ -894,6 +912,7 @@ pub fn main_filter(args: &[String]) -> i32 {
         o(0, "regions-overlap", true),
         o(0, "targets-overlap", true),
         o(0, "threads", true),
+        o(b'W', "write-index", false),
         o(b'v', "verbosity", true),
         o(b'h', "", false),
         o(b'?', "", false),
@@ -913,7 +932,7 @@ pub fn main_filter(args: &[String]) -> i32 {
         String::new(),
         String::new(),
     );
-    let (mut reg_file, mut tgt_file, mut no_version, mut n_threads) = (false, false, false, 0i32);
+    let (mut reg_file, mut tgt_file, mut no_version, mut n_threads, mut index) = (false, false, false, 0i32, None);
     let (mut reg_ov, mut tgt_ov) = (1, 0);
     for (n, a) in ps {
         match n.as_str() {
@@ -933,6 +952,10 @@ pub fn main_filter(args: &[String]) -> i32 {
             "regions-overlap" | "targets-overlap" => match super::cmd::parse_overlap(&n, &a) {
                 Ok(x) if n == "regions-overlap" => reg_ov = x,
                 Ok(x) => tgt_ov = x,
+                Err(e) => return fail(&e),
+            },
+            "W" => match IndexFmt::parse(&a) {
+                Ok(f) => index = Some(f),
                 Err(e) => return fail(&e),
             },
             "v" => {
@@ -1000,7 +1023,12 @@ pub fn main_filter(args: &[String]) -> i32 {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),
     };
+    w.will_index(index);
     let _ = w.write_header(&src.r.header);
+    if let Err(e) = w.init_index(&src.r.header, &out, "-") {
+        w.abandon();
+        return fail(&e);
+    }
     let mut rec = Record::default();
     while src.next(&mut rec) {
         let h = &src.r.header;
@@ -1048,6 +1076,10 @@ pub fn main_filter(args: &[String]) -> i32 {
         w.abandon();
         return src.finish(false);
     }
+    let w = match w.index_done(&format!("Error: close failed .. {}\n", if out.is_empty() { "-" } else { &out })) {
+        Ok(w) => w,
+        Err(e) => return fail(&e),
+    };
     if w.close().is_err() {
         return 255;
     }
