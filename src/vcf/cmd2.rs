@@ -394,6 +394,8 @@ pub fn main_query(args: &[String]) -> i32 {
         o(b'R', "regions-file", true),
         o(b't', "targets", true),
         o(b'T', "targets-file", true),
+        o(0, "regions-overlap", true),
+        o(0, "targets-overlap", true),
         o(b's', "samples", true),
         o(b'S', "samples-file", true),
         o(b'o', "output", true),
@@ -408,6 +410,7 @@ pub fn main_query(args: &[String]) -> i32 {
     let (mut format, mut incl, mut excl, mut regions, mut targets, mut samples, mut out) =
         (String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new());
     let (mut header, mut list, mut reg_file, mut tgt_file, mut smpl_file) = (false, false, false, false, false);
+    let (mut reg_ov, mut tgt_ov) = (1, 0);
     for (n, a) in ps {
         match n.as_str() {
             "f" => format = a,
@@ -419,6 +422,11 @@ pub fn main_query(args: &[String]) -> i32 {
             "R" => (regions, reg_file) = (a, true),
             "t" => (targets, tgt_file) = (a, false),
             "T" => (targets, tgt_file) = (a, true),
+            "regions-overlap" | "targets-overlap" => match super::cmd::parse_overlap(&n, &a) {
+                Ok(x) if n == "regions-overlap" => reg_ov = x,
+                Ok(x) => tgt_ov = x,
+                Err(e) => return fail(&e),
+            },
             "s" => (samples, smpl_file) = (a, false),
             "S" => (samples, smpl_file) = (a, true),
             "o" => out = a,
@@ -444,6 +452,7 @@ pub fn main_query(args: &[String]) -> i32 {
         Ok(s) => s,
         Err(e) => return fail(&format!("{}\n", e)),
     };
+    (src.reg_overlap, src.tgt_overlap) = (reg_ov, tgt_ov);
     let dst = match crate::out::open_out(if out.is_empty() { None } else { Some(&out) }) {
         Ok(d) => d,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),
@@ -1501,6 +1510,8 @@ pub fn main_filter(args: &[String]) -> i32 {
         o(b'R', "regions-file", true),
         o(b't', "targets", true),
         o(b'T', "targets-file", true),
+        o(0, "regions-overlap", true),
+        o(0, "targets-overlap", true),
         o(0, "threads", true),
         o(b'v', "verbosity", true),
         o(b'h', "", false),
@@ -1522,6 +1533,7 @@ pub fn main_filter(args: &[String]) -> i32 {
         String::new(),
     );
     let (mut reg_file, mut tgt_file, mut no_version) = (false, false, false);
+    let (mut reg_ov, mut tgt_ov) = (1, 0);
     for (n, a) in ps {
         match n.as_str() {
             "e" => excl = a,
@@ -1536,6 +1548,11 @@ pub fn main_filter(args: &[String]) -> i32 {
             "R" => (regions, reg_file) = (a, true),
             "t" => (targets, tgt_file) = (a, false),
             "T" => (targets, tgt_file) = (a, true),
+            "regions-overlap" | "targets-overlap" => match super::cmd::parse_overlap(&n, &a) {
+                Ok(x) if n == "regions-overlap" => reg_ov = x,
+                Ok(x) => tgt_ov = x,
+                Err(e) => return fail(&e),
+            },
             "v" => {
                 if let Err(m) = super::cmd::apply_verbosity(&a) {
                     return fail(&m);
@@ -1553,6 +1570,7 @@ pub fn main_filter(args: &[String]) -> i32 {
         Ok(s) => s,
         Err(e) => return fail(&format!("{}\n", e)),
     };
+    (src.reg_overlap, src.tgt_overlap) = (reg_ov, tgt_ov);
     let expr = if incl.is_empty() { excl.clone() } else { incl.clone() };
     let mut filt = None;
     if !expr.is_empty() {

@@ -332,6 +332,16 @@ pub struct Source {
     spare: Vec<Record>,
 }
 
+/// parse_overlap_option (version.c), with the commands' error.
+pub fn parse_overlap(opt: &str, a: &str) -> Result<u8, String> {
+    match a.to_ascii_lowercase().as_str() {
+        "pos" | "0" => Ok(0),
+        "record" | "1" => Ok(1),
+        "variant" | "2" => Ok(2),
+        _ => Err(format!("Could not parse: --{opt} {a}\n")),
+    }
+}
+
 /// The span bcf_sr checks against regions or targets for an overlap mode (0 POS, 1 record, 2 variant:
 /// _set_variant_boundaries, the record without the bases every ALT shares with REF at its start).
 pub fn overlap_span(rec: &mut Record, mode: u8) -> (i64, i64) {
@@ -1580,6 +1590,7 @@ fn main_view(args: &[String]) -> i32 {
         (false, false, false, false, false, false, false, false, false);
     let (mut min_al, mut max_al) = (0usize, 0usize);
     let mut n_threads = 0i32;
+    let (mut reg_ov, mut tgt_ov) = (1, 0);
     for (n, a) in ps {
         match n.as_str() {
             "O" => match parse_otype(&a) {
@@ -1619,6 +1630,11 @@ fn main_view(args: &[String]) -> i32 {
             "a" => trim = true,
             "i" => incl = a,
             "e" => excl = a,
+            "regions-overlap" | "targets-overlap" => match parse_overlap(&n, &a) {
+                Ok(x) if n == "regions-overlap" => reg_ov = x,
+                Ok(x) => tgt_ov = x,
+                Err(e) => return fail(&e),
+            },
             "force-samples" => force = true,
             "I" | "n" => return fail(&format!("bcftools view: -{n} is not supported by this port\n")),
             "threads" => n_threads = crate::getopt::strtol(a.as_bytes(), 10).0 as i32,
@@ -1639,6 +1655,7 @@ fn main_view(args: &[String]) -> i32 {
         Err(e) => return fail(&format!("{}\n", e)),
     };
     src.r.set_threads(n_threads);
+    (src.reg_overlap, src.tgt_overlap) = (reg_ov, tgt_ov);
     let calc_ac = trim || !samples.is_empty();
     if calc_ac {
         src.r.header.append(b"##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count in genotypes\">");
@@ -1831,3 +1848,50 @@ fn main_view(args: &[String]) -> i32 {
 }
 
 pub type StrMap = HashMap<Vec<u8>, usize>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VCF: &[u8] = b"##fileformat=VCFv4.2\n##contig=<ID=c,length=100000>\n\
+##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+c\t10\ta\tACGT\tA\t.\t.\t.\nc\t12\tb\tA\tC\t.\t.\t.\nc\t15\tc\tA\t<DEL>\t.\t.\tEND=40\nc\t20\td\tTTA\tTT\t.\t.\t.\n\
+c\t30\te\tG\tT\t.\t.\t.\nc\t38\tf\tGAC\tG,GA\t.\t.\t.\n";
+
+    /// The records bcftools 1.25 view gives with -r (and with -t) and --regions-overlap (--targets-overlap) 0, 1, 2.
+    #[test]
+    fn overlap_modes() {
+        let want = [
+            ("c:11-11,c:22-30", ["e", "acde", "acde"]),
+            ("c:12", ["b", "ab", "ab"]),
+            ("c:21", ["", "cd", "c"]),
+            ("c:39-40", ["", "cf", "cf"]),
+            ("c:13-14,c:35", ["", "ac", "ac"]),
+        ];
+        let p = std::env::temp_dir().join(format!("overlap{}.vcf.gz", std::process::id()));
+        let p = p.to_str().unwrap();
+        let mut w = crate::out::BgzfOut::new(Box::new(std::fs::File::create(p).unwrap()), None, 0);
+        w.write_all(VCF).unwrap();
+        w.finish().unwrap();
+        let tbi = format!("{p}.tbi");
+        super::super::csi::write_index_file(&tbi, &super::super::csi::build_index(p, 0, 0).unwrap()).unwrap();
+        for (regs, ids) in want {
+            for (mode, want) in ids.iter().enumerate() {
+                for (r, t) in [(regs, ""), ("", regs)] {
+                    let mut s = Source::open(p, r, false, t, false).unwrap();
+                    (s.reg_overlap, s.tgt_overlap) = (mode as u8, mode as u8);
+                    let (mut rec, mut got) = (Record::default(), String::new());
+                    while s.next(&mut rec) {
+                        rec.unpack();
+                        got.push_str(&String::from_utf8_lossy(&rec.id));
+                    }
+                    assert_eq!(got, *want, "-r '{r}' -t '{t}' overlap {mode}");
+                }
+            }
+        }
+        std::fs::remove_file(p).unwrap();
+        std::fs::remove_file(tbi).unwrap();
+        assert_eq!(parse_overlap("x", "Variant"), Ok(2));
+        assert_eq!(parse_overlap("regions-overlap", "3"), Err("Could not parse: --regions-overlap 3\n".into()));
+    }
+}
