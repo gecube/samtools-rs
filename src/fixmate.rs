@@ -30,6 +30,7 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
     let mut oo = OutOpts::default();
     let mut nthreads = 0usize;
     let mut reference: Option<String> = None;
+    let mut filter: Option<Vec<u8>> = None;
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         match c {
@@ -71,7 +72,7 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
                 eprintln!("samtools fixmate: -M is not supported by this port");
                 return 1;
             }
-            2002 => match crate::alnout::input_fmt_option("fixmate", &a, &mut reference) {
+            2002 => match crate::alnout::input_fmt_option("fixmate", &a, &mut reference, &mut filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => {
                     usage();
@@ -108,6 +109,7 @@ pub fn fixmate_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    rd.set_filter(filter.as_deref());
     if nthreads > 0 {
         rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
     }

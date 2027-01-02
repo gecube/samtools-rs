@@ -678,9 +678,9 @@ impl Reader {
 }
 
 /// htslib's hFILE for writing: a buffer of the fd's block size (128 KiB for a pipe), hwrite/hwrite2's rules for
-/// when bytes reach the fd, and flush() a no-op (bgzf_flush only hwrite()s). The buffer goes out when the HFile is
-/// dropped; a command that ends with error(), as bcftools' exit() does, forgets its writer and loses what is left,
-/// as the C tool does.
+/// when bytes reach the fd. bgzf_flush only hwrite()s, so flush() (hflush) is called at the end of the file alone, and
+/// its error is the one hts_close reports. The buffer also goes out when the HFile is dropped; a command that ends
+/// with error(), as bcftools' exit() does, forgets its writer and loses what is left, as the C tool does.
 pub(crate) struct HFile {
     inner: Box<dyn Write + Send>,
     buf: Vec<u8>,
@@ -710,11 +710,10 @@ impl HFile {
     }
 
     fn flush_buffer(&mut self) -> io::Result<()> {
-        if !self.buf.is_empty() {
-            self.inner.write_all(&self.buf)?;
-            self.buf.clear();
-        }
-        Ok(())
+        // after a failure what was not written is lost, and not tried again on drop
+        let r = self.inner.write_all(&self.buf);
+        self.buf.clear();
+        r
     }
 
     fn hwrite2(&mut self, src: &[u8]) -> io::Result<()> {
@@ -744,7 +743,11 @@ impl Write for HFile {
         Ok(data.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        if self.discard.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.flush_buffer()?;
+        self.inner.flush()
     }
 }
 
@@ -756,6 +759,24 @@ impl Drop for HFile {
         let _ = self.flush_buffer();
         let _ = self.inner.flush();
     }
+}
+
+/// bgzf_flush's message for a block that could not be written.
+pub fn bgzf_flushed<T>(r: io::Result<T>) -> io::Result<T> {
+    if r.is_err() {
+        hts_err!("[E::bgzf_flush] File write failed (wrong size)");
+    }
+    r
+}
+
+/// bgzf_close: the last block, then the EOF block and what the hFILE still holds, each with its message.
+pub fn bgzf_close(mut bg: BgzfOut) -> io::Result<()> {
+    bgzf_flushed(bg.flush_block())?;
+    let r = bg.finish();
+    if r.is_err() {
+        hts_err!("[E::bgzf_close] File write failed");
+    }
+    r
 }
 
 /// VCF (plain or BGZF) or BCF (BGZF; level 0 for -Ou) output.
@@ -792,7 +813,7 @@ impl Writer {
 
     fn out(&mut self, b: &[u8]) -> io::Result<()> {
         match (&mut self.bg, &mut self.plain) {
-            (Some(bg), _) => bg.write_all(b),
+            (Some(bg), _) => bgzf_flushed(bg.write_all(b)),
             (None, Some(p)) => p.write_all(b),
             _ => Ok(()),
         }
@@ -811,7 +832,7 @@ impl Writer {
             self.out(&txt)?;
         }
         if let Some(bg) = &mut self.bg {
-            bg.flush_block()?;
+            bgzf_flushed(bg.flush_block())?;
         }
         Ok(())
     }
@@ -850,7 +871,7 @@ impl Writer {
         }
         // htslib keeps a BGZF VCF line in one block (vcf_write's bgzf_flush_try); BCF records are not kept whole.
         let res = match (&mut self.bg, self.is_bcf) {
-            (Some(bg), false) => bg.write_unit(&buf),
+            (Some(bg), false) => bgzf_flushed(bg.write_unit(&buf)),
             _ => self.out(&buf),
         }
         .map_err(|_| ());
@@ -864,11 +885,51 @@ impl Writer {
 
     pub fn close(mut self) -> io::Result<()> {
         if let Some(bg) = self.bg.take() {
-            bg.finish()?;
+            bgzf_close(bg)?;
         }
         if let Some(mut p) = self.plain.take() {
             p.flush()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A file that takes `.0` bytes, as on a full disk.
+    struct Full(usize, Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Full {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let n = b.len().min(self.0);
+            self.0 -= n;
+            self.1.lock().unwrap().extend_from_slice(&b[..n]);
+            if n == 0 && !b.is_empty() { Err(io::ErrorKind::StorageFull.into()) } else { Ok(n) }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The bytes an HFile still holds at the end of the file are written by flush, which reports the failure
+    /// (bcftools: "close failed", exit status 255), and not written again on drop; after error() they are lost.
+    #[test]
+    fn hfile_reports_its_last_write() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut f = HFile::new(Box::new(Full(4, got.clone())), None);
+        f.write_all(b"123456").unwrap();
+        assert!(got.lock().unwrap().is_empty());
+        assert!(f.flush().is_err());
+        drop(f);
+        assert_eq!(*got.lock().unwrap(), b"1234");
+        let mut f = HFile::new(Box::new(Full(4, got.clone())), None);
+        f.write_all(b"5").unwrap();
+        f.discard.store(true, std::sync::atomic::Ordering::Relaxed);
+        f.flush().unwrap();
+        drop(f);
+        assert_eq!(*got.lock().unwrap(), b"1234");
     }
 }

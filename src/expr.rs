@@ -7,7 +7,7 @@
 
 use std::ffi::c_char;
 
-use crate::bam::{BAM_FUNMAP, Header, Record, cigar_type};
+use crate::bam::{BAM_FUNMAP, Header, ReadErr, Record, cigar_type};
 
 #[derive(Clone, Default)]
 pub struct Val {
@@ -86,6 +86,9 @@ pub struct Filter {
     max_regex: usize,
     preg: Vec<Box<RegexT>>,
     depth: i32,
+    /// The errno the last tag lookup that found nothing left (bam_aux_get: ENOENT, EINVAL for damaged tags), or 0: no
+    /// other lookup sets it, and samtools' message about a failed read ends in it.
+    pub errno: i32,
 }
 
 impl Drop for Filter {
@@ -97,9 +100,48 @@ impl Drop for Filter {
     }
 }
 
+/// fp->filter (hts_set_filter_expression): the expression of `--input-fmt-option filter=EXPR`, which sam_read1, and
+/// the iterators through it, apply to every record they read: a record it is not true for is passed over, and one it
+/// cannot be evaluated for ends the reading with an error.
+pub struct InFilter {
+    f: Filter,
+    /// The file's header, copied when the first record is tested (looking up a library parses it).
+    h: Option<Header>,
+}
+
+impl InFilter {
+    pub fn new(expr: &[u8]) -> Box<InFilter> {
+        Box::new(InFilter { f: Filter::new(expr), h: None })
+    }
+
+    /// sam_read1's pass_filter for a record of a file whose header `h` gives.
+    pub fn passes(&mut self, h: impl FnOnce() -> Header, b: &Record) -> Result<bool, ReadErr> {
+        self.f.passes(self.h.get_or_insert_with(h), b).map_err(|()| ReadErr::Filter)
+    }
+
+    /// The errno the filter's tag lookups have left (0: none).
+    pub fn errno(&self) -> i32 {
+        self.f.errno
+    }
+}
+
 struct Ctx<'a> {
     h: &'a mut Header,
     b: &'a Record,
+    errno: i32,
+}
+
+impl Ctx<'_> {
+    /// bam_aux_get, with the errno it leaves.
+    fn aux_get(&mut self, tag: [u8; 2]) -> Result<Option<usize>, ()> {
+        let r = self.b.aux_get(tag).map_err(|_| ());
+        match r {
+            Ok(Some(_)) => {}
+            Ok(None) => self.errno = 2,
+            Err(()) => self.errno = 22,
+        }
+        r
+    }
 }
 
 #[inline]
@@ -111,7 +153,7 @@ impl Filter {
     pub fn new(expr: &[u8]) -> Filter {
         let mut s = expr.to_vec();
         s.extend(std::iter::repeat_n(0u8, 101));
-        Filter { s, curr_regex: 0, max_regex: 0, preg: (0..MAX_REGEX).map(|_| Box::new(RegexT([0; 256]))).collect(), depth: 0 }
+        Filter { s, curr_regex: 0, max_regex: 0, preg: (0..MAX_REGEX).map(|_| Box::new(RegexT([0; 256]))).collect(), depth: 0, errno: 0 }
     }
 
     #[inline]
@@ -133,8 +175,10 @@ impl Filter {
     /// sam_passes_filter: Ok(true/false), Err on evaluation error.
     pub fn passes(&mut self, h: &mut Header, b: &Record) -> Result<bool, ()> {
         let mut res = Val::default();
-        let mut ctx = Ctx { h, b };
-        if self.eval(&mut ctx, &mut res).is_err() {
+        let mut ctx = Ctx { h, b, errno: self.errno };
+        let r = self.eval(&mut ctx, &mut res);
+        self.errno = ctx.errno;
+        if r.is_err() {
             hts_err!("[E::sam_passes_filter] Couldn't process filter expression");
             return Err(());
         }
@@ -894,7 +938,7 @@ fn sym_lookup(f: &Filter, ctx: &mut Ctx, str: usize, end: &mut usize, res: &mut 
         b'l' if m(b"library") => {
             *end = str + 7;
             res.is_str = true;
-            let lib = library(ctx.h, b);
+            let lib = library(ctx);
             res.set_str(&lib);
             return Ok(());
         }
@@ -1029,7 +1073,7 @@ fn sym_lookup(f: &Filter, ctx: &mut Ctx, str: usize, end: &mut usize, res: &mut 
         b'[' if f.c(str + 1) != 0 && f.c(str + 2) != 0 && f.c(str + 3) == b']' => {
             *end = str + 4;
             let tag = [f.c(str + 1), f.c(str + 2)];
-            match b.aux_get(tag) {
+            match ctx.aux_get(tag) {
                 Ok(Some(o)) => {
                     res.is_true = 1;
                     let t = d[o];
@@ -1090,8 +1134,9 @@ fn tid2name(h: &Header, tid: i32) -> Option<Vec<u8>> {
 }
 
 /// bam_get_library (sam.c): LB of the @RG whose ID is the record's RG, "" when none.
-fn library(h: &mut Header, b: &Record) -> Vec<u8> {
-    let Ok(Some(o)) = b.aux_get(*b"RG") else { return Vec::new() };
+fn library(ctx: &mut Ctx) -> Vec<u8> {
+    let Ok(Some(o)) = ctx.aux_get(*b"RG") else { return Vec::new() };
+    let (h, b) = (&mut *ctx.h, ctx.b);
     let v = &b.data[o + 1..];
     let n = v.iter().position(|&c| c == 0).unwrap_or(v.len());
     let rg = v[..n].to_vec();

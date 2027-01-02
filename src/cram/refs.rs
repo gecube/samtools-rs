@@ -22,26 +22,48 @@ enum Slot {
 }
 
 struct Inner {
-    m5: Vec<Option<Vec<u8>>>,
-    ur: Vec<Option<Vec<u8>>>,
     slots: Vec<Slot>,
     fastas: Vec<Reference>,
     /// The last sequences used, so slice after slice does not reload them.
     cache: Vec<(i32, Arc<Vec<u8>>)>,
+}
+
+/// What cram_get_ref takes from the file itself, not from its refs_t: the @SQ M5 and UR of fd->header, fd->ref_fn.
+#[derive(Clone)]
+struct Own {
+    m5: Vec<Option<Vec<u8>>>,
+    ur: Vec<Option<Vec<u8>>>,
     ref_fn: Option<String>,
 }
 
+/// A CRAM file's references: fd->refs, which several files can share (`sharing`), with the file's own part.
 pub struct Refs {
     names: Vec<Vec<u8>>,
-    inner: Mutex<Inner>,
+    own: Mutex<Own>,
+    inner: Arc<Mutex<Inner>>,
 }
 
 impl Refs {
     /// refs_from_header: one entry per @SQ, with its M5 and UR.
     pub fn new(names: Vec<Vec<u8>>, m5: Vec<Option<Vec<u8>>>, ur: Vec<Option<Vec<u8>>>) -> Refs {
         let n = names.len();
-        let inner = Inner { m5, ur, slots: vec![Slot::Unknown; n], fastas: Vec::new(), cache: Vec::new(), ref_fn: None };
-        Refs { names, inner: Mutex::new(inner) }
+        let inner = Inner { slots: vec![Slot::Unknown; n], fastas: Vec::new(), cache: Vec::new() };
+        Refs { names, own: Mutex::new(Own { m5, ur, ref_fn: None }), inner: Arc::new(Mutex::new(inner)) }
+    }
+
+    /// CRAM_OPT_SHARED_REF: this file's references with `of`'s sequences and their sources in place of its own, loaded
+    /// once for both. The two headers must have the same @SQ names in the same order.
+    pub fn sharing(&self, of: &Refs) -> Refs {
+        Refs { names: self.names.clone(), own: Mutex::new(self.own().clone()), inner: of.inner.clone() }
+    }
+
+    fn own(&self) -> MutexGuard<'_, Own> {
+        self.own.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The file given as the reference (fd->ref_fn).
+    pub fn ref_fn(&self) -> Option<String> {
+        self.own().ref_fn.clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -63,14 +85,13 @@ impl Refs {
 
     /// The @SQ UR tag cram_write_SAM_hdr sets on the written header (cram_populate_ref reads that header).
     pub fn set_ur(&self, id: usize, ur: &[u8]) {
-        self.lock().ur[id] = Some(ur.to_vec());
+        self.own().ur[id] = Some(ur.to_vec());
     }
 
     /// cram_load_reference(fd, fn) for an explicit reference.
     pub fn set_reference(&self, path: &str) -> Result<(), ()> {
-        let mut inner = self.lock();
-        let r = inner.load_fai(&self.names, path, true);
-        inner.ref_fn = Some(path.to_string());
+        let r = self.lock().load_fai(&self.names, path, true);
+        self.own().ref_fn = Some(path.to_string());
         r
     }
 
@@ -80,7 +101,7 @@ impl Refs {
             hts_err!("[E::cram_get_ref] No reference found for id {id}");
             return None;
         }
-        self.lock().get(&self.names, id)
+        self.lock().get(&self.names, &self.own, id)
     }
 }
 
@@ -119,9 +140,9 @@ impl Inner {
     }
 
     /// cram_populate_ref: M5 in REF_CACHE, then REF_PATH, then the UR file.
-    fn populate(&mut self, names: &[Vec<u8>], id: usize) -> Result<(), ()> {
-        if let Some(m5) = self.m5[id].clone() {
-            let m5s = String::from_utf8_lossy(&m5).into_owned();
+    fn populate(&mut self, names: &[Vec<u8>], own: &Own, id: usize) -> Result<(), ()> {
+        if let Some(m5) = &own.m5[id] {
+            let m5s = String::from_utf8_lossy(m5).into_owned();
             if let Ok(cache) = std::env::var("REF_CACHE")
                 && !cache.is_empty()
                 && let Some(p) = expand_cache_path(&cache, &m5s)
@@ -148,8 +169,8 @@ impl Inner {
                 }
             }
         }
-        let Some(ur) = self.ur[id].clone() else { return Err(()) };
-        let ur = String::from_utf8_lossy(&ur).into_owned();
+        let Some(ur) = &own.ur[id] else { return Err(()) };
+        let ur = String::from_utf8_lossy(ur).into_owned();
         if ur.contains("://") && !ur.starts_with("file:") {
             hts_err!("[E::cram_populate_ref] UR tags pointing to remote files are not supported");
             return Err(());
@@ -159,12 +180,13 @@ impl Inner {
         Ok(())
     }
 
-    fn get(&mut self, names: &[Vec<u8>], id: i32) -> Option<Arc<Vec<u8>>> {
+    fn get(&mut self, names: &[Vec<u8>], own: &Mutex<Own>, id: i32) -> Option<Arc<Vec<u8>>> {
         if let Some((_, d)) = self.cache.iter().find(|(i, _)| *i == id) {
             return Some(d.clone());
         }
         let u = id as usize;
         if matches!(self.slots[u], Slot::Unknown) {
+            let own = own.lock().unwrap_or_else(|e| e.into_inner());
             let name = names[u].clone();
             let w = |pre: &str, post: &str| {
                 let mut m = pre.as_bytes().to_vec();
@@ -172,10 +194,10 @@ impl Inner {
                 m.extend_from_slice(post.as_bytes());
                 crate::hrecs::log_bytes(3, b'W', "cram_get_ref", &m);
             };
-            if self.ref_fn.is_some() {
+            if own.ref_fn.is_some() {
                 w("Reference file given, but ref '", "' not present");
             }
-            if self.populate(names, u).is_err() {
+            if self.populate(names, &own, u).is_err() {
                 w("Failed to populate reference \"", "\"");
                 hts_warn!("[W::cram_get_ref] See https://www.htslib.org/doc/reference_seqs.html for further suggestions");
                 return None;
@@ -183,7 +205,7 @@ impl Inner {
             if matches!(self.slots[u], Slot::Unknown) {
                 // The UR file was loaded but lacks the sequence: cram_ref_load opens the entry's file, named by its
                 // M5 (bgzf_open_ref builds a .fai first), and fails quietly after that.
-                if let Some(m5) = &self.m5[u] {
+                if let Some(m5) = &own.m5[u] {
                     let f = String::from_utf8_lossy(m5).into_owned();
                     if std::fs::metadata(format!("{f}.fai")).is_err()
                         && let Err(e) = std::fs::File::open(&f)
@@ -380,6 +402,26 @@ fn expand_cache_path(dir: &str, file: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CRAM_OPT_SHARED_REF: a sequence is loaded once for both files, whichever asks first, and each looks for it
+    /// with its own header's UR.
+    #[test]
+    fn shared_between_files() {
+        let d = std::env::temp_dir().join(format!("samtools-rs-sharedref-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let fa = d.join("r.fa").to_str().unwrap().to_string();
+        std::fs::write(&fa, ">c\nacgt\n>d\nGGCC\n").unwrap();
+        std::fs::write(format!("{fa}.fai"), "c\t4\t3\t4\t5\nd\t4\t11\t4\t5\n").unwrap();
+        let names = vec![b"c".to_vec(), b"d".to_vec()];
+        let without = Refs::new(names.clone(), vec![None; 2], vec![None; 2]);
+        let with = Refs::new(names, vec![None; 2], vec![Some(fa.into_bytes()); 2]).sharing(&without);
+        assert!(without.get(0).is_none());
+        let c = with.get(0).unwrap();
+        assert_eq!(c.as_slice(), b"ACGT");
+        assert!(Arc::ptr_eq(&c, &without.get(0).unwrap()));
+        assert!(Arc::ptr_eq(&without.get(1).unwrap(), &with.get(1).unwrap()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn paths() {

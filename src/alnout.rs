@@ -4,6 +4,7 @@
 use std::io;
 
 use crate::bam::{Header, Record};
+use crate::index::PushErr;
 use crate::out::{BgzfOut, TextOut, open_out};
 
 pub enum AlnOut {
@@ -105,7 +106,7 @@ pub fn save_index(msg: &str, fn_out: &str, idx: &(String, i32), nthreads: usize)
     // Threads only for BAM: the threaded BGZF SAM reader's offsets are not the ones htslib's writer indexes. An
     // unthreaded BGZF SAM writer pushes some offsets differently from a reader (cmds::sam_end_offsets).
     let bam = matches!(crate::hts::detect_path(file), Ok((crate::hts::Format::Bam, _)));
-    if crate::cmds::build_index_as(file, &idx.0, idx.1, if bam { nthreads } else { 0 }, !bam && nthreads == 0) != 0 {
+    if crate::cmds::build_index_as(file, &idx.0, idx.1, if bam { nthreads } else { 0 }, !bam && nthreads == 0).is_err() {
         eprintln!("samtools {msg}");
         return Err(());
     }
@@ -184,40 +185,34 @@ impl IdxCheck {
 
     /// Err(true) for a range error (checked at once even when threaded).
     fn check(&mut self, tid: i32, mut beg: i64, mut end: i64) -> Result<(), bool> {
+        let fmt = if self.csi { "csi" } else { "bai" };
+        let refuse = |e: PushErr, range: bool| {
+            e.log(fmt);
+            Err(range)
+        };
         if tid < 0 {
             beg = -1;
             end = 0;
         }
         if tid >= 0 && (beg > self.maxpos || end > self.maxpos) {
-            if self.csi {
-                hts_err!(
-                    "[E::hts_idx_check_range] Region {beg}..{end} cannot be stored in a csi index with these parameters. Please use a larger min_shift or depth"
-                );
-            } else {
-                hts_err!("[E::hts_idx_check_range] Region {beg}..{end} cannot be stored in a bai index. Try using a csi index");
-            }
-            return Err(true);
+            return refuse(PushErr::Range(beg, end), true);
         }
         if tid >= 0 && tid as usize >= self.seen.len() {
             self.seen.resize(tid as usize + 1, false);
         }
         if self.last_tid != tid || (self.last_tid >= 0 && tid < 0) {
             if tid >= 0 && self.n_no_coor != 0 {
-                hts_err!("[E::hts_idx_push] NO_COOR reads not in a single block at the end {} {}", tid, self.last_tid);
-                return Err(false);
+                return refuse(PushErr::NoCoorNotAtEnd(tid, self.last_tid), false);
             }
             if tid >= 0 && self.seen[tid as usize] {
-                hts_err!("[E::hts_idx_push] Chromosome blocks not continuous");
-                return Err(false);
+                return refuse(PushErr::NotContinuous, false);
             }
             self.last_tid = tid;
         } else if tid >= 0 && self.last_coor > beg {
-            hts_err!("[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}", tid + 1, self.last_coor + 1, beg + 1);
-            return Err(false);
+            return refuse(PushErr::Unsorted(tid, self.last_coor, beg), false);
         }
         if end < beg {
-            hts_err!("[E::hts_idx_push] Invalid record on sequence #{}: end {} < begin {}", tid + 1, end, beg + 1);
-            return Err(false);
+            return refuse(PushErr::BadEnd(tid, end, beg), false);
         }
         if tid >= 0 {
             self.seen[tid as usize] = true;
@@ -309,6 +304,13 @@ impl AlnOut {
                 Err(())
             }
         })
+    }
+
+    /// CRAM_OPT_SHARED_REF on a CRAM output, after its header; nothing for the others.
+    pub fn share_refs(&mut self, of: &crate::cram::refs::Refs) {
+        if let AlnOut::Cram(w, ..) = self {
+            w.share_refs(of);
+        }
     }
 
     /// close, then the on-the-fly index saved: Ok(true) when it was, Ok(false) when it is still to be built.
@@ -430,10 +432,11 @@ pub enum InOptErr {
 }
 
 /// --input-fmt-option OPT[=VAL] of the command `cmd` (parse_sam_global_opt, hts_opt_add on ga->in): `reference=FILE`
-/// becomes the input's reference. The other options change what samtools reads (`filter=` drops records), so they are
-/// refused here and never ignored.
-pub fn input_fmt_option(cmd: &str, a: &[u8], reference: &mut Option<String>) -> Result<(), InOptErr> {
-    input_fmt_option_rf(cmd, a, reference, None)
+/// becomes the input's reference, `filter=EXPR` its filter (set_filter; the last one given counts, and the expression
+/// is first looked at when a record is tested). The other options change how samtools reads, so they are refused here
+/// and never ignored.
+pub fn input_fmt_option(cmd: &str, a: &[u8], reference: &mut Option<String>, filter: &mut Option<Vec<u8>>) -> Result<(), InOptErr> {
+    input_fmt_option_rf(cmd, a, reference, filter, None)
 }
 
 /// input_fmt_option for a command that also takes `required_fields=N` (CRAM_OPT_REQUIRED_FIELDS), kept in `rf`.
@@ -441,6 +444,7 @@ pub fn input_fmt_option_rf(
     cmd: &str,
     a: &[u8],
     reference: &mut Option<String>,
+    filter: &mut Option<Vec<u8>>,
     rf: Option<&mut Option<u32>>,
 ) -> Result<(), InOptErr> {
     let mut o = OutOpts::default();
@@ -448,6 +452,10 @@ pub fn input_fmt_option_rf(
     match o.list.pop() {
         Some((k, v)) if k == b"reference" => {
             *reference = Some(String::from_utf8_lossy(&v).into_owned());
+            Ok(())
+        }
+        Some((k, v)) if k == b"filter" => {
+            *filter = Some(v);
             Ok(())
         }
         // opt_add has checked the number: decimal digits, 0 to 0x1fff (htslib 1.25 reads base 10 only)
@@ -950,54 +958,111 @@ impl AlsoOut {
 mod tests {
     use super::*;
 
-    /// --input-fmt-option: reference= is kept, an option samtools refuses is its usage error, and one samtools takes
-    /// but this port does not (filter= above all) is refused, never ignored.
+    /// --input-fmt-option: reference= and filter= are kept, an option samtools refuses is its usage error, and one
+    /// samtools takes but this port does not is refused, never ignored.
     #[test]
     fn input_fmt_option_is_taken_or_refused() {
-        let mut r = None;
-        assert_eq!(input_fmt_option("coverage", b"reference=a.fa", &mut r), Ok(()));
+        let (mut r, mut f) = (None, None);
+        let mut add = |o: &[u8], r: &mut Option<String>| input_fmt_option("coverage", o, r, &mut f).map(|()| f.clone().unwrap_or_default());
+        assert_eq!(add(b"reference=a.fa", &mut r), Ok(vec![]));
         assert_eq!(r.as_deref(), Some("a.fa"));
-        for bad in [&b"nonsense=1"[..], b"required_fields=0x1FF", b"required_fields=8192", b"required_fields=-1"] {
-            assert_eq!(input_fmt_option("coverage", bad, &mut r), Err(InOptErr::Bad), "{}", String::from_utf8_lossy(bad));
+        for bad in [&b"nonsense=1"[..], b"required_fields=0x1FF", b"required_fields=8192", b"required_fields=-1", b"Filter=1"] {
+            assert_eq!(add(bad, &mut r), Err(InOptErr::Bad), "{}", String::from_utf8_lossy(bad));
         }
-        for no in [&b"filter=mapq>20"[..], b"FILTER=mapq>20", b"required_fields=511", b"decode_md=0", b"nthreads=2", b"level=1"] {
-            assert_eq!(input_fmt_option("coverage", no, &mut r), Err(InOptErr::Unsupported), "{}", String::from_utf8_lossy(no));
+        for no in [&b"required_fields=511"[..], b"decode_md=0", b"nthreads=2", b"level=1"] {
+            assert_eq!(add(no, &mut r), Err(InOptErr::Unsupported), "{}", String::from_utf8_lossy(no));
+        }
+        // the last filter counts, "=" and "," are the expression's own, and no value is hts_opt_add's "1"
+        for (o, want) in [(&b"filter=mapq>20"[..], &b"mapq>20"[..]), (b"FILTER=mapq==20,1", b"mapq==20,1"), (b"filter=", b""), (b"filter", b"1")] {
+            assert_eq!(add(o, &mut r), Ok(want.to_vec()));
         }
         assert_eq!(r.as_deref(), Some("a.fa"));
         let mut rf = None;
-        assert_eq!(input_fmt_option_rf("view", b"required_fields=511", &mut r, Some(&mut rf)), Ok(()));
+        assert_eq!(input_fmt_option_rf("view", b"required_fields=511", &mut r, &mut None, Some(&mut rf)), Ok(()));
         assert_eq!(rf, Some(0x1ff));
-        assert_eq!(input_fmt_option_rf("view", b"filter=mapq>20", &mut r, Some(&mut rf)), Err(InOptErr::Unsupported));
     }
 
-    /// Every command that takes --input-fmt-option refuses a filter instead of reading every record: exit status 1.
-    #[test]
-    fn commands_refuse_a_filter() {
-        let d = std::env::temp_dir().join(format!("samtools-rs-inopt-{}", std::process::id()));
+    /// Six reads, two of them of mapping quality 20 or less; the last is one.
+    const READS: &str = "@HD\tVN:1.6\n@SQ\tSN:c\tLN:100\n@RG\tID:g\tLB:lib\n\
+        p1\t99\tc\t1\t60\t4M\t=\t11\t14\tACGT\tIIII\tRG:Z:g\n\
+        p1\t147\tc\t11\t60\t4M\t=\t1\t-14\tACGT\tIIII\n\
+        t2\t99\tc\t21\t10\t4M\t=\t31\t14\tCCGT\tIIII\n\
+        t2\t147\tc\t31\t60\t4M\t=\t21\t-14\tACGG\tIIII\n\
+        s1\t0\tc\t41\t60\t4M\t*\t0\t0\tTTTT\tIIII\tRG:Z:g\n\
+        s2\t0\tc\t51\t5\t4M\t*\t0\t0\tGGGG\tIIII\tRG:Z:g\n";
+
+    fn run(main: fn(&[Vec<u8>]) -> i32, a: &[&str]) -> i32 {
+        main(&a.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>())
+    }
+
+    /// The reads as SAM, BAM and CRAM (without a reference) in a directory of the test's own.
+    fn inputs(name: &str) -> (std::path::PathBuf, Vec<String>) {
+        let d = std::env::temp_dir().join(format!("samtools-rs-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let sam = d.join("a.sam");
-        std::fs::write(&sam, "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:100\nr\t0\tc\t1\t10\t4M\t*\t0\t0\tACGT\tIIII\n").unwrap();
-        let (sam, out) = (sam.to_str().unwrap(), d.join("o.bam"));
+        let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+        std::fs::write(p("i.sam"), READS).unwrap();
+        assert_eq!(run(crate::view::main, &["view", "--no-PG", "-b", "-o", &p("i.bam"), &p("i.sam")]), 0);
+        assert_eq!(run(crate::view::main, &["view", "--no-PG", "-C", "--output-fmt-option", "no_ref=1", "-o", &p("i.cram"), &p("i.sam")]), 0);
+        let v = vec![p("i.sam"), p("i.bam"), p("i.cram")];
+        (d, v)
+    }
+
+    /// Every command that reads alignments with --input-fmt-option filter= does so as samtools 1.25: the expected
+    /// outputs are the C binary's, for SAM, BAM and CRAM input.
+    #[test]
+    fn commands_apply_a_filter() {
+        let (d, files) = inputs("filter");
+        let hd = |h: &str| format!("@HD\tVN:1.6{h}\n@SQ\tSN:c\tLN:100\n@RG\tID:g\tLB:lib\n");
+        let (p1a, p1b) = ("p1\t99\tc\t1\t60\t4M\t=\t11\t14\tACGT\tIIII\tRG:Z:g", "p1\t147\tc\t11\t60\t4M\t=\t1\t-14\tACGT\tIIII");
+        let (t2, s1) = ("t2\t147\tc\t31\t60\t4M\t=\t21\t-14\tACGG\tIIII\n", "s1\t0\tc\t41\t60\t4M\t*\t0\t0\tTTTT\tIIII\tRG:Z:g\n");
+        let kept = format!("{p1a}\n{p1b}\n{t2}{s1}");
         type Main = fn(&[Vec<u8>]) -> i32;
-        let cmds: [(&str, Main, bool); 9] = [
-            ("coverage", crate::coverage::coverage_main, false),
-            ("fastq", crate::fastq::fastq_main, false),
-            ("collate", crate::collate::collate_main, false),
-            ("fixmate", crate::fixmate::fixmate_main, true),
-            ("markdup", crate::markdup::markdup_main, true),
-            ("import", crate::import::import_main, false),
-            ("sort", crate::sort::sort_main, false),
-            ("flagstat", crate::cmds::flagstat, false),
-            ("idxstats", crate::cmds::idxstats, false),
+        let (i, o) = ("IN", d.join("o.sam").to_str().unwrap().to_string());
+        let o = o.as_str();
+        let pileup: String = [(1, "^]A C G T$"), (11, "^]a c g t$"), (31, "^]a c g g$"), (41, "^]T T T T$")]
+            .iter()
+            .flat_map(|(p, b)| b.split(' ').enumerate().map(move |(k, b)| format!("c\t{}\tN\t1\t{b}\tI\n", p + k)))
+            .collect();
+        let cmds: [(Main, &[&str], String); 8] = [
+            (crate::view::main, &["view", "--no-PG", "-h", "-o", o, i], hd("") + &kept),
+            (crate::sort::sort_main, &["sort", "--no-PG", "-o", o, i], hd("\tSO:coordinate") + &kept),
+            (crate::sort::merge_main, &["merge", "--no-PG", "-f", "-o", o, i], hd("") + &kept),
+            (crate::collate::collate_main, &["collate", "--no-PG", "-o", o, i], hd("\tSO:unsorted\tGO:query") + &format!("{p1a}\n{p1b}\n{s1}{t2}")),
+            (
+                crate::fixmate::fixmate_main,
+                &["fixmate", "--no-PG", i, o],
+                hd("") + &format!("{p1a}\tMQ:i:60\tMC:Z:4M\n{p1b}\tMQ:i:60\tMC:Z:4M\nt2\t145\tc\t31\t60\t4M\t*\t0\t0\tACGG\tIIII\n{s1}"),
+            ),
+            (crate::fastq::fastq_main, &["fastq", "-o", o, "-0", o, i], String::new()),
+            (
+                crate::coverage::coverage_main,
+                &["coverage", "-o", o, i],
+                "#rname\tstartpos\tendpos\tnumreads\tcovbases\tcoverage\tmeandepth\tmeanbaseq\tmeanmapq\nc\t1\t100\t4\t16\t16\t0.16\t40\t60\n".into(),
+            ),
+            (crate::plcmd::mpileup_main, &["mpileup", "-o", o, i], pileup),
         ];
-        for (name, main, two) in cmds {
-            let mut a = vec![name, "--input-fmt-option", "filter=mapq>20", sam];
-            if two {
-                a.push(out.to_str().unwrap());
+        for f in &files {
+            let cram = f.ends_with(".cram");
+            for (main, a, want) in &cmds {
+                let _ = std::fs::remove_file(o);
+                let mut a: Vec<&str> = a.iter().map(|x| if *x == i { f.as_str() } else { x }).collect();
+                let want = match a[0] {
+                    "fastq" => {
+                        // of a CRAM only the fields fastq needs are decoded, and every read passes: samtools does not
+                        // look at what the filter needs
+                        a[2] = "/dev/null";
+                        if cram { "@s1\nTTTT\n+\nIIII\n@s2\nGGGG\n+\nIIII\n".to_string() } else { "@s1\nTTTT\n+\nIIII\n".to_string() }
+                    }
+                    "coverage" if cram => want.replace("\t40\t60", "\t255\t60"),
+                    _ => want.clone(),
+                };
+                a.splice(1..1, ["--input-fmt-option", "filter=mapq>20"]);
+                assert_eq!(run(*main, &a), 0, "{a:?}");
+                assert_eq!(std::fs::read_to_string(o).unwrap(), want, "{a:?}");
+                // one that cannot be evaluated: the read fails, and so does the command
+                a[2] = "filter=mapq>";
+                assert_eq!(run(*main, &a), 1, "{a:?}");
             }
-            let a: Vec<Vec<u8>> = a.iter().map(|s| s.as_bytes().to_vec()).collect();
-            assert_eq!(main(&a), 1, "{name}");
-            assert!(!out.exists(), "{name} wrote an output");
         }
         std::fs::remove_dir_all(&d).unwrap();
     }

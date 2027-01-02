@@ -219,7 +219,7 @@ impl Lines {
             }
             any = true;
             let chunk = &self.buf[self.off..self.len];
-            match chunk.iter().position(|&c| c == b'\n') {
+            match crate::seqtext::find_byte(chunk, b'\n') {
                 Some(p) => {
                     line.extend_from_slice(&chunk[..p]);
                     self.off += p + 1;
@@ -337,6 +337,99 @@ pub fn open_detect(path: &str) -> io::Result<(Kind, bool, Src)> {
     Ok((classify(&first), false, src))
 }
 
+/// Whether hts_detect_format2 puts the file in category index_file: by its first bytes, decompressed (BAI, CSI, TBI),
+/// by its columns (a gzip-compressed CRAI), or by its extension with either (GZI; FASTA and FASTQ indexes). A file of
+/// another kind, or one that cannot be read, is none. Err: it cannot be opened.
+pub fn is_index_file(path: &str) -> io::Result<bool> {
+    let mut src = crate::hts::open_src(path)?;
+    let Ok(head) = src.peek(18).map(|h| h.to_vec()) else { return Ok(false) };
+    let gz = head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b;
+    let bgzf = gz && head.len() >= 18 && head[3] & 4 != 0 && &head[12..16] == b"BC\x02\x00";
+    let Ok(first) = src.peek(if gz { 2048 } else { 1024 }).map(|h| h.to_vec()) else { return Ok(false) };
+    let first = if gz {
+        let mut d = Vec::with_capacity(1024);
+        if let Ok(g) = Gunzip::new(io::Cursor::new(first)) {
+            let _ = g.take(1024).read_to_end(&mut d);
+        }
+        d
+    } else {
+        first
+    };
+    Ok(index_kind(&first, gz && !bgzf, if path == "-" { "" } else { file_extension(path) }))
+}
+
+/// hts_detect_format2's tests for an index, on a file's first (decompressed) bytes.
+fn index_kind(s: &[u8], gzip: bool, ext: &str) -> bool {
+    if s.len() >= 4 && s[3] <= 4 {
+        return matches!(&s[..4], b"BAI\x01" | b"CSI\x01" | b"TBI\x01")
+            || (ext.eq_ignore_ascii_case("gzi") && classify(s) == Kind::Other && !matches!(&s[..4], b"BCF\x02" | b"BCF\x04"));
+    }
+    if classify(s) != Kind::Other {
+        return false;
+    }
+    let ext = ext.to_ascii_lowercase();
+    match tabbed_columns(s).as_deref() {
+        Some(b"iiiiii") => gzip || ext.contains("fqi"),
+        Some([_, b'i', b'i', b'i', b'i', b'i']) => ext.contains("fqi"),
+        Some([_, b'i', b'i', b'i', b'i']) => ext.contains("fai"),
+        _ => false,
+    }
+}
+
+/// find_file_extension: what follows the last '.' of the file name (before "##idx##"), with the one before it for
+/// .gz and .bgz; empty for none or one of more than 8 or less than 2 characters.
+fn file_extension(path: &str) -> &str {
+    let p = path.find("##idx##").map_or(path, |i| &path[..i]);
+    let b = p.as_bytes();
+    let back = |mut i: usize| {
+        while i > 0 && (i == b.len() || !matches!(b[i], b'.' | b'/')) {
+            i -= 1;
+        }
+        i
+    };
+    let mut e = back(b.len());
+    if e > 0 && matches!(&b[e..], b".gz" | b".bgz") {
+        e = back(e - 1);
+    }
+    if b.get(e) != Some(&b'.') || !(3..=9).contains(&(b.len() - e)) { "" } else { &p[e + 1..] }
+}
+
+/// parse_tabbed_text: the types of the first line's columns ('i' integer, 'C' CIGAR or "*", 's' a sign or ".", 'O'
+/// an optional field, 'Z' other), at most 23; a column not ended by a tab or the line's end is not counted. None on a
+/// control character.
+fn tabbed_columns(s: &[u8]) -> Option<Vec<u8>> {
+    const DIGIT: u8 = 1;
+    const SIGN: u8 = 2;
+    const CIGAR: u8 = 4;
+    let (mut cols, mut start, mut seen) = (Vec::new(), 0, 0u8);
+    for (i, &c) in s.iter().enumerate() {
+        match c {
+            b'0'..=b'9' => seen |= DIGIT,
+            b'+' | b'-' if i == start => seen |= SIGN,
+            // a signed char: bytes from 0x80 are below ' ' and end the scan as a control character does
+            b' '..=0x7f if b"MIDNSHP=XB".contains(&c) && i > start && s[i - 1].is_ascii_digit() => seen |= CIGAR,
+            b' '..=0x7f => seen |= 8,
+            b'\t' | b'\r' | b'\n' => {
+                let f = &s[start..i];
+                cols.push(match (seen, f) {
+                    (DIGIT, _) | (3, _) => b'i',
+                    (5, _) | (_, b"*") => b'C',
+                    (_, b"+" | b"-" | b".") => b's',
+                    _ if f.len() >= 5 && f[2] == b':' && f[4] == b':' => b'O',
+                    _ => b'Z',
+                });
+                if c != b'\t' || cols.len() >= 23 {
+                    break;
+                }
+                start = i + 1;
+                seen = 0;
+            }
+            _ => return None,
+        }
+    }
+    Some(cols)
+}
+
 /// The text stream of a detected source. A BGZF one reports a missing EOF block at its end, as htslib does (it does
 /// not check up front for text: no bgzf_check_EOF outside bam_hdr_read and the synced VCF reader).
 pub fn text_reader(mut src: Src, compressed: bool) -> io::Result<Lines> {
@@ -379,5 +472,86 @@ impl Src {
     pub fn peek(&mut self, n: usize) -> io::Result<&[u8]> {
         self.fill_pre(n)?;
         Ok(self.pre_slice())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader that gives its data in pieces of `step` bytes at most.
+    struct Pieces(io::Cursor<Vec<u8>>, usize);
+
+    impl Read for Pieces {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let n = b.len().min(self.1);
+            self.0.read(&mut b[..n])
+        }
+    }
+
+    /// kstring.c's kgetline2, as hts_getline calls it, with hgetc for the reads: a byte at a time up to the '\n',
+    /// then the '\n' and a '\r' before it off. None: EOF, nothing read.
+    fn c_getline(data: &[u8], at: &mut usize) -> Option<Vec<u8>> {
+        let mut s = Vec::new();
+        while *at < data.len() {
+            s.push(data[*at]);
+            *at += 1;
+            if s.last() == Some(&b'\n') {
+                break;
+            }
+        }
+        if s.is_empty() {
+            return None;
+        }
+        if s.last() == Some(&b'\n') {
+            s.pop();
+            if s.last() == Some(&b'\r') {
+                s.pop();
+            }
+        }
+        Some(s)
+    }
+
+    #[test]
+    fn getline_is_hts_getline() {
+        const BUF: usize = 1 << 17;
+        let long = |n: usize| -> Vec<u8> { (0..n).map(|i| b'a' + (i % 23) as u8).collect() };
+        // empty lines, '\r' alone, in a line and doubled, NUL bytes, bytes past 127
+        let mut data = b"a\n\n\r\n\rb\r\r\nc\0d\0\n\xff\x8a\x0b\n".to_vec();
+        // lines that end around the buffer's end, and lines longer than it, with and without '\r'
+        for n in [BUF - 30, 1, 0, BUF - 1, BUF, BUF + 1, 3 * BUF + 5, 7] {
+            for end in [&b"\n"[..], b"\r\n"] {
+                data.extend(long(n));
+                data.extend(end);
+            }
+        }
+        // a '\n' as the buffer's last byte and as the next one's first
+        for at in [BUF - 1, BUF] {
+            let mut d = long(at);
+            d.extend(b"\nnext\n");
+            check(d);
+        }
+        // at the end: a newline, none, a '\r' with none
+        for end in [&b""[..], b"last", b"last\r", b"\r", b"\0"] {
+            let mut d = data.clone();
+            d.extend(end);
+            check(d);
+        }
+        check(Vec::new());
+
+        fn check(data: Vec<u8>) {
+            for step in [1000, 4099, usize::MAX] {
+                let mut l = Lines::new(Box::new(Pieces(io::Cursor::new(data.clone()), step)));
+                let (mut at, mut n, mut line) = (0, 0, b"old".to_vec());
+                while let Some(want) = c_getline(&data, &mut at) {
+                    assert!(l.getline(&mut line).unwrap());
+                    assert!(line == want, "line {n}, {} bytes for {}", line.len(), want.len());
+                    n += 1;
+                    assert_eq!(l.lineno, n);
+                }
+                assert!(!l.getline(&mut line).unwrap());
+                assert!(line.is_empty());
+            }
+        }
     }
 }

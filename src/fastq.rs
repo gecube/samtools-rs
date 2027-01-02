@@ -284,6 +284,8 @@ struct Opts {
     fn_input: String,
     /// --reference / --input-fmt-option reference= (a CRAM input's reference)
     reference: Option<String>,
+    /// --input-fmt-option filter=
+    filter: Option<Vec<u8>>,
 }
 
 fn usage(cmd: &str) {
@@ -330,6 +332,7 @@ fn parse_opts(args: &[Vec<u8>]) -> Result<Opts, i32> {
         nthreads: 0,
         fn_input: "-".into(),
         reference: None,
+        filter: None,
     };
     let mut longs = crate::alnout::global_longs(b'@' as i32, 2003);
     longs.extend([
@@ -465,7 +468,7 @@ fn parse_opts(args: &[Vec<u8>]) -> Result<Opts, i32> {
                     return Err(1);
                 }
             },
-            2002 => match crate::alnout::input_fmt_option(if o.fasta { "fasta" } else { "fastq" }, &a, &mut o.reference) {
+            2002 => match crate::alnout::input_fmt_option(if o.fasta { "fasta" } else { "fastq" }, &a, &mut o.reference, &mut o.filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => {
                     usage(&cmd);
@@ -589,6 +592,7 @@ pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    rd.set_filter(o.filter.as_deref());
     // bam2fq_mainloop's pool: qsize nthreads*2.
     if o.nthreads > 0 {
         rd.set_cram_threads(o.nthreads, o.nthreads * 2);
@@ -1033,24 +1037,19 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
     if !valid {
         // print_error_errno with the errno samtools has here: ENOENT, left by htslib on the main thread before the
         // first record (for SAM with -@ too: the port reads SAM text as without threads, NOTES.md); ERANGE for CRAM
-        // (CHECK_RANGE in cram_set_voption refuses one of the options bam2fq sets on the input), unless the
-        // "Failed to read bam record" before it flushed a stdout that cannot be synced: print_error's hts_flush of
-        // samtools' stdout (opened unless -0, -1 and -2 are all given) ends in hflush's fdatasync (fsync on macOS),
-        // whose failure on a pipe (and /dev/null on Linux) is ignored but leaves its errno, EINVAL.
-        // A record whose tid or mtid is out of range fails sam_read1_bam with ERANGE, which is still errno here.
-        if matches!(read_err, Some(crate::bam::ReadErr::Range)) {
-            crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", 34);
-        } else if matches!(rd, AlnIn::Cram(_)) {
-            let mut errno = 34; // ERANGE
-            if o.fnr.iter().any(|f| f.is_none())
-                && let Err(e) = sync_stdout()
-            {
-                errno = e;
-            }
-            crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", errno);
-        } else {
-            crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", 2);
+        // (CHECK_RANGE in cram_set_voption refuses one of the options bam2fq sets on the input) and for a BAM record
+        // whose tid or mtid is out of range (sam_read1_bam sets it); unless the "Failed to read bam record" before it
+        // flushed a stdout that cannot be synced: print_error's hts_flush of samtools' stdout (opened unless -0, -1
+        // and -2 are all given) ends in hflush's fdatasync (fsync on macOS), whose failure on a pipe (and /dev/null on
+        // Linux) is ignored but leaves its errno, EINVAL.
+        let range = matches!(read_err, Some(crate::bam::ReadErr::Range)) || matches!(rd, AlnIn::Cram(_));
+        let mut errno = if range { 34 } else { 2 };
+        if o.fnr.iter().any(|f| f.is_none())
+            && let Err(e) = sync_stdout()
+        {
+            errno = e;
         }
+        crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", errno);
     }
     eprintln!("[M::bam2fq_mainloop] discarded {n_single} singletons");
     eprintln!("[M::bam2fq_mainloop] processed {n_reads} reads");

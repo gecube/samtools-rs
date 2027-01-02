@@ -47,6 +47,8 @@ pub struct SamIn {
     /// A record line read while looking for the end of the header.
     pending: Option<Vec<u8>>,
     line: Vec<u8>,
+    /// fp->filter: the records it is not true for are passed over.
+    pub filter: Option<Box<crate::expr::InFilter>>,
 }
 
 pub enum OpenErr {
@@ -73,6 +75,17 @@ impl AlnIn {
                 Err(OpenErr::Io(io::Error::from_raw_os_error(crate::hts::ENOEXEC)))
             }
             _ => Ok(AlnIn::Unreadable),
+        }
+    }
+
+    /// HTS_OPT_FILTER: reads pass over the records `expr` is not true for (None: no filter).
+    pub fn set_filter(&mut self, expr: Option<&[u8]>) {
+        let f = expr.map(crate::expr::InFilter::new);
+        match self {
+            AlnIn::Bam(r) => r.filter = f,
+            AlnIn::Sam(s) => s.filter = f,
+            AlnIn::Cram(c) => c.filter = f,
+            AlnIn::Unreadable => {}
         }
     }
 
@@ -128,7 +141,7 @@ impl SamIn {
         } else {
             Text::Lines(text_reader(src, compressed)?)
         };
-        Ok(SamIn { lines, lineno: 0, first_off: 0, pending: None, line: Vec::new() })
+        Ok(SamIn { lines, lineno: 0, first_off: 0, pending: None, line: Vec::new(), filter: None })
     }
 
     /// bgzf_seek to a line start (an index query); only for BGZF.
@@ -209,7 +222,24 @@ impl SamIn {
         }
     }
 
+    /// sam_read1.
     pub fn read(&mut self, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
+        loop {
+            if !self.read_any(h, b)? {
+                return Ok(false);
+            }
+            let pass = match self.filter.as_mut() {
+                Some(f) => f.passes(|| h.copy(), b)?,
+                None => true,
+            };
+            if pass {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// sam_read1_sam.
+    fn read_any(&mut self, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
         if let Some(l) = self.pending.take() {
             // The first line after the header, parsed as read (no warning).
             let r = sam_parse1(&l, h, b);
