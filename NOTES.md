@@ -125,6 +125,18 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   from BAM input to BAM or CRAM, and with `-S`, it leaves the record out
   (`markdup::tests::filtered_reads_at_the_end`). A file whose last record passes has none of this.
 
+- `markdup -t` or `-d` with a `-l` smaller than the soft clip at the start of a read (300 by default, so reads longer
+  than that): samtools writes reads that are still in a chain of duplicates, frees them and then follows the chain to
+  them. It reads freed memory, and mostly crashes or never ends
+  ([samtools#2468](https://github.com/samtools/samtools/issues/2468)). The port does not crash. As long as samtools
+  gets through, the output is samtools'; on 1,500 random inputs with `-l` 0, 5, 10, 20, 30, 50 and the default it was
+  the same in all 10,242 runs in which samtools reads no freed memory and ends. Where samtools would read a freed
+  record or go round in a circle the port leaves the read as it was marked when it was found to be a duplicate: its
+  flag, its `do` tag (which then may name a read that is itself a duplicate) and its `dt` tag. From there to the end
+  of the file it follows only links to reads that are still waiting (markdup.rs `KList::lost`). Every read is written
+  once, and the output does not depend on `-@`. Duplicates may be missed, as with any `-l` that is too small; `-l` of
+  at least the longest read finds them all.
+
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
   definition or the header container, nothing after the file definition, a major version above 4, a bad container
   or block CRC, no blocks, an unknown block compression method, a SAM header longer than its block, a container

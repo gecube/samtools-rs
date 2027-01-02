@@ -135,6 +135,28 @@ impl Default for Link {
     }
 }
 
+/// A link of a chain of duplicates, or none: the node's number, whether the link was taken over from one whose read had
+/// gone already, and the node's `turn` when it was made. One bit is enough for that: the list is first in, first out, so
+/// a node that changes its read after the link was made keeps the new one longer than the link's own read stays.
+#[derive(Clone, Copy)]
+struct Chained(u32);
+
+impl Chained {
+    const NONE: Chained = Chained(u32::MAX);
+    fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+    fn node(self) -> usize {
+        self.0 as usize >> 2
+    }
+}
+
+impl Default for Chained {
+    fn default() -> Chained {
+        Chained::NONE
+    }
+}
+
 /// A node's record. Of one put aside in a file (Spill) only what may still be asked for is here, or nothing.
 struct Held(Option<Box<Record>>);
 
@@ -169,9 +191,13 @@ struct Entry {
     in_pair_hash: bool,
     in_single_hash: bool,
     dup_checked: bool,
+    /// The read has been written and the node not given to another yet.
+    gone: bool,
+    /// Flips each time the node is given to a read: a link (Chained) then knows whether it is still the same one.
+    turn: bool,
     b: Held,
-    duplicate: Link,
-    original: Link,
+    duplicate: Chained,
+    original: Chained,
     /// The next node of the list, or of the free ones.
     next: Link,
     dc: i32,
@@ -191,16 +217,22 @@ impl Entry {
 }
 
 /// klist with kmempool: node indices, freed nodes reused LIFO; a node's data stays as it was until reused.
+///
+/// With a -l smaller than a read's soft clip a read may come after others at its place have been written. The links of
+/// its chain then lead to nodes that are free, or have another read by now. samtools follows them all the same, and so
+/// does this, until one leads it to a record it has freed, to an endless loop or past the end of a list: there it crashes
+/// or hangs (samtools#2468). From then on (`lost`) only links whose read is still waiting are followed here.
 struct KList {
     nodes: Vec<Entry>,
     free: Link,
     head: usize,
     tail: usize,
+    lost: bool,
 }
 
 impl KList {
     fn new() -> KList {
-        let mut k = KList { nodes: Vec::new(), free: Link::NONE, head: 0, tail: 0 };
+        let mut k = KList { nodes: Vec::new(), free: Link::NONE, head: 0, tail: 0, lost: false };
         let h = k.alloc();
         k.head = h;
         k.tail = h;
@@ -213,7 +245,7 @@ impl KList {
                 i
             }
             None => {
-                assert!(self.nodes.len() < u32::MAX as usize);
+                assert!(self.nodes.len() < Chained::NONE.node());
                 self.nodes.push(Entry::default());
                 self.nodes.len() - 1
             }
@@ -225,6 +257,8 @@ impl KList {
         self.nodes[p].next = Link::NONE;
         let q = self.tail;
         self.nodes[q].next = Link::to(p);
+        self.nodes[q].gone = false;
+        self.nodes[q].turn = !self.nodes[q].turn;
         self.tail = p;
         q
     }
@@ -233,7 +267,78 @@ impl KList {
         let Some(n) = self.nodes[p].next.get() else { return };
         self.head = n;
         self.nodes[p].next = self.free;
+        self.nodes[p].gone = true;
         self.free = Link::to(p);
+    }
+    fn link(&self, n: usize, stale: bool) -> Chained {
+        Chained((n as u32) << 2 | (stale as u32) << 1 | self.nodes[n].turn as u32)
+    }
+    /// Whether the read that `l` was made for has given its node to another.
+    fn stale(&self, l: Chained) -> bool {
+        l.0 & 3 != self.nodes[l.node()].turn as u32
+    }
+    fn follow(&self, l: Chained) -> Option<usize> {
+        (l.is_some() && !(self.lost && self.stale(l))).then(|| l.node())
+    }
+    fn duplicate(&self, n: usize) -> Option<usize> {
+        self.follow(self.nodes[n].duplicate)
+    }
+    fn set_duplicate(&mut self, n: usize, to: usize) {
+        self.nodes[n].duplicate = self.link(to, false);
+    }
+    fn set_original(&mut self, n: usize, to: usize) {
+        self.nodes[n].original = self.link(to, false);
+    }
+    /// The duplicates of `from` are those of `n` too.
+    fn share_duplicates(&mut self, n: usize, from: usize) {
+        let l = self.nodes[from].duplicate;
+        if let Some(d) = self.follow(l) {
+            self.nodes[n].duplicate = self.link(d, self.stale(l));
+        }
+    }
+    /// `n` after the last of the duplicates of `of`.
+    fn append(&mut self, of: usize, n: usize) {
+        let (mut last, mut round, mut stale) = (of, Round::new(of), false);
+        while let Some(d) = self.duplicate(last) {
+            if round.again(d) {
+                self.lost = true;
+                return;
+            }
+            stale |= self.stale(self.nodes[last].duplicate);
+            last = d;
+        }
+        self.nodes[last].duplicate = self.link(n, stale);
+    }
+    /// Whether the node has no read: it has been written, or it is the slot the next one would have gone to.
+    fn empty(&self, n: usize) -> bool {
+        let e = &self.nodes[n];
+        e.gone || e.b.0.as_ref().is_some_and(|b| b.data.is_empty())
+    }
+}
+
+/// Notices that a walk along a chain goes round (Brent's algorithm: a node is compared with one passed before, moved
+/// up each time the steps double).
+struct Round {
+    mark: usize,
+    steps: usize,
+    next: usize,
+}
+
+impl Round {
+    fn new(start: usize) -> Round {
+        Round { mark: start, steps: 0, next: 1 }
+    }
+    /// Whether `n`, the next node of the walk, has been passed.
+    #[inline]
+    fn again(&mut self, n: usize) -> bool {
+        if n == self.mark {
+            return true;
+        }
+        self.steps += 1;
+        if self.steps == self.next {
+            *self = Round { mark: n, steps: 0, next: 2 * self.next };
+        }
+        false
     }
 }
 
@@ -902,7 +1007,8 @@ impl State<'_> {
         let p = self.p;
         let mut ret = 0;
         let ori_name = self.kl.nodes[ori].b.qname().to_vec();
-        let mut cur = self.kl.nodes[ori].duplicate.get();
+        let mut round = Round::new(ori);
+        let mut cur = self.kl.duplicate(ori);
         let (mut t_beg, mut t_end, mut x, mut y) = (0usize, 0usize, 0i64, 0i64);
         let mut coord_fail = 0;
         if p.opt_dist != 0 {
@@ -920,6 +1026,20 @@ impl State<'_> {
         }
         list.clear();
         while let Some(cn) = cur {
+            if cn == ori || round.again(cn) {
+                self.kl.lost = true;
+                let mut seen = std::collections::HashSet::new();
+                let once = list.iter().position(|c| !seen.insert(c.node)).unwrap_or(list.len());
+                list.truncate(once);
+                break;
+            }
+            if self.kl.empty(cn) {
+                // without -d samtools only looks for its do tag
+                self.kl.lost |= p.opt_dist != 0;
+                self.kl.nodes[cn].dup_checked = true;
+                cur = self.kl.duplicate(cn);
+                continue;
+            }
             let mut c = Check { node: cn, x: -1, y: -1, len: -1, ..Default::default() };
             self.kl.nodes[cn].dup_checked = true;
             if p.tag
@@ -981,7 +1101,7 @@ impl State<'_> {
                     }
                 }
             }
-            cur = self.kl.nodes[cn].duplicate.get();
+            cur = self.kl.duplicate(cn);
             list.push(c);
         }
         if ret == 0 && coord_fail != 0 {
@@ -1103,8 +1223,20 @@ impl State<'_> {
 
     fn find_duplicate_chains(&mut self, node: usize, list: &mut Vec<Check>) -> Result<(), ()> {
         let mut n = node;
-        while let Some(o) = self.kl.nodes[n].original.get() {
-            n = o;
+        let mut round = Round::new(node);
+        while self.kl.nodes[n].original.is_some() {
+            match self.kl.follow(self.kl.nodes[n].original) {
+                Some(o) if !round.again(o) => n = o,
+                _ => {
+                    self.kl.lost = true;
+                    return Ok(());
+                }
+            }
+        }
+        if self.kl.empty(n) {
+            // The read the others are duplicates of has been written: they stay as they were marked.
+            self.kl.lost = true;
+            return Ok(());
         }
         let rg = self.kl.nodes[n].read_group as usize;
         let r = self.check_chain_against_original(n, list, rg);
@@ -1115,7 +1247,11 @@ impl State<'_> {
             return Ok(());
         }
         if self.p.opt_dist != 0 {
-            self.check_duplicate_chain(list, rg)?;
+            if list.is_empty() {
+                self.kl.lost = true;
+            } else {
+                self.check_duplicate_chain(list, rg)?;
+            }
         }
         Ok(())
     }
@@ -1150,8 +1286,8 @@ impl State<'_> {
                     if !has_mate(&self.kl.nodes[bp].b) {
                         let dup = bp;
                         if p.check_chain {
-                            self.kl.nodes[node].duplicate = Link::to(bp);
-                            self.kl.nodes[bp].original = Link::to(node);
+                            self.kl.set_duplicate(node, bp);
+                            self.kl.set_original(bp, node);
                         }
                         self.single_hash.insert(hkey(&single_key), node);
                         self.kl.nodes[node].dc += 1;
@@ -1202,33 +1338,19 @@ impl State<'_> {
                         let bdc = self.kl.nodes[bp].dc;
                         self.kl.nodes[node].dc += bdc;
                         if p.check_chain {
-                            match self.kl.nodes[node].duplicate.get() {
-                                Some(mut c) => {
-                                    while let Some(d) = self.kl.nodes[c].duplicate.get() {
-                                        c = d;
-                                    }
-                                    self.kl.nodes[c].duplicate = Link::to(bp);
-                                }
-                                None => self.kl.nodes[node].duplicate = Link::to(bp),
-                            }
-                            self.kl.nodes[bp].original = Link::to(node);
+                            self.kl.append(node, bp);
+                            self.kl.set_original(bp, node);
                         }
                         self.pair_hash.insert(hkey(&pair_key), node);
                         orig = node;
                     } else {
                         if p.check_chain {
-                            if let Some(bd) = self.kl.nodes[bp].duplicate.get() {
-                                if let Some(nd) = self.kl.nodes[node].duplicate.get() {
-                                    let mut c = bd;
-                                    while let Some(d) = self.kl.nodes[c].duplicate.get() {
-                                        c = d;
-                                    }
-                                    self.kl.nodes[c].duplicate = Link::to(nd);
-                                }
-                                self.kl.nodes[node].duplicate = Link::to(bd);
+                            if let (Some(_), Some(nd)) = (self.kl.duplicate(bp), self.kl.duplicate(node)) {
+                                self.kl.append(bp, nd);
                             }
-                            self.kl.nodes[bp].duplicate = Link::to(node);
-                            self.kl.nodes[node].original = Link::to(bp);
+                            self.kl.share_duplicates(node, bp);
+                            self.kl.set_duplicate(bp, node);
+                            self.kl.set_original(node, bp);
                         }
                         dup = node;
                         self.kl.nodes[bp].dc += 1;
@@ -1256,11 +1378,9 @@ impl State<'_> {
                 Some(bp) => {
                     if has_mate(&self.kl.nodes[bp].b) {
                         if p.check_chain {
-                            if let Some(bd) = self.kl.nodes[bp].duplicate.get() {
-                                self.kl.nodes[node].duplicate = Link::to(bd);
-                            }
-                            self.kl.nodes[bp].duplicate = Link::to(node);
-                            self.kl.nodes[node].original = Link::to(bp);
+                            self.kl.share_duplicates(node, bp);
+                            self.kl.set_duplicate(bp, node);
+                            self.kl.set_original(node, bp);
                         }
                         self.kl.nodes[bp].dc += 1;
                         self.mark_duplicates(bp, node, rg, false)?;
@@ -1273,18 +1393,16 @@ impl State<'_> {
                             let bdc = self.kl.nodes[bp].dc;
                             self.kl.nodes[node].dc += bdc;
                             if p.check_chain {
-                                self.kl.nodes[node].duplicate = Link::to(bp);
-                                self.kl.nodes[bp].original = Link::to(node);
+                                self.kl.set_duplicate(node, bp);
+                                self.kl.set_original(bp, node);
                             }
                             self.single_hash.insert(hkey(&single_key), node);
                             orig = node;
                         } else {
                             if p.check_chain {
-                                if let Some(bd) = self.kl.nodes[bp].duplicate.get() {
-                                    self.kl.nodes[node].duplicate = Link::to(bd);
-                                }
-                                self.kl.nodes[bp].duplicate = Link::to(node);
-                                self.kl.nodes[node].original = Link::to(bp);
+                                self.kl.share_duplicates(node, bp);
+                                self.kl.set_duplicate(bp, node);
+                                self.kl.set_original(node, bp);
                             }
                             self.kl.nodes[bp].dc += 1;
                             dup = node;
@@ -1945,7 +2063,7 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
         Ok(())
     };
     let st_chain = |st: &mut State, node: usize, list: &mut Vec<Check>| -> Result<(), ()> {
-        if pchain && !st.kl.nodes[node].dup_checked && (st.kl.nodes[node].original.get().is_some() || st.kl.nodes[node].duplicate.get().is_some()) {
+        if pchain && !st.kl.nodes[node].dup_checked && (st.kl.nodes[node].original.is_some() || st.kl.nodes[node].duplicate.is_some()) {
             if st.find_duplicate_chains(node, list).is_err() {
                 eprintln!("samtools markdup: error, duplicate checking failed.\n");
                 return Err(());
@@ -1976,8 +2094,8 @@ fn mark_duplicates(param: &mut Param, rd: &mut AlnIn, out: &mut AlnOut, q: &mut 
             e.key = Key { this_ref: tid + 1, ..Key::default() };
             e.in_pair_hash = false;
             e.in_single_hash = false;
-            e.duplicate = Link::NONE;
-            e.original = Link::NONE;
+            e.duplicate = Chained::NONE;
+            e.original = Chained::NONE;
             e.dup_checked = false;
             e.read_group = 0;
             e.dc = 1;
@@ -2261,6 +2379,61 @@ mod tests {
         let do_ = "\tdo:Z:M:1:F:1:1:100:100";
         assert_eq!(out, all(1024, &format!("{do_}\tdt:Z:SQ"), &format!("{do_}\tdt:Z:LB")));
         assert_eq!(left, 2);
+    }
+
+    /// Chains of duplicates with a -l smaller than the soft clips (samtools#2468): reads written and then led to by the
+    /// links. samtools reads freed memory and crashes on the first two inputs and never ends on the third, each the
+    /// fewest reads that do it. The flags and tags are samtools 1.25's with -l 500, but for the last do tag of the second
+    /// and the third, whose read samtools then finds to be a duplicate of the pair's original, gone here by then.
+    #[test]
+    fn a_max_length_smaller_than_the_soft_clips() {
+        type Row = (&'static str, u32, u32, &'static str, &'static str, &'static str, u32, &'static str);
+        // name, flag, position, CIGAR, the mate's position, tags; flag and do tag after
+        let issue: &[Row] = &[
+            ("a", 0, 10001, "1000M", "*\t0", "", 1024, "c"),
+            ("b", 16, 10001, "1000M", "*\t0", "", 16, ""),
+            ("c", 99, 10001, "1000M", "=\t20001", "\tMC:Z:1000M\tms:i:1000", 99, ""),
+            ("d", 0, 10501, "1000M", "*\t0", "", 0, ""),
+            ("e", 99, 10601, "600S400M", "=\t20001", "\tMC:Z:1000M\tms:i:10", 1123, "c"),
+        ];
+        let crash: &[Row] = &[
+            ("read3:GGGA", 67, 1017, "100M", "=\t1185", "\tMC:Z:18S47M35S\tms:i:9000", 67, ""),
+            ("M0:1:FC:1:1101:1057:5759", 179, 1017, "100M", "=\t1167", "\tMC:Z:100M\tms:i:2049", 1203, "read3:GGGA"),
+            ("M0:1:FC:1:1101:1054:5972", 99, 1028, "11S89M", "=\t1167", "\tMC:Z:100M", 99, ""),
+            ("M0:2:FC:1:1101:1762:2026", 89, 1028, "11S89M", "=\t1028", "", 1113, "M0:1:FC:1:1101:1057:5759"),
+            ("M0:1:FC:1:1101:1015:4085", 131, 1030, "13S87M", "=\t1176", "\tMC:Z:9S52M39S", 131, ""),
+        ];
+        let endless: &[Row] = &[
+            ("r5:1102:1118:3017", 131, 1000, "100M", "=\t1400", "\tMC:Z:100M\tms:i:9000", 131, ""),
+            ("r8:1101:1587:2059", 97, 1000, "100M", "d\t1020", "\tMC:Z:85M15S", 97, ""),
+            ("r9:1102:1051:2046", 611, 1000, "100M", "=\t1150", "", 611, ""),
+            ("r13:1101:1105:2896", 1139, 1000, "100M", "=\t1400", "\tMC:Z:68M32S\tms:i:2072", 1139, "r5:1102:1118:3017"),
+            ("r22:1101:1066:2111", 115, 1006, "6S94M", "=\t1400", "\tMC:Z:100M\tms:i:2090", 1139, "r5:1102:1118:3017"),
+            ("r32:1102:3448:5617", 99, 1007, "7S91M2S", "=\t1016", "\tMC:Z:16S84M", 99, ""),
+            ("r32:1102:3448:5617", 147, 1016, "16S84M", "=\t1007", "\tMC:Z:7S91M2S", 147, ""),
+            ("r33:1101:1106:3675", 1107, 1019, "19S81M", "=\t1402", "\tMC:Z:2S98M", 1107, ""),
+            ("r12:1101:1059:2041", 89, 1024, "24S76M", "=\t1024", "", 1113, "r13:1101:1105:2896"),
+        ];
+        let sam = |rows: &[Row], after: bool| {
+            let mut s = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:100000\n@SQ\tSN:d\tLN:100000\n".to_string();
+            for (name, before, pos, cigar, mate, tags, flag, original) in rows {
+                s += &format!("{name}\t{}\tc\t{pos}\t60\t{cigar}\t{mate}\t0\t*\t*{tags}", if after { flag } else { before });
+                if after && !original.is_empty() {
+                    s += &format!("\tdo:Z:{original}\tdt:Z:LB");
+                }
+                s.push('\n');
+            }
+            s
+        };
+        let dir = std::env::temp_dir().join(format!("samtools-rs-markdup-l-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (l, rows) in [("300", issue), ("10", crash), ("5", endless)] {
+            for (threads, mem) in [("0", None), ("4", None), ("0", Some("1"))] {
+                let out = run(&dir, &["-l", l, "-d", "100", "-t", "-@", threads], &sam(rows, false), mem);
+                assert_eq!(out, sam(rows, true), "-l {l} -@ {threads} {mem:?}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Reads at a few positions: pairs in all orientations, clipped or not, single ones, mates unmapped or elsewhere,
