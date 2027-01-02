@@ -10,6 +10,14 @@ pub fn set_log_level(level: i32) {
     HTS_VERBOSE.store(level, Ordering::Relaxed);
 }
 
+/// Runs `f` with nothing logged, for work whose failures are found again, and reported, where the C does that work.
+pub fn quietly<T>(f: impl FnOnce() -> T) -> T {
+    let v = HTS_VERBOSE.swap(0, Ordering::Relaxed);
+    let r = f();
+    HTS_VERBOSE.store(v, Ordering::Relaxed);
+    r
+}
+
 /// hts_log's `severity <= hts_verbose`, and `hts_get_log_level() >= n`: the level is an enum (unsigned), so a
 /// negative `--verbosity` lets everything through. 1 error, 2 samtools' notes, 3 warning, 4 info.
 pub fn log_enabled(severity: i32) -> bool {
