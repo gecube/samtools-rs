@@ -55,7 +55,8 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `cram/fqzcomp.rs` | htscodecs fqzcomp_qual.c `fqz_decompress` (`fqz_read_parameters`, `read_array`, `fqz_update_ctx`, `decompress_new_read`) |
 | `cram/tok3.rs` | htscodecs tokenise_name3.c `tok3_decode_names`, `decode_name` |
 | `cram/bz2.rs`, `cram/md5.rs` | bzip2 blocks through the platform libbz2 (`BZ2_bzBuffToBuffDecompress`); MD5 for the slice reference checksums |
-| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfsort.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
+| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
+| `vcf/sort.rs` | bcftools vcfsort.c: `main_sort`, `parse_mem_string`, `init`, `buf_push` with `pack_bcf_data`'s sizes, `cmp_packed_bcf_pos_ref_alt_stable`, `buf_flush`, `do_partial_merge`, `merge_blocks` with `cmp_bcf_pos_ref_alt`, `merge_to_output`; reheader.c `init_tmp_prefix` |
 | `vcf/consensus.rs` | bcftools consensus.c, all of it: `main_consensus` (options, usage), `init_data`, `init_region`, `next_vcf_line`, `unread_vcf_line`, `flush_fa_buffer`, `apply_absent`, `freeze_ref`, `mark_del`/`mark_ins`/`mark_snv`, `iupac_init`/`iupac_add_gt`/`iupac_set_allele`, `apply_variant`, `mask_region`, `consensus`, `init_chain`, `push_chain_gap`, `print_chain`; bcftools.h `iupac2bitmask`, `bitmask2iupac`; smpl_ilist.c `smpl_ilist_init`; regidx.c `regidx_init` (the parser its file name picks), `regidx_parse_bed`, `regidx_parse_vcf`, `regitr_overlap` (over regidx.rs); synced_bcf_reader.c with one reader and require_index: `bcf_sr_add_reader`'s checks in their order, `bcf_sr_set_regions` after the reader, `_readers_next_region`, `_reader_seek`, `reader_fill_buffer` (a position at a time, the regions overlap), `bcf_sr_next_line`, `bcf_sr_strerror`; vcf.c `bcf_set_variant_type` (with its length), `bcf_set_variant_types`, `bcf_get_variant_type`, `bcf_has_variant_types` (the types kept in the record), `bcf_update_alleles_str`; bcftools rbuf.h (`rbuf_append`, `rbuf_shift`); bcf_sr_sort.c `bcf_sr_sort_next` for one reader |
 | `minibwa/main.rs` | minibwa r429 (lh3/minibwa 18bd00a) main.c: `main`, `usage`, `version` |
 | `minibwa/mapmain.rs` | map-main.c `main_map` (both option passes), `mb_map_file`, `worker_pipeline` (batches and fragments, "/1" "/2" trimming, sub-batches, per-batch insert sizes, output loop), `worker_for_se_batch` (with apple-speed's sub-batch SA lookup), `worker_for_pe`, `mb_insert_hdr`, `set_ins_size`, `yes_or_no`, `usage_map`; map-algo.c `mb_idx_load`; kthread.c `kt_for`/`kt_pipeline` as threads and channels |
@@ -616,6 +617,34 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   indexed file that is the C's set of reads in the C's order: every read overlapping an interval lies in that
   interval's chunks, and the C's skipping of chunks for intervals already passed only saves reading. On CRAM each
   reference's intervals are read as one range, from the first start to the last end, with the same test.
+
+### bcftools sort
+
+- Equal positions are ordered two ways in vcfsort.c: by strcmp of the alleles within a block of `-m` bytes, by
+  strcasecmp between blocks (`a` against `G`). So the order depends on which records share a block, and the port ends
+  its blocks at the same records: it counts the bytes the C's packed records take, 90% of `-m` and the record that did
+  not fit included, and merges its temporary files when the C does (32 of a layer into one of the next). Its own
+  records are smaller, so a block takes less memory than the C's.
+- The C writes every block to a temporary file, the last one too. The port merges the last block from memory; input
+  that fits in `-m` makes no temporary file. The messages are still the C's (`Merging 1 temporary files`).
+- Temporary files are BGZF at level 1, as the C's. Uncompressed they made a sort that spills cost 12% to 27% fewer
+  cycles, but took the disk the C's compression saves.
+- Each temporary file loses its name as soon as it is open, and the directory (`-T`, else `$TMPDIR` or `/tmp`, as the
+  C makes it) is on the disk only while a file is made in it. So a sort stopped by a signal or a closed pipe leaves
+  nothing; the C leaves the directory with its files. `ls` does not show the files while the sort runs, either.
+- 1.5M records of one sample, Apple M4 Pro, medians of 5, the output the same every time (before: every record was kept
+  unpacked, and `-m` and `-T` were ignored):
+
+  | input, `-m` | before | after | bcftools 1.25 |
+  |---|---|---|---|
+  | VCF.gz in order, 768M | 11.5 Gcycles, 2012 MB | 7.9, 121 MB | 8.0, 142 MB |
+  | VCF.gz in order, 50M | 10.6, 2012 MB | 9.2, 44 MB | 8.0, 52 MB |
+  | VCF.gz in order, 2M | 11.2, 2012 MB | 11.8, 12 MB | 10.6, 11 MB |
+  | BCF shuffled, 768M | 13.3, 2017 MB | 3.2, 120 MB | 6.6, 142 MB |
+  | BCF shuffled, 50M | 12.9, 2017 MB | 4.1, 43 MB | 6.8, 52 MB |
+
+  A small `-m` on a VCF in order is where the C stays cheaper: the port spends more on writing and reading the
+  temporary files.
 
 ### bcftools consensus
 

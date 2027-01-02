@@ -28,7 +28,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "view" => main_view(&args),
         "query" => super::cmd2::main_query(&args),
         "index" => super::cmd2::main_index(&args),
-        "sort" => super::cmd2::main_sort(&args),
+        "sort" => super::sort::main_sort(&args),
         "concat" => super::cmd2::main_concat(&args),
         "filter" => super::cmd2::main_filter(&args),
         "convert" => super::convert::main_convert(&args),

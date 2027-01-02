@@ -59,6 +59,12 @@ AlignmentStats reads a CRAM whose reference is missing with `view --input-fmt-op
 too): with 0x1FF both print `Unrecognised suffix 'x1FF'` and fail. `required_fields=511` is the same mask and works in
 1.24, 1.25 and the port.
 
+After 0.2.4 `bcftools sort` keeps to `-m` (768M by default, as bcftools) and puts temporary files where `-T` says; up to
+0.2.4 it held the whole input in memory, 2 GB for 1.5M records. It prints bcftools' lines on stderr now (`Writing to
+DIR`, `Merging N temporary files`, `Done`, `Cleaning`), and a sort that is killed leaves no temporary files behind.
+`bcftools view`, `filter`, `concat` and `sort` also fail when the last piece of the output cannot be written (a full
+disk); they used to end with exit status 0.
+
 ## The mitochondrion's sequence: `bcftools consensus` (since 0.2.0)
 
 Haplogroups.findMT's `bcftools consensus -f ref.fa [-m thin.bed] -o chrM.fa chrM.vcf.gz`, which GenACGT ran on the stock
