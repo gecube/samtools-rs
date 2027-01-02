@@ -30,7 +30,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
 | `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell` |
 | `htslog.rs` | hts_log's level (`hts_verbose`), `hts_log_warning`, `perror`: apart from hts.rs so that minibwa's BAM output can take bam.rs and hrecs.rs without the input plumbing (bam.rs reads through a `BamRead` trait, hts.rs's `Bgzf` its implementation) |
-| `samparse.rs` | sam.c `sam_parse1`, `aux_parse`, `sam_parse_B_vals`; hts.c `hts_str2uint`/`hts_str2int` (from samin.rs, for the same reason) |
+| `samparse.rs` | sam.c `sam_parse1`, `aux_parse`, `sam_parse_B_vals`; hts.c `hts_str2uint`/`hts_str2int`; textutils.c `hts_strprint` (from samin.rs, for the same reason) |
 | `seqtext.rs` | sam_internal.h `nibble2base_default`, simd.c `nibble2base_neon`, sam.c `add33` and sam_parse1's `COPY_MINUS_N` and base packing, hts.c `seq_nt16_table`/`seq_nt16_str` |
 | `fixmate_core.rs` | bam_mate.c's record work (`sync_mate`, `sync_mq_mc`, `add_mate_score`, `template_coordinate`'s ct, the sanitizer `bam_sanitize`, a template's fixing) and `Mating`, bam_mating_core's grouping for records handed over one by one (fixmate.rs keeps the command) |
 | `out.rs` | bgzf.c writing: `bgzf_write` (BGZF_BLOCK_SIZE blocks), `bgzf_flush_try` (a record starts a new block when it does not fit), `bgzf_compress` (libdeflate at htslib's level map), `bgzf_close` (EOF block); with threads `bgzf_mt` / `bgzf_thread_pool` (blocks deflated on a pool, written in order; several files on one pool) |
@@ -124,6 +124,30 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   port writes the same record from SAM and CRAM input, and the same line, without its tags, from BAM input to SAM;
   from BAM input to BAM or CRAM, and with `-S`, it leaves the record out
   (`markdup::tests::filtered_reads_at_the_end`). A file whose last record passes has none of this.
+
+- `markdup -t` or `-d` with a `-l` smaller than the soft clip at the start of a read (300 by default, so reads longer
+  than that): samtools writes reads that are still in a chain of duplicates, frees them and then follows the chain to
+  them. It reads freed memory, and mostly crashes or never ends
+  ([samtools#2468](https://github.com/samtools/samtools/issues/2468)). The port does not crash. As long as samtools
+  gets through, the output is samtools'; on 1,500 random inputs with `-l` 0, 5, 10, 20, 30, 50 and the default it was
+  the same in all 10,242 runs in which samtools reads no freed memory and ends. Where samtools would read a freed
+  record or go round in a circle the port leaves the read as it was marked when it was found to be a duplicate: its
+  flag, its `do` tag (which then may name a read that is itself a duplicate) and its `dt` tag. From there to the end
+  of the file it follows only links to reads that are still waiting (markdup.rs `KList::lost`). Every read is written
+  once, and the output does not depend on `-@`. Duplicates may be missed, as with any `-l` that is too small; `-l` of
+  at least the longest read finds them all.
+
+- `sort` leaves no temporary files behind. samtools removes them once they are merged, so a sort that is killed, by a
+  signal or by the reader of its output going away (`sort in.bam | head`), leaves all it has written: 12 files with
+  124 MB of a 126 MB BAM with `-m 30M` ([samtools#932](https://github.com/samtools/samtools/issues/932) is the same in
+  collate). The port removes each file's name as soon as it has made it and reads the file back through the handle it
+  wrote it with (tempfile.rs `TempFile`), so the space is given back however the process ends, by SIGKILL too; only a
+  kill between the two calls, microseconds apart, leaves an empty file. The names, the messages that name them, the
+  exit status, the signal it dies of and the output are samtools'. While sort runs the files do not show in the folder
+  (`lsof +L1` lists them). They stay open until they are merged, where samtools opens 32 or so at a time: never more
+  than the 65 that samtools needs at the most, and the same least `ulimit -n` at `-m 30M` and `-m 2M`, but up to 31
+  more than samtools at the peak of a sort that writes more than 65 of them. On a file system that does not remove an
+  open file they keep their names, and go when they are merged or sort fails.
 
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
   definition or the header container, nothing after the file definition, a major version above 4, a bad container
@@ -618,10 +642,8 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   bases at a time; tests check both against the C's loops. The qualities are plain loops, which the compiler makes
   vectors of; line ends and the tabs after the longer fields are found with memchr, as in the C; numbers are written two
   digits at a time, as kputuw does. A record read from text keeps its buffer for the next line, as a bam1_t does (each
-  line allocated one). Reference names are still looked up in the header one after another, where the C has a hash: with
-  3,366 contigs `view -h` of SAM takes nine times samtools' cycles. Billions of cycles, medians of 5 (Apple M4 Pro; 1.28M
-  reads of 100 to 150 bases, a 126 MB BAM or 410 MB of SAM; the long reads are 600 of up to 500,000 bases; the same
-  memory on one thread):
+  line allocated one). Billions of cycles, medians of 5 (Apple M4 Pro; 1.28M reads of 100 to 150 bases, a 126 MB BAM or
+  410 MB of SAM; the long reads are 600 of up to 500,000 bases; the same memory on one thread):
 
   | command | before | after | samtools 1.25 |
   |---|---|---|---|
@@ -631,6 +653,20 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   | view -b -1, SAM to BAM | 6.63 | 5.62 | 6.42 |
   | view -c, SAM | 1.87 | 0.80 | 1.35 |
   | view -h, SAM to SAM, long reads | 1.61 | 0.43 | 0.85 |
+- RNAME and RNEXT of SAM text are looked up as sam_parse1 does, in the header's hash of names, so that an @SQ line's
+  alternative names (AN:) lead to it too, an SN: of the same name first. They were searched for one after another, SN:
+  only: with `AN:1` on chr1 a read on `1` became unmapped. The table has a short hash function of its own (with Rust's
+  default one the commands below took 2 to 6% more), and the reference of the read before is tried first. A name that
+  is not there makes the read unmapped; the header never grows by it. The warning quotes it as hts_strprint does, cut
+  to fit 40 bytes. The digits 0 to 3 in SEQ are A, C, G and T (seq_nt16_table; they became N). Billions of cycles,
+  `view -h` of 300,000 reads of SAM, medians of 5 (Apple M4 Pro; the same memory):
+
+  | contigs in the header | before | after | samtools 1.25 |
+  |---|---|---|---|
+  | 1 | 0.282 | 0.280 | 0.524 |
+  | 25, reads in any order | 0.326 | 0.307 | 0.554 |
+  | 3,366, reads in order of position | 4.145 | 0.300 | 0.580 |
+  | 3,366, reads in any order | 4.154 | 0.312 | 0.617 |
 - Single-thread work besides: the name tokeniser no longer allocates per name, MD5 has its 64 steps written out,
   `cram_to_bam` writes in place.
 - The rANS Nx16 encoder's 32-state loops have NEON too (rans_enc_neon.rs), one loop for orders 0 and 1, which differ
