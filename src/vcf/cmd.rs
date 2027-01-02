@@ -26,7 +26,7 @@ pub fn main(args: Vec<String>) -> i32 {
     CMD.with(|c| *c.borrow_mut() = args[0].clone());
     match args[0].as_str() {
         "view" => main_view(&args),
-        "query" => super::cmd2::main_query(&args),
+        "query" => super::query::main_query(&args),
         "index" => super::cmd2::main_index(&args),
         "sort" => super::sort::main_sort(&args),
         "concat" => super::cmd2::main_concat(&args),
@@ -379,11 +379,11 @@ impl Source {
             Err((_, OpenErr::Empty)) | Err((_, OpenErr::Format)) => {
                 return Err(format!("Failed to read from {}: unknown file type", shown));
             }
-            Err((_, OpenErr::Io(e))) => {
-                let m = match e.kind() {
-                    std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
-                    _ => e.to_string(),
-                };
+            Err((r, OpenErr::Io(e))) => {
+                let m = super::convert::strerror(&e);
+                if r.is_none() {
+                    warn(&format!("[E::hts_open_format] Failed to open file \"{fname}\" : {m}"));
+                }
                 return Err(format!("Failed to read from {}: {}", shown, m));
             }
         };
@@ -1550,7 +1550,7 @@ fn subset_header(h: &Header, keep: &[Vec<u8>]) -> (Header, Vec<usize>) {
     (n, imap)
 }
 
-fn main_view(args: &[String]) -> i32 {
+pub fn main_view(args: &[String]) -> i32 {
     const OPTS: &[Opt] = &[
         o(b'O', "output-type", true),
         o(b'o', "output", true),

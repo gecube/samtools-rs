@@ -3,6 +3,7 @@
 //! after the last one of its type), tag order, @SQ stubs from the binary targets, @PG chains.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub type Ty = [u8; 2];
 
@@ -34,6 +35,40 @@ struct PgE {
     prev_id: i32,
 }
 
+/// The hash of a reference name: SAM text asks for one in every read, and with the standard library's hash `view -h` of
+/// it took 2 to 6% more cycles. (htslib's is X31 over the bytes; the order of the table shows nowhere.)
+#[derive(Default)]
+pub struct NameHasher(u64);
+
+impl Hasher for NameHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_le_bytes(*w));
+        }
+        if !rest.is_empty() {
+            self.write_u64(rest.iter().fold(0, |x, &c| x << 8 | c as u64));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, x: u64) {
+        let m = (self.0 ^ x) as u128 * 0x9e37_79b9_7f4a_7c15;
+        self.0 = (m as u64 ^ (m >> 64) as u64).wrapping_add(0x2545_f491_4f6c_dd1d);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 pub struct Hrecs {
     pub lines: Vec<Line>,
     first_line: Option<usize>,
@@ -41,7 +76,8 @@ pub struct Hrecs {
     types: HashMap<Ty, usize>,
     type_order: Vec<Ty>,
     pub refs: Vec<RefE>,
-    ref_hash: HashMap<Vec<u8>, usize>,
+    /// SN: and AN: names -> refs[] index.
+    ref_hash: HashMap<Vec<u8>, usize, BuildHasherDefault<NameHasher>>,
     rgs: Vec<RgE>,
     rg_hash: HashMap<Vec<u8>, usize>,
     pgs: Vec<PgE>,
@@ -149,7 +185,7 @@ impl Hrecs {
             types: HashMap::new(),
             type_order: Vec::new(),
             refs: Vec::new(),
-            ref_hash: HashMap::new(),
+            ref_hash: HashMap::default(),
             rgs: Vec::new(),
             rg_hash: HashMap::new(),
             pgs: Vec::new(),
@@ -696,6 +732,7 @@ impl Hrecs {
         self.rg_hash.get(name).copied()
     }
 
+    #[inline]
     pub fn name2tid(&self, name: &[u8]) -> i32 {
         self.ref_hash.get(name).map(|&i| i as i32).unwrap_or(-1)
     }
