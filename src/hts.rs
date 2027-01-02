@@ -289,15 +289,23 @@ impl Seek for Src {
 }
 
 pub fn open_src(path: &str) -> io::Result<Src> {
-    let kind = if path == "-" { SrcKind::Stdin(stdin_src()) } else { SrcKind::File(File::open(path)?) };
-    Ok(Src {
+    if path == "-" { Ok(src_of(SrcKind::Stdin(stdin_src()))) } else { Ok(src_of(SrcKind::File(File::open(path)?))) }
+}
+
+/// An open file, read from where it stands, which must be its start.
+pub fn file_src(f: File) -> Src {
+    src_of(SrcKind::File(f))
+}
+
+fn src_of(kind: SrcKind) -> Src {
+    Src {
         kind,
         pos: Arc::new(AtomicU64::new(0)),
         tail: Arc::new(AtomicU32::new(u32::MAX)),
         pre: Vec::new(),
         pre_off: 0,
         hist: None,
-    })
+    }
 }
 
 pub enum Rd {

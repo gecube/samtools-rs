@@ -102,6 +102,18 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   writes the index over it, with exit status 0. A shell redirection (`> x.bam`) empties the file before the program
   starts, and nothing here can see it.
 
+- `collate` leaves no temporary files behind. samtools removes each of its `-n` files (64) after reading it back, so
+  a collate that fails, or is killed by a signal (`collate -O in.bam prefix | head`: SIGPIPE), leaves those it has not
+  read yet, hundreds of MB, and a full disk after a few such runs
+  ([samtools#932](https://github.com/samtools/samtools/issues/932)). The port removes each file's name as soon as it has
+  made it and reads the file back through the handle it wrote it with (collate.rs `TempFile`), so the space is given
+  back however the process ends, by SIGKILL too; only a kill between the two calls, microseconds apart, leaves an empty
+  file. The names, the messages that name them, the exit status, the signal it dies of and the output are samtools'; the
+  files are open all along, no more of them at once than samtools has while it writes them (at macOS's default limit of
+  256 open files both take `-n` up to 252, and fail with the same line above it). While it runs the files do not show in
+  the folder (`lsof +L1` lists them). On a file system that does not remove an open file they keep their names, and go
+  when they are read or collate fails.
+
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
   definition or the header container, nothing after the file definition, a major version above 4, a bad container
   or block CRC, no blocks, an unknown block compression method, a SAM header longer than its block, a container
