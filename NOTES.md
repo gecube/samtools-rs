@@ -51,6 +51,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `cram/index.rs` | cram_index.c `cram_index_load`, `link_index`, `cram_index_query` (from a previous entry too), `cram_index_query_last`, `cram_index_extents`, `cram_num_containers_between`, `cram_num_containers`, `cram_container_num2offset`, `cram_container_offset2num`; bgzf.c mode "wg" writing (`bgzf_write`, `bgzf_gzip_compress`, `bgzf_close`) through the platform zlib |
 | `cram/rans.rs` | htscodecs rANS_static.c `rans_uncompress` (4x8 order 0/1), rANS_static4x16pr.c and rANS_static32x16pr.c `rans_uncompress_to_4x16` with its order-0/1 4- and 32-way decoders, rANS_static16_int.h frequency tables, pack.c `hts_unpack_meta`/`hts_unpack`, rle.c `hts_rle_decode`, utils.h `unstripe`, varint.h `var_get_u32`; `rans_dec_func` (the NEON decoders for 32 states on arm64) |
 | `cram/rans_neon.rs` | htscodecs rANS_static32x16pr_neon.c `rans_uncompress_O0_32x16_neon`, the vector loop of `rans_uncompress_O1_32x16_neon` (both shifts), the `idx`/`idx2` shuffle tables |
+| `cram/rans_enc_neon.rs` | htscodecs rANS_static32x16pr_neon.c, the vector loops of `rans_compress_O0_32x16_neon` and `rans_compress_O1_32x16_neon` with `vtab` and `nbits` (rans_enc.rs has the encoders around them) |
 | `cram/arith.rs` | htscodecs c_range_coder.h (decoding), c_simple_model.h, arith_dynamic.c `arith_uncompress_to` (order 0/1, RLE, PACK, CAT, STRIPE, bzip2 EXT) |
 | `cram/fqzcomp.rs` | htscodecs fqzcomp_qual.c `fqz_decompress` (`fqz_read_parameters`, `read_array`, `fqz_update_ctx`, `decompress_new_read`) |
 | `cram/tok3.rs` | htscodecs tokenise_name3.c `tok3_decode_names`, `decode_name` |
@@ -554,6 +555,17 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   10M-read CRAM decode at 1.33 GB/s against 0.81 with the scalar code.
 - Single-thread work besides: the name tokeniser no longer allocates per name, MD5 has its 64 steps written out,
   `cram_to_bam` writes in place.
+- The rANS Nx16 encoder's 32-state loops have NEON too (rans_enc_neon.rs), one loop for orders 0 and 1, which differ
+  only in where a symbol's table entry is. The states' product with the reciprocal is taken from the upper halves of the
+  64-bit products, since its shift is never below 32; the C shifts all 64 bits. Tests check it against the scalar steps,
+  for streams of 0 to 200,000 bytes and for every frequency at both table sizes. 32 states are for blocks of 50,000
+  bytes or more in CRAM 3.1: of a 1.28M-read BAM written with default options, 77% of the bytes this coder gets and 62%
+  of its time (order 0: 53%, order 1: 9%); the rest goes to its 4-state coders, and CRAM 3.0's rANS 4x8 has 4 states as
+  well (htscodecs has no NEON for those). With the counting and the tables order 0 takes 0.67 to 0.74 ns a byte against
+  1.02 to 1.11 with the scalar steps, order 1 1.05 to 1.26 against 1.35 to 1.52 (made-up qualities, 40 and 4 values, in
+  blocks of 500,000). In billions of cycles (Apple M4 Pro, medians of 5; the same files and memory) `view -C` of those
+  reads takes 8.73 against 9.21, samtools 9.28, and `sort -O cram -@4` 10.02 against 10.47, samtools 11.41. CRAM 3.0
+  gains nothing.
 - CRAM 3.0's rANS 4x8 (rANS_static.c) is decoded with the C's layout and steps: per context a byte per slot and a
   (start, freq) per symbol (the port had a 6-byte slot per entry, 24 KB a context against 4 KB, behind a
   map-then-Vec lookup and a byte loop for the renormalisation), the tables kept per thread with the rows the last
