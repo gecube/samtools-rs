@@ -4,6 +4,7 @@
 use std::io;
 
 use crate::bam::{Header, Record};
+use crate::index::PushErr;
 use crate::out::{BgzfOut, TextOut, open_out};
 
 pub enum AlnOut {
@@ -105,7 +106,7 @@ pub fn save_index(msg: &str, fn_out: &str, idx: &(String, i32), nthreads: usize)
     // Threads only for BAM: the threaded BGZF SAM reader's offsets are not the ones htslib's writer indexes. An
     // unthreaded BGZF SAM writer pushes some offsets differently from a reader (cmds::sam_end_offsets).
     let bam = matches!(crate::hts::detect_path(file), Ok((crate::hts::Format::Bam, _)));
-    if crate::cmds::build_index_as(file, &idx.0, idx.1, if bam { nthreads } else { 0 }, !bam && nthreads == 0) != 0 {
+    if crate::cmds::build_index_as(file, &idx.0, idx.1, if bam { nthreads } else { 0 }, !bam && nthreads == 0).is_err() {
         eprintln!("samtools {msg}");
         return Err(());
     }
@@ -184,40 +185,34 @@ impl IdxCheck {
 
     /// Err(true) for a range error (checked at once even when threaded).
     fn check(&mut self, tid: i32, mut beg: i64, mut end: i64) -> Result<(), bool> {
+        let fmt = if self.csi { "csi" } else { "bai" };
+        let refuse = |e: PushErr, range: bool| {
+            e.log(fmt);
+            Err(range)
+        };
         if tid < 0 {
             beg = -1;
             end = 0;
         }
         if tid >= 0 && (beg > self.maxpos || end > self.maxpos) {
-            if self.csi {
-                hts_err!(
-                    "[E::hts_idx_check_range] Region {beg}..{end} cannot be stored in a csi index with these parameters. Please use a larger min_shift or depth"
-                );
-            } else {
-                hts_err!("[E::hts_idx_check_range] Region {beg}..{end} cannot be stored in a bai index. Try using a csi index");
-            }
-            return Err(true);
+            return refuse(PushErr::Range(beg, end), true);
         }
         if tid >= 0 && tid as usize >= self.seen.len() {
             self.seen.resize(tid as usize + 1, false);
         }
         if self.last_tid != tid || (self.last_tid >= 0 && tid < 0) {
             if tid >= 0 && self.n_no_coor != 0 {
-                hts_err!("[E::hts_idx_push] NO_COOR reads not in a single block at the end {} {}", tid, self.last_tid);
-                return Err(false);
+                return refuse(PushErr::NoCoorNotAtEnd(tid, self.last_tid), false);
             }
             if tid >= 0 && self.seen[tid as usize] {
-                hts_err!("[E::hts_idx_push] Chromosome blocks not continuous");
-                return Err(false);
+                return refuse(PushErr::NotContinuous, false);
             }
             self.last_tid = tid;
         } else if tid >= 0 && self.last_coor > beg {
-            hts_err!("[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}", tid + 1, self.last_coor + 1, beg + 1);
-            return Err(false);
+            return refuse(PushErr::Unsorted(tid, self.last_coor, beg), false);
         }
         if end < beg {
-            hts_err!("[E::hts_idx_push] Invalid record on sequence #{}: end {} < begin {}", tid + 1, end, beg + 1);
-            return Err(false);
+            return refuse(PushErr::BadEnd(tid, end, beg), false);
         }
         if tid >= 0 {
             self.seen[tid as usize] = true;

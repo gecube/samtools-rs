@@ -3,18 +3,40 @@
 
 #[inline]
 pub fn put_u64(out: &mut Vec<u8>, mut v: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
+    if v < 10 {
+        out.push(b'0' + v as u8);
+        return;
     }
-    out.extend_from_slice(&buf[i..]);
+    // Two digits at a time, as kputuw and kputll, into the place they end up in.
+    let l = v.ilog10() as usize + 1;
+    out.reserve(l);
+    let start = out.len();
+    // SAFETY: l bytes were reserved and all are written: pairs from the end, then the one digit left over.
+    unsafe {
+        let p = out.as_mut_ptr().add(start);
+        let mut j = l;
+        while j >= 2 {
+            j -= 2;
+            p.add(j).cast::<[u8; 2]>().write_unaligned(DIG2[(v % 100) as usize]);
+            v /= 100;
+        }
+        if j == 1 {
+            *p = b'0' + v as u8;
+        }
+        out.set_len(start + l);
+    }
 }
+
+/// kputuw_dig2r
+static DIG2: [[u8; 2]; 100] = {
+    let mut t = [[0u8; 2]; 100];
+    let mut i = 0;
+    while i < 100 {
+        t[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        i += 1;
+    }
+    t
+};
 
 #[inline]
 pub fn put_i64(out: &mut Vec<u8>, v: i64) {
@@ -172,4 +194,38 @@ pub fn c_strtod(s: &[u8]) -> (f64, usize) {
     let v = unsafe { libc_strtod(buf.as_ptr() as *const std::ffi::c_char, &mut end) };
     let used = (end as usize).wrapping_sub(buf.as_ptr() as usize);
     (v, used.min(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integers_as_printf_lld() {
+        let mut v: Vec<u64> = (0..=1100).collect();
+        for e in 0..64 {
+            v.extend([(1 << e) - 1, 1 << e, (1 << e) + 1]);
+        }
+        for e in 0..20 {
+            let p = 10u64.pow(e);
+            v.extend([p - 1, p, p + 1, p.saturating_mul(9), p.saturating_mul(10) - 1]);
+        }
+        v.push(u64::MAX);
+        for v in v {
+            let mut out = b"kept".to_vec();
+            put_u64(&mut out, v);
+            assert_eq!(out, format!("kept{v}").as_bytes());
+            for v in [v as i64, (v as i64).wrapping_neg()] {
+                let mut out = Vec::new();
+                put_i64(&mut out, v);
+                // SAFETY: a long long and its "%lld", of at most 20 characters and a NUL.
+                let c = unsafe {
+                    let mut b = [0u8; 24];
+                    let n = snprintf(b.as_mut_ptr(), b.len(), c"%lld".as_ptr().cast(), v);
+                    b[..n as usize].to_vec()
+                };
+                assert_eq!(out, c);
+            }
+        }
+    }
 }

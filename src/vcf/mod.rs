@@ -25,5 +25,6 @@ pub mod plp;
 pub mod rec;
 pub mod regidx;
 pub mod regions;
+pub mod sort;
 pub mod text;
 pub mod usage;

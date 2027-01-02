@@ -351,6 +351,8 @@ impl Sink {
             c.multi_seq,
         );
         let hdr_size = buf.len() as u64;
+        // c.length: the blocks' sizes (layout)
+        buf.reserve_exact(c.length.max(0) as usize);
         c.comp_hdr_block.as_ref().unwrap().write_to(&mut buf);
         let mut lines = Vec::new();
         for s in c.slices.iter().take(c.curr_slice as usize) {
