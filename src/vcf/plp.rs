@@ -5,25 +5,36 @@
 use crate::bam::{BAM_FMUNMAP, BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FUNMAP, Record, cigar_type};
 use std::collections::HashMap;
 
-const NIL: usize = usize::MAX;
-
 #[derive(Clone, Copy, Default)]
-pub struct CState {
-    pub k: i32,
-    pub x: i64,
-    pub y: i64,
-    pub end: i64,
+struct CState {
+    k: i32,
+    x: i64,
+    y: i64,
+    end: i64,
+    /// Up to this position the read is inside the M/=/X operation k: no indel follows the base, and resolve_cigar2
+    /// would only step qpos (see `next`). Not in htslib.
+    plain_to: i64,
 }
 
-/// lbnode_t, with the client data (bcftools' plp_cd_t.i: sample<<3 | flags) inline.
+/// lbnode_t, with the client data (bcftools' plp_cd_t.i: sample<<3 | flags) inline. Its links and its CIGAR state are
+/// in `Live`.
 #[derive(Default)]
 pub struct Node {
     pub b: Record,
     pub beg: i64,
     pub end: i64,
-    pub s: CState,
     pub cd: i64,
-    next: usize,
+}
+
+/// What `next` needs of a read in the buffer at every position. The C walks a list of its nodes; here the reads lie
+/// side by side in the list's order, and the records are not touched until one is used.
+#[derive(Clone, Copy)]
+struct Live {
+    node: usize,
+    tid: i32,
+    beg: i64,
+    end: i64,
+    s: CState,
 }
 
 /// bam_pileup1_t
@@ -67,18 +78,19 @@ impl Slab {
         if let Some(i) = self.free.pop() {
             return i;
         }
-        self.nodes.push(Node { next: NIL, ..Default::default() });
+        self.nodes.push(Node::default());
         self.nodes.len() - 1
     }
     fn release(&mut self, i: usize) {
-        self.nodes[i].next = NIL;
         self.free.push(i);
     }
 }
 
 /// bam_plp_s
 pub struct Plp {
-    head: usize,
+    /// The reads from iter->head up to the tail.
+    live: Vec<Live>,
+    /// iter->tail: the node the next read is put into.
     tail: usize,
     tid: i32,
     max_tid: i32,
@@ -225,6 +237,8 @@ fn resolve_cigar2(p: &mut Pileup1, pos: i64, s: &mut CState, b: &Record) -> bool
         }
         p.is_head = pos == b.pos;
         p.is_tail = pos == s.end;
+        // the operation's last base is where an indel is looked for
+        s.plain_to = if MEX & (1 << op) != 0 { s.x + l - 2 } else { i64::MIN };
     }
     p.cigar_ind = s.k;
     let mut ret = true;
@@ -469,7 +483,7 @@ impl Plp {
     fn new(slab: &mut Slab) -> Plp {
         let t = slab.alloc();
         Plp {
-            head: t,
+            live: Vec::new(),
             tail: t,
             tid: 0,
             max_tid: -1,
@@ -537,71 +551,73 @@ impl Plp {
             return false;
         }
         out.2 = 0;
-        if self.is_eof && self.head == self.tail {
+        if self.is_eof && self.live.is_empty() {
             return false;
         }
         while self.is_eof || self.max_tid > self.tid || (self.max_tid == self.tid && self.max_pos > self.pos) {
+            let (tid, pos) = (self.tid, self.pos);
             let mut n_plp = 0usize;
-            let mut prev = NIL;
-            let mut p = self.head;
-            while p != self.tail {
-                let (ptid, pend, pbeg) = {
-                    let n = &slab.nodes[p];
-                    (n.b.tid, n.end, n.beg)
-                };
-                let next = slab.nodes[p].next;
-                if ptid < self.tid || (ptid == self.tid && pend <= self.pos) {
+            // the reads before `kept` stay, those from there to `i` are gone
+            let mut kept = 0;
+            for i in 0..self.live.len() {
+                let a = &mut self.live[i];
+                if a.tid < tid || (a.tid == tid && a.end <= pos) {
+                    let node = a.node;
                     if self.overlaps.is_some() {
-                        let b = std::mem::take(&mut slab.nodes[p].b);
-                        self.overlap_remove(Some(&b));
-                        slab.nodes[p].b = b;
+                        self.overlap_remove(Some(&slab.nodes[node].b));
                     }
-                    destruct(p);
-                    if prev == NIL {
-                        self.head = next;
-                    } else {
-                        slab.nodes[prev].next = next;
-                    }
-                    slab.release(p);
+                    destruct(node);
+                    slab.release(node);
                     self.cnt -= 1;
-                    p = next;
-                } else {
-                    if ptid == self.tid && pbeg <= self.pos {
-                        if n_plp == self.plp.len() {
-                            self.plp.push(Pileup1::default());
-                        }
-                        let pos = self.pos;
-                        let node = &mut slab.nodes[p];
-                        let e = &mut self.plp[n_plp];
-                        e.node = p;
-                        let mut s = node.s;
-                        let ok = resolve_cigar2(e, pos, &mut s, &node.b);
-                        node.s = s;
-                        if ok {
-                            n_plp += 1;
-                        } else {
-                            eprintln!("[E::bam_plp_next] Excessive element size in CIGAR");
-                            self.error = 1;
-                            out.2 = -1;
-                            return false;
-                        }
-                    }
-                    prev = p;
-                    p = next;
+                    continue;
                 }
+                if a.tid == tid && a.beg <= pos {
+                    if n_plp == self.plp.len() {
+                        self.plp.push(Pileup1::default());
+                    }
+                    let e = &mut self.plp[n_plp];
+                    e.node = a.node;
+                    if pos <= a.s.plain_to {
+                        // most bases: what resolve_cigar2 gives in an M/=/X operation before its last base, for a read
+                        // it has been called for at an earlier position
+                        e.qpos = (a.s.y + (pos - a.s.x)) as i32;
+                        e.indel = 0;
+                        e.is_del = false;
+                        e.is_head = false;
+                        e.is_tail = false;
+                        e.is_refskip = false;
+                        e.cigar_ind = a.s.k;
+                    } else if !resolve_cigar2(e, pos, &mut a.s, &slab.nodes[a.node].b) {
+                        eprintln!("[E::bam_plp_next] Excessive element size in CIGAR");
+                        self.live.drain(kept..i);
+                        self.error = 1;
+                        out.2 = -1;
+                        return false;
+                    }
+                    n_plp += 1;
+                }
+                if kept != i {
+                    self.live[kept] = self.live[i];
+                }
+                kept += 1;
             }
-            *out = (self.tid, self.pos, n_plp as i32);
-            if self.head != self.tail && self.tid > slab.nodes[self.head].b.tid {
+            self.live.truncate(kept);
+            *out = (tid, pos, n_plp as i32);
+            if self.live.first().is_some_and(|a| tid > a.tid) {
                 eprintln!("[E::bam_plp_next] Unsorted input. Pileup aborts");
                 self.error = 1;
                 out.2 = -1;
                 return false;
             }
-            let (htid, hbeg) = (slab.nodes[self.head].b.tid, slab.nodes[self.head].beg);
-            if self.tid < htid {
+            // with no read left the C looks at the tail, which has what was last in that node
+            let (htid, hbeg) = match self.live.first() {
+                Some(a) => (a.tid, a.beg),
+                None => (slab.nodes[self.tail].b.tid, slab.nodes[self.tail].beg),
+            };
+            if tid < htid {
                 self.tid = htid;
                 self.pos = hbeg;
-            } else if self.pos < hbeg {
+            } else if pos < hbeg {
                 self.pos = hbeg;
             } else {
                 self.pos += 1;
@@ -609,7 +625,7 @@ impl Plp {
             if n_plp > 0 {
                 return true;
             }
-            if self.is_eof && self.head == self.tail {
+            if self.is_eof && self.live.is_empty() {
                 break;
             }
         }
@@ -639,7 +655,6 @@ impl Plp {
             node.b.clone_from(b);
             node.beg = b.pos;
             node.end = b.pos + b.cigar2rlen();
-            node.s = CState { k: -1, x: 0, y: 0, end: node.end - 1 };
         }
         if b.tid < self.max_tid {
             eprintln!("[E::bam_plp_push] The input is not sorted (chromosomes out of order)");
@@ -663,7 +678,9 @@ impl Plp {
                 self.error = 1;
                 return -1;
             }
-            slab.nodes[t].next = next;
+            let Node { beg, end, .. } = slab.nodes[t];
+            let s = CState { k: -1, x: 0, y: 0, end: end - 1, plain_to: i64::MIN };
+            self.live.push(Live { node: t, tid: b.tid, beg, end, s });
             self.tail = next;
         }
         0
@@ -721,10 +738,8 @@ impl Plp {
         self.tid = 0;
         self.pos = 0;
         self.is_eof = false;
-        while self.head != self.tail {
-            let p = self.head;
-            self.head = slab.nodes[p].next;
-            slab.release(p);
+        for a in self.live.drain(..) {
+            slab.release(a.node);
             self.cnt -= 1;
         }
     }
@@ -839,5 +854,72 @@ impl Mplp {
             self.n_plp[i] = 0;
             self.has_plp[i] = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Reads(Vec<Record>);
+
+    impl Feeder for Reads {
+        fn read(&mut self, _: usize, b: &mut Record) -> i32 {
+            let Some(r) = self.0.pop() else { return -1 };
+            b.clone_from(&r);
+            0
+        }
+        fn construct(&mut self, _: usize, b: &Record) -> i64 {
+            b.pos
+        }
+    }
+
+    fn read(pos: i64, cigar: &[u32]) -> Record {
+        let mut b = Record { tid: 0, pos, mtid: -1, mpos: -1, l_qname: 4, n_cigar: cigar.len() as u32, ..Default::default() };
+        b.data.extend_from_slice(b"r\0\0\0");
+        cigar.iter().for_each(|c| b.data.extend_from_slice(&c.to_le_bytes()));
+        b
+    }
+
+    /// Every entry of every column, in the input's order, is what resolve_cigar2 gives for the read at each position
+    /// in turn, over reads with all the operations, of lengths 1 to 4, that start and end inside each other.
+    #[test]
+    fn columns_are_resolve_cigar2s() {
+        let mut x = 1u32;
+        let mut rnd = |n: u32| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 16) % n
+        };
+        let mut reads = Vec::new();
+        for i in 0..2000 {
+            let mut cigar = vec![rnd(3) << 4 | 4, (1 + rnd(4)) << 4];
+            (0..rnd(8)).for_each(|_| cigar.push((1 + rnd(4)) << 4 | [0, 1, 2, 3, 6, 7, 8][rnd(7) as usize]));
+            cigar.push((1 + rnd(4)) << 4 | 7);
+            reads.push(read(i / 3, &cigar[rnd(2) as usize..]));
+        }
+        let mut want: Vec<Vec<Pileup1>> = Vec::new();
+        for (i, b) in reads.iter().enumerate() {
+            let end = b.pos + b.cigar2rlen();
+            let mut s = CState { k: -1, x: 0, y: 0, end: end - 1, plain_to: 0 };
+            for pos in b.pos..end {
+                let mut e = Pileup1 { node: i, ..Default::default() };
+                assert!(resolve_cigar2(&mut e, pos, &mut s, b));
+                want.resize(want.len().max(pos as usize + 1), Vec::new());
+                want[pos as usize].push(e);
+            }
+        }
+        let show = |e: &Pileup1, b: &Record| {
+            (b.pos, b.data.clone(), e.qpos, e.indel, e.is_del, e.is_head, e.is_tail, e.is_refskip, e.cigar_ind)
+        };
+        let mut feed = Reads(reads.iter().rev().cloned().collect());
+        let mut m = Mplp::new(1);
+        let (mut tid, mut pos, mut n) = (0, 0, [0]);
+        for (at, want) in want.iter().enumerate().filter(|(_, w)| !w.is_empty()) {
+            assert_eq!(m.auto(&mut feed, &mut tid, &mut pos, &mut n), 1);
+            assert_eq!((tid, pos), (0, at as i64));
+            let got: Vec<_> = m.column(0, n[0] as usize).iter().map(|e| show(e, &m.slab.nodes[e.node].b)).collect();
+            assert_eq!(got, want.iter().map(|e| show(e, &reads[e.node])).collect::<Vec<_>>(), "position {at}");
+        }
+        assert_eq!(m.auto(&mut feed, &mut tid, &mut pos, &mut n), 0);
     }
 }

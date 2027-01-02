@@ -300,6 +300,26 @@ impl Rd {
         }
     }
 
+    /// HTS_OPT_FILTER: reads pass over the records `expr` is not true for (None: no filter).
+    pub fn set_filter(&mut self, expr: Option<&[u8]>) {
+        let f = expr.map(crate::expr::InFilter::new);
+        match self {
+            Rd::Bam(r) => r.filter = f,
+            Rd::Cram(c) => c.filter = f,
+            Rd::Sam(s) => s.filter = f,
+        }
+    }
+
+    /// The errno the filter's tag lookups have left (0: none, or no filter).
+    fn filter_errno(&self) -> i32 {
+        let f = match self {
+            Rd::Bam(r) => &r.filter,
+            Rd::Cram(c) => &c.filter,
+            Rd::Sam(s) => &s.filter,
+        };
+        f.as_ref().map_or(0, |f| f.errno())
+    }
+
     /// bgzf_seek for an index query (BAM, or BGZF-compressed SAM).
     pub fn seek(&mut self, off: u64) -> std::io::Result<()> {
         match self {
@@ -373,9 +393,29 @@ pub fn open_bam_or_cram_fai(
     Ok((Rd::Bam(rd), h))
 }
 
-/// sam_read1 for BAM: bam_read1 plus the tid/mtid range check.
+/// sam_read1 for BAM: bam_read1 plus the tid/mtid range check, and the input's filter when it has one.
 #[inline]
 pub fn sam_read1(r: &mut Bgzf, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
+    let ok = sam_read1_bam(r, h, b)?;
+    if ok && r.filter.is_some() { filtered(r, h, b) } else { Ok(ok) }
+}
+
+/// sam_read1's loop once `b` is read and there is a filter: records are read until one passes.
+#[cold]
+fn filtered(r: &mut Bgzf, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
+    while let Some(f) = r.filter.as_mut() {
+        if f.passes(|| h.copy(), b)? {
+            break;
+        }
+        if !sam_read1_bam(r, h, b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[inline]
+fn sam_read1_bam(r: &mut Bgzf, h: &Header, b: &mut Record) -> Result<bool, ReadErr> {
     let ok = b.read(r)?;
     if ok && (b.tid >= h.n_targets() || b.tid < -1 || b.mtid >= h.n_targets() || b.mtid < -1) {
         return Err(ReadErr::Range);
@@ -480,6 +520,8 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
         multi_region: false,
     };
     let mut reference: Option<String> = None;
+    // --input-fmt-option filter=: applied as records are read, before view's own -e
+    let mut in_filter: Option<Vec<u8>> = None;
     // --input-fmt-option required_fields=: the fields a CRAM input is decoded for
     let mut required_fields: Option<u32> = None;
     let mut fn_fai: Option<String> = None;
@@ -635,7 +677,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                 reference = Some(String::from_utf8_lossy(&a).into_owned());
                 ga_reference = reference.clone();
             }
-            1001 => match crate::alnout::input_fmt_option_rf("view", &a, &mut reference, Some(&mut required_fields)) {
+            1001 => match crate::alnout::input_fmt_option_rf("view", &a, &mut reference, &mut in_filter, Some(&mut required_fields)) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => return usage_err(),
                 Err(crate::alnout::InOptErr::Unsupported) => return 1,
@@ -773,6 +815,7 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    rd.set_filter(in_filter.as_deref());
     // hts_opt_apply as the file opens; -c sets its own fields later (count_rf)
     if let (Some(rf), Rd::Cram(c)) = (required_fields, &mut rd) {
         c.set_required_fields(rf);
@@ -947,8 +990,10 @@ pub fn main(args: &[Vec<u8>]) -> i32 {
                     Ok(false) => break,
                     Err(e) => {
                         // print_error_errno: sam_read1_bam's ERANGE for a tid/mtid past the targets, in the platform's
-                        // words ("Result too large" on macOS, "Numerical result out of range" with glibc).
-                        let why = if matches!(e, ReadErr::Range) { format!(": {}", crate::hts::strerror_text(34)) } else { String::new() };
+                        // words ("Result too large" on macOS, "Numerical result out of range" with glibc), or what the
+                        // input filter's tag lookups left.
+                        let errno = if matches!(e, ReadErr::Range) { 34 } else { rd.filter_errno() };
+                        let why = if errno != 0 { format!(": {}", crate::hts::strerror_text(errno)) } else { String::new() };
                         eprintln!("samtools view: error reading file \"{fn_in}\"{why}");
                         ret = 1;
                         break;
@@ -1261,6 +1306,8 @@ fn multi_region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, idx: &Index,
     chunks.sort_by_key(|c| c.0);
     let find = |tid: i32| rl.iter().find(|r| r.0 == tid).map(|r| &r.1[..]);
     let mut cur: Option<u64> = None;
+    // iter->curr_tid: 0, then the last reference of the list a record was read from
+    let mut curr_tid = 0;
     let mut eof = false;
     'chunks: for &(u, v) in &chunks {
         if cur.is_some_and(|c| c >= v) {
@@ -1268,7 +1315,7 @@ fn multi_region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, idx: &Index,
         }
         if cur.is_none_or(|c| c < u) {
             if rd.seek(u).is_err() {
-                fail(b.tid);
+                fail(curr_tid);
                 return 1;
             }
             cur = Some(u);
@@ -1278,6 +1325,7 @@ fn multi_region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, idx: &Index,
                 Ok(true) => {
                     cur = Some(rd.tell());
                     let Some(iv) = find(b.tid) else { continue };
+                    curr_tid = b.tid;
                     if overlaps(iv, b) && let Err(r) = emit(s, h, b) {
                         return r;
                     }
@@ -1287,7 +1335,7 @@ fn multi_region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, idx: &Index,
                     break 'chunks;
                 }
                 Err(_) => {
-                    fail(b.tid);
+                    fail(curr_tid);
                     return 1;
                 }
             }
@@ -1295,7 +1343,7 @@ fn multi_region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, idx: &Index,
     }
     if let (Some(off), false) = (nocoor, eof) {
         if rd.seek(off).is_err() {
-            fail(b.tid);
+            fail(curr_tid);
             return 1;
         }
         return read_rest(s, h, rd, b, &mut emit, true);
@@ -1314,17 +1362,18 @@ fn multi_region_cram(s: &mut Settings, h: &mut Header, c: &mut crate::cram::Cram
             Err(Stop::Other) => Err(0),
         }
     };
-    let mut read_range = |s: &mut Settings, h: &mut Header, c: &mut crate::cram::CramReader, b: &mut Record, iv: Option<&[(i64, i64)]>| -> Result<(), i32> {
+    let mut read_range = |s: &mut Settings, h: &mut Header, c: &mut crate::cram::CramReader, b: &mut Record, iv: Option<&[(i64, i64)]>, mut curr_tid: Option<i32>| -> Result<(), i32> {
         loop {
             match c.read(b) {
                 Ok(true) => {
+                    curr_tid = None;
                     if iv.is_none_or(|iv| overlaps(iv, b)) {
                         emit(s, h, b)?;
                     }
                 }
                 Ok(false) => return Ok(()),
                 Err(_) => {
-                    eprintln!("samtools view: retrieval of region #{} failed", b.tid);
+                    eprintln!("samtools view: retrieval of region #{} failed", curr_tid.unwrap_or(b.tid));
                     return Err(1);
                 }
             }
@@ -1349,7 +1398,9 @@ fn multi_region_cram(s: &mut Settings, h: &mut Header, c: &mut crate::cram::Cram
             Ok(true) => {}
             Ok(false) | Err(()) => continue,
         }
-        if let Err(r) = read_range(s, h, c, b, iv) {
+        // iter->curr_tid is 0 in the list's first region until a record has been read from it
+        let curr_tid = (iv.is_some() && rl.first().is_some_and(|r| r.0 == tid)).then_some(0);
+        if let Err(r) = read_range(s, h, c, b, iv, curr_tid) {
             return r;
         }
     }
@@ -1386,6 +1437,8 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, it: Iter, b: &mut 
         Iter::Chunks { tid, beg, end, off } => {
             let mut i: isize = -1;
             let mut curr_off: u64 = 0;
+            // iter->curr_tid: 0 until a record of the region has been returned
+            let mut curr_tid = 0;
             loop {
                 if curr_off == 0 || curr_off >= off[i as usize].1 {
                     if i == off.len() as isize - 1 {
@@ -1393,7 +1446,7 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, it: Iter, b: &mut 
                     }
                     if i < 0 || off[i as usize].1 != off[(i + 1) as usize].0 {
                         if rd.seek(off[(i + 1) as usize].0).is_err() {
-                            fail(tid);
+                            fail(curr_tid);
                             return Err(());
                         }
                     }
@@ -1408,6 +1461,7 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, it: Iter, b: &mut 
                         }
                         let rend = b.endpos();
                         if rend > beg && end > rbeg {
+                            curr_tid = tid;
                             match process_one(s, h, b, out) {
                                 Ok(()) => {}
                                 Err(Stop::Write) => return Err(()),
@@ -1417,7 +1471,7 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, it: Iter, b: &mut 
                     }
                     Ok(false) => return Ok(()),
                     Err(_) => {
-                        fail(tid);
+                        fail(curr_tid);
                         return Err(());
                     }
                 }
@@ -1428,6 +1482,96 @@ fn region_view(s: &mut Settings, h: &mut Header, rd: &mut Rd, it: Iter, b: &mut 
 
 #[cfg(test)]
 mod tests {
+    /// An input's filter: the reads it is true for come back from every kind of input, and one it cannot be evaluated
+    /// for is an error after the reads before it, not the end of the data.
+    #[test]
+    fn input_filter_passes_over_reads() {
+        use crate::bam::{ReadErr, Record};
+        let d = std::env::temp_dir().join(format!("samtools-rs-rdfilter-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+        let mut t = String::from("@HD\tVN:1.6\n@SQ\tSN:c\tLN:100\n@RG\tID:g\tLB:lib\n@RG\tID:h\tLB:x\n");
+        for (i, mq, rg) in [(1, 60, "g"), (2, 5, "h"), (3, 30, "h"), (4, 0, "g"), (5, 9, "g")] {
+            let xx = if i == 3 { "i:7" } else { "Z:ab" };
+            t += &format!("r{i}\t0\tc\t{i}\t{mq}\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:{rg}\tXX:{xx}\n");
+        }
+        std::fs::write(p("i.sam"), t).unwrap();
+        for (o, f) in [("i.bam", "-b"), ("i.cram", "-C")] {
+            let a = ["view", "--no-PG", f, "--output-fmt-option", if f == "-C" { "no_ref=1" } else { "level=1" }, "-o", &p(o), &p("i.sam")];
+            assert_eq!(super::main(&a.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>()), 0);
+        }
+        for f in ["i.sam", "i.bam", "i.cram"] {
+            for (expr, want, end) in [
+                (None, "r1 r2 r3 r4 r5", Ok(false)),
+                (Some("mapq>8"), "r1 r3 r5", Ok(false)),
+                (Some("library==\"x\""), "r2 r3", Ok(false)),
+                (Some("0"), "", Ok(false)),
+                (Some("1"), "r1 r2 r3 r4 r5", Ok(false)),
+                // length() of a number, in r3
+                (Some("length([XX])==2"), "r1 r2", Err(ReadErr::Filter)),
+                (Some("([YY]||1)&&length([XX])==2"), "r1 r2", Err(ReadErr::Filter)),
+                (Some(""), "", Err(ReadErr::Filter)),
+            ] {
+                let (mut rd, h) = super::open_bam_or_cram(&p(f), 0, None).unwrap();
+                rd.set_filter(expr.map(str::as_bytes));
+                let (mut b, mut got) = (Record::default(), Vec::new());
+                let r = loop {
+                    match rd.read(&h, &mut b) {
+                        Ok(true) => got.push(String::from_utf8(b.qname().to_vec()).unwrap()),
+                        r => break r,
+                    }
+                };
+                assert_eq!((got.join(" ").as_str(), r), (want, end), "{f} {expr:?}");
+                // view's "error reading file" ends in the ENOENT of a tag that was not there, and in nothing without one
+                let missed = expr.is_some_and(|e| e.contains("YY"));
+                assert_eq!(rd.filter_errno(), if missed { 2 } else { 0 }, "{f} {expr:?}");
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// htslib's iterator over a region with a filter on the input, when the region's reads lie in two chunks of the
+    /// file and the filter passes over all from the end of the first into the second: the first read found is
+    /// returned, then the iterator goes to the second chunk's start and returns it again. samtools 1.25 writes it
+    /// twice (2996 reads here, 2995 with `-q 30` or with -M), and so does the port.
+    #[test]
+    fn region_with_a_filter_as_htslib() {
+        let d = std::env::temp_dir().join(format!("samtools-rs-itfilter-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+        let mut x = 88172645463325252u64;
+        let mut rec = |n: String, pos: u32, cig: &str, mq: u32| {
+            let (mut s, mut q) = (String::new(), String::new());
+            for _ in 0..100 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s.push(b"ACGT"[(x % 4) as usize] as char);
+                q.push((35 + (x >> 20) % 36) as u8 as char);
+            }
+            format!("{n}\t0\tc\t{pos}\t{mq}\t{cig}\t*\t0\t0\t{s}\t{q}\n")
+        };
+        let mut t = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:1000000\n");
+        t += &rec("long".into(), 10000, "50M15000N50M", 5);
+        t.extend((0..3000).map(|i| rec(format!("gap{i}"), 12000 + i, "100M", 5)));
+        t.extend((0..3000).map(|i| rec(format!("in{i}"), 20000 + i, "100M", if i < 5 { 5 } else { 60 })));
+        std::fs::write(p("i.sam"), t).unwrap();
+        let run = |a: &[&str]| {
+            let a: Vec<Vec<u8>> = [&["view", "--no-PG", "-o", &p("o.sam")], a].concat().iter().map(|s| s.as_bytes().to_vec()).collect();
+            assert_eq!(super::main(&a), 0);
+            std::fs::read_to_string(p("o.sam")).unwrap().lines().map(|l| l.split('\t').next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let bam = p("i.bam");
+        assert_eq!(super::main(&["view", "--no-PG", "-b", "-o", &bam, &p("i.sam")].map(|s| s.as_bytes().to_vec())), 0);
+        assert_eq!(crate::cmds::index(&["index", &bam].map(|s| s.as_bytes().to_vec())), 0);
+        let (flt, reg) = (["--input-fmt-option", "filter=mapq>30"], "c:20000-30000");
+        let got = run(&[flt[0], flt[1], &bam, reg]);
+        assert_eq!((got.len(), &got[..3]), (2996, &["in5", "in5", "in6"].map(String::from)[..]));
+        assert_eq!(run(&["-q", "30", &bam, reg]).len(), 2995);
+        assert_eq!(run(&["-M", flt[0], flt[1], &bam, reg]).len(), 2995);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A -q or -m that is no number: exit status 0 as in samtools, but 1 where samtools would write the count to an
     /// output it has not opened (-c and -o before it), and that output is not made.
     #[test]

@@ -992,6 +992,19 @@ impl CramWriter {
         }
     }
 
+    /// CRAM_OPT_SHARED_REF, after the header and before the first record: the records are encoded against the sequences
+    /// `of` holds. An @SQ M5 is checked against them (validated_md5 is the sequence's), unless both came from one file.
+    pub fn share_refs(&mut self, of: &Refs) {
+        let Some(s) = Arc::get_mut(&mut self.shared) else { return };
+        if s.refs.nref() != of.nref() {
+            return;
+        }
+        if s.refs.ref_fn().is_none() || s.refs.ref_fn() != of.ref_fn() {
+            s.validated.lock().unwrap_or_else(|e| e.into_inner()).fill(false);
+        }
+        s.refs = s.refs.sharing(of);
+    }
+
     /// Writes the .crai while writing (fd->idxfp).
     pub fn enable_index(&mut self) -> Result<(), ()> {
         self.sink.as_mut().unwrap().idx = Some(GzWriter::new().ok_or(())?);

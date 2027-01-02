@@ -199,6 +199,7 @@ struct Args {
     samples_is_file: bool,
     regions: String,
     regions_is_file: bool,
+    regions_overlap: u8,
     targets: Option<String>,
     samples_map: Option<Vec<usize>>,
     nsamples: usize,
@@ -568,6 +569,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
         samples_is_file: false,
         regions: String::new(),
         regions_is_file: false,
+        regions_overlap: 1,
         targets: None,
         samples_map: None,
         nsamples: 0,
@@ -686,7 +688,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
             "S" => (a.samples_fname, a.samples_is_file) = (Some(v), true),
             "threads" => a.n_threads = crate::getopt::strtol(v.as_bytes(), 0).0 as i32,
             "no-version" => a.record_cmd_line = false,
-            "regions-overlap" => {}
+            "regions-overlap" => a.regions_overlap = super::cmd::parse_overlap(&n, &v)?,
             "W" => return Err("Error: --write-index is not supported by this port\n".into()),
             "verbosity" => super::cmd::apply_verbosity(&v)?,
             _ => return usage(),
@@ -786,6 +788,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
         None => match Source::open(&bcf_fname, &a.regions, a.regions_is_file, "", false) {
             Ok(mut s) => {
                 s.r.inflate_on(a.n_threads);
+                s.reg_overlap = a.regions_overlap;
                 Input::File(s)
             }
             Err(e) => {

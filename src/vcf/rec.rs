@@ -345,25 +345,6 @@ impl Record {
         self.shared = sh;
     }
 
-    /// A packed copy.
-    pub fn clone_packed(&self) -> Record {
-        Record {
-            rid: self.rid,
-            pos: self.pos,
-            rlen: self.rlen,
-            qual: self.qual,
-            n_allele: self.n_allele,
-            n_info: self.n_info,
-            n_fmt: self.n_fmt,
-            n_sample: self.n_sample,
-            errcode: self.errcode,
-            is_64bit: self.is_64bit,
-            shared: self.shared.clone(),
-            indiv: self.indiv.clone(),
-            ..Default::default()
-        }
-    }
-
     /// bcf1_sync: shared/indiv rebuilt from the unpacked fields.
     pub fn repack(&mut self) {
         let mut s = std::mem::take(&mut self.shared);

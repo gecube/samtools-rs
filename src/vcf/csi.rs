@@ -6,6 +6,7 @@ use super::io::{Comp, Reader};
 use super::rec::Record;
 use crate::bam::reg2bin;
 use crate::cram::find_byte;
+use crate::index::PushErr;
 use crate::khash::KHash;
 use std::collections::HashMap;
 
@@ -121,20 +122,15 @@ impl Index {
         self.bidx[tid as usize].get_or_insert_with(KHash::new)
     }
 
-    /// hts_idx_push
-    pub fn push(&mut self, tid: i32, mut beg: i64, mut end: i64, offset: u64, is_mapped: bool) -> Result<(), ()> {
+    /// hts_idx_push; the caller logs a refusal (PushErr::log) as the index's format words it.
+    pub fn push(&mut self, tid: i32, mut beg: i64, mut end: i64, offset: u64, is_mapped: bool) -> Result<(), PushErr> {
         if tid < 0 {
             beg = -1;
             end = 0;
         }
         let maxpos = self.maxpos();
         if tid >= 0 && (beg > maxpos || end > maxpos) {
-            let kind = if self.min_shift == 14 && self.n_lvls == 5 { "tbi" } else { "csi" };
-            warn(&format!(
-                "[E::hts_idx_check_range] Region {}..{} cannot be stored in a {} index. Try using a csi index",
-                beg, end, kind
-            ));
-            return Err(());
+            return Err(PushErr::Range(beg, end));
         }
         if tid >= 0 && tid as usize >= self.bidx.len() {
             self.bidx.resize_with(tid as usize + 1, || None);
@@ -148,27 +144,18 @@ impl Index {
         }
         if self.last_tid != tid || (self.last_tid >= 0 && tid < 0) {
             if tid >= 0 && self.n_no_coor != 0 {
-                warn("[E::hts_idx_push] NO_COOR reads not in a single block at the end");
-                return Err(());
+                return Err(PushErr::NoCoorNotAtEnd(tid, self.last_tid));
             }
             if tid >= 0 && self.bidx[tid as usize].is_some() {
-                warn("[E::hts_idx_push] Chromosome blocks not continuous");
-                return Err(());
+                return Err(PushErr::NotContinuous);
             }
             self.last_tid = tid;
             self.last_bin = 0xffff_ffff;
         } else if tid >= 0 && self.last_coor > beg {
-            warn(&format!(
-                "[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}",
-                tid + 1,
-                self.last_coor + 1,
-                beg + 1
-            ));
-            return Err(());
+            return Err(PushErr::Unsorted(tid, self.last_coor, beg));
         }
         if end < beg {
-            warn("[E::hts_idx_push] Invalid record on sequence");
-            return Err(());
+            return Err(PushErr::BadEnd(tid, end, beg));
         }
         if tid >= 0 {
             self.bidx_mut(tid);
@@ -492,7 +479,8 @@ pub fn build_index(path: &str, min_shift: i32, n_threads: i32) -> Result<Vec<u8>
                 Ok(true) => {}
             }
             let t = r.tell();
-            if idx.push(rec.rid, rec.pos, rec.pos + rec.rlen, t, true).is_err() {
+            if let Err(e) = idx.push(rec.rid, rec.pos, rec.pos + rec.rlen, t, true) {
+                e.log("csi");
                 return Err(-1);
             }
         }
@@ -565,7 +553,8 @@ pub fn build_index(path: &str, min_shift: i32, n_threads: i32) -> Result<Vec<u8>
         };
         last = tid;
         let t = r.tell();
-        if idx.as_mut().unwrap().push(tid, beg, end, t, true).is_err() {
+        if let Err(e) = idx.as_mut().unwrap().push(tid, beg, end, t, true) {
+            e.log(if fmt_csi { "csi" } else { "tbi" });
             return Err(-1);
         }
     }
