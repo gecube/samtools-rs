@@ -287,6 +287,25 @@ impl Header {
         self.hrecs.as_ref().unwrap().name2tid(name)
     }
 
+    /// bam_name2id for the reader of SAM text, whose header is parsed already; `last` is a guess at the answer (the
+    /// tid of the read before, when this header gave it). A guess the name proves right is what the hash holds: an SN:
+    /// name leads to its own @SQ line, also where it is another line's AN: (sam_hrecs_update_hashes).
+    #[inline]
+    pub fn parsed_name2tid(&self, name: &[u8], last: i32) -> i32 {
+        if self.names.get(last as usize).is_some_and(|n| n.as_slice() == name) {
+            return last;
+        }
+        self.find_name(name)
+    }
+
+    #[inline(never)]
+    fn find_name(&self, name: &[u8]) -> i32 {
+        match &self.hrecs {
+            Some(h) => h.name2tid(name),
+            None => self.names.iter().position(|n| n.as_slice() == name).map_or(-1, |x| x as i32),
+        }
+    }
+
     /// samtools_add_pg_line: "@PG ID:samtools[.N] PN:samtools [PP:..] VN:1.25 CL:<argv>".
     pub fn add_pg_line(&mut self, cl: Option<&[u8]>) -> Result<(), ()> {
         let h = self.hrecs_mut()?;
