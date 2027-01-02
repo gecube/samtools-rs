@@ -81,10 +81,16 @@ and the region's reads encoded again (`-f` copies those whole instead); `-p N/M`
 `-r '#:A-B'` containers by number, and `-q` counts them.
 
 Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge and reheader), SAM text or FASTQ/FASTA, CRAM
-output only from `view`, `import`, `markdup` and `sort`; BAM indexes are read as BAI or CSI, but `index` writes only
-BAI for a BAM (`--write-index` writes both). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
+output only from `view`, `import`, `markdup` and `sort`. BAM indexes are read and written as BAI or CSI (`index -c`,
+`index -m INT` since 0.2.5). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
 besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
 (`STATUS.md` in hts-conformance).
+
+`markdup` keeps every read at a position in memory until it has passed it, as samtools does: 40 million reads at one
+position take tens of GB ([samtools#2296](https://github.com/samtools/samtools/issues/2296)).
+`SAMTOOLS_RS_MARKDUP_MEM=SIZE` (bytes, or a number and K, M or G; off by default) bounds the record data held: past SIZE
+the oldest waiting reads go to a temporary file named by `-T` and come back when they are written. About 90 bytes per
+waiting read stay in memory (250 with `-t` or `-d`). The output, the statistics and the messages are the same.
 
 `markdup` and `sort` take `--rs-also-output FILE [--rs-also-output-fmt FMT] [--rs-also-output-optional]`, options of
 the port's that samtools refuses: a second output in the same run, the file the command would write with `-O FMT`

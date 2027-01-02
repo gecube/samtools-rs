@@ -2,7 +2,9 @@
 //! finding with prefetch, the sampled suffix array and its batched lookup, the k-mer interval cache, load and save.
 
 use crate::util::prefetch;
+use crate::words::{Map, Words};
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 pub const MAGIC: &[u8; 4] = b"MBW\x02";
 /// MB_SA_KNOWN (apple-speed 5f9eaa5): in Sai::x[1] of a size-1 SMEM from the batch search, x[1] ^ SA_KNOWN is the SA
@@ -24,7 +26,7 @@ pub struct Bwt {
     pub primary: u64,
     pub l2: [u64; 5],
     pub seq_len: u64,
-    pub data: Vec<u64>,
+    pub data: Words,
     pub pre_len: u32,
     pub pre: Vec<Sai>,
     pub sa_bit: u32,
@@ -35,9 +37,9 @@ pub struct Bwt {
 /// The sampled suffix array. The index builders make it as u64s (the .mbw's layout); loaded for mapping it is packed
 /// into the fewest bytes per value that hold every value as a sign-extended integer (u64::MAX, the C's ssa[0], is -1):
 /// 5 bytes for a human genome's 6.2 billion positions instead of 8, a third less than the C keeps in memory, read
-/// back to the same u64s.
+/// back to the same u64s. Mapped (--mmap) it stays the file's u64s.
 pub enum SaStore {
-    Wide(Vec<u64>),
+    Wide(Words),
     Packed(PackedSa),
 }
 
@@ -73,6 +75,11 @@ impl PackedSa {
 
     fn with_width(w: usize, n: usize) -> PackedSa {
         PackedSa { buf: vec![0u8; n * w + 8], w, n }
+    }
+
+    #[cfg(test)]
+    pub fn value(&self, i: usize) -> u64 {
+        self.get(i)
     }
 
     /// Stores v as value i (values in order); false when v does not fit the width.
@@ -143,7 +150,7 @@ impl SaStore {
     fn read(f: &mut std::fs::File, n: usize, max: u64) -> SaStore {
         let w = PackedSa::width(max);
         if w >= 8 {
-            return SaStore::Wide(read_u64s(f, n));
+            return SaStore::Wide(read_u64s(f, n).into());
         }
         let mut p = PackedSa::with_width(w, n);
         let mut chunk = vec![0u8; 1 << 20];
@@ -165,7 +172,7 @@ impl SaStore {
                     } else {
                         wide.resize(n, 0);
                     }
-                    return SaStore::Wide(wide);
+                    return SaStore::Wide(wide.into());
                 }
                 i += 1;
             }
@@ -285,7 +292,7 @@ impl Encoder {
                 bwt.l2[i + 1] = bwt.l2[i] + self.c[i];
             }
         }
-        bwt.data = self.data;
+        bwt.data = self.data.into();
         bwt
     }
 }
@@ -296,12 +303,12 @@ impl Bwt {
             primary: 0,
             l2: [0; 5],
             seq_len: 0,
-            data: Vec::new(),
+            data: Words::default(),
             pre_len: 0,
             pre: Vec::new(),
             sa_bit: u32::MAX,
             n_sa: 0,
-            sa: SaStore::Wide(Vec::new()),
+            sa: SaStore::Wide(Words::default()),
         }
     }
 
@@ -570,6 +577,24 @@ impl Bwt {
         if n < 4 || &hdr[..4] != MAGIC {
             return None;
         }
+        let mut bwt = Bwt::from_header(&hdr)?;
+        let dl = data_len(bwt.seq_len) as usize;
+        bwt.data = read_u64s(&mut f, dl).into();
+        let mut nb = [0u8; 8];
+        read_full(&mut f, &mut nb);
+        bwt.n_sa = u64::from_le_bytes(nb);
+        if bwt.sa_bit != u32::MAX && bwt.n_sa > 0 {
+            let expected = (bwt.seq_len + (1u64 << bwt.sa_bit)) >> bwt.sa_bit;
+            if bwt.n_sa != expected {
+                return None;
+            }
+            bwt.sa = SaStore::read(&mut f, bwt.n_sa as usize, bwt.seq_len);
+        }
+        Some(bwt)
+    }
+
+    /// The header's fields, in a Bwt without its arrays.
+    fn from_header(hdr: &[u8; 48]) -> Option<Bwt> {
         let mut bwt = Bwt::empty();
         bwt.sa_bit = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
         bwt.primary = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
@@ -582,17 +607,27 @@ impl Bwt {
         if bwt.l2.windows(2).any(|w| w[0] > w[1]) || bwt.primary > bwt.seq_len {
             return None;
         }
-        let dl = data_len(bwt.seq_len) as usize;
-        bwt.data = read_u64s(&mut f, dl);
-        let mut nb = [0u8; 8];
-        read_full(&mut f, &mut nb);
-        bwt.n_sa = u64::from_le_bytes(nb);
+        Some(bwt)
+    }
+
+    /// mb_bwt_load_mmap: the BWT and the sampled suffix array stay in the mapped file. None as from load, and when
+    /// the file is shorter than its header says.
+    pub fn load_mmap(path: &[u8], preload: bool) -> Option<Bwt> {
+        let m = Arc::new(Map::open(path, preload)?);
+        let hdr: &[u8; 48] = m.bytes().get(..48)?.try_into().unwrap();
+        if &hdr[..4] != MAGIC {
+            return None;
+        }
+        let mut bwt = Bwt::from_header(hdr)?;
+        let dl = usize::try_from(data_len(bwt.seq_len)).ok()?;
+        bwt.data = Words::mapped(&m, 48, dl)?;
+        let at = 48 + dl * 8;
+        bwt.n_sa = m.u64_at(at)?;
         if bwt.sa_bit != u32::MAX && bwt.n_sa > 0 {
-            let expected = (bwt.seq_len + (1u64 << bwt.sa_bit)) >> bwt.sa_bit;
-            if bwt.n_sa != expected {
+            if bwt.n_sa != (bwt.seq_len + (1u64 << bwt.sa_bit)) >> bwt.sa_bit {
                 return None;
             }
-            bwt.sa = SaStore::read(&mut f, bwt.n_sa as usize, bwt.seq_len);
+            bwt.sa = SaStore::Wide(Words::mapped(&m, at + 8, bwt.n_sa as usize)?);
         }
         Some(bwt)
     }
@@ -965,7 +1000,7 @@ mod tests {
 
     fn values(s: &SaStore, n: usize) -> Vec<u64> {
         match s {
-            SaStore::Wide(v) => v.clone(),
+            SaStore::Wide(v) => v.to_vec(),
             SaStore::Packed(p) => (0..n).map(|i| p.get(i)).collect(),
         }
     }

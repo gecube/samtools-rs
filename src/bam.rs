@@ -209,6 +209,14 @@ impl Header {
         }
     }
 
+    /// sam_hdr_tid2len: the reference's length, also one that does not fit `lens` (from the parsed header; a SAM's is).
+    pub fn tid2len(&self, tid: usize) -> i64 {
+        match self.hrecs.as_ref().and_then(|h| h.refs.get(tid)) {
+            Some(r) => r.len,
+            None => self.lens[tid] as i64,
+        }
+    }
+
     /// sam_hdr_fill_hrecs: targets first, then the text, then stub @SQ lines for targets the
     /// text lacks; target arrays follow the parsed @SQ lines when they differ.
     pub fn fill_hrecs(&mut self) -> Result<(), ()> {

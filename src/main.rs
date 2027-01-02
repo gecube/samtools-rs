@@ -54,6 +54,7 @@ mod samparse;
 mod sort;
 mod sortmem;
 mod textin;
+mod tmpfile;
 mod tpool;
 mod usage;
 mod vcf;

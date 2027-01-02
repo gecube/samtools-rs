@@ -5,7 +5,7 @@ use std::io::Write;
 
 use crate::bam::*;
 use crate::getopt::{HasArg::*, getopt_long, lo, parse_int};
-use crate::hts::{Bgzf, Compression, Format, detect_path, open_src};
+use crate::hts::{Bgzf, open_src};
 use crate::idxload::Index;
 use crate::index::{IdxBuilder, PushErr};
 use crate::out::open_out;
@@ -507,24 +507,40 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
     let mut fn_idx: Option<String> = None;
     let mut nthreads = 0usize;
     let mut multiple = false;
+    let (mut csi, mut min_shift) = (false, crate::index::MIN_SHIFT);
+    // errno as samtools index finds it when it prints it after a failure that does not set it: ENOENT from the
+    // process's start on macOS, 0 on Linux; parse_int_value (-m, -@) clears it.
+    let mut errno = if cfg!(target_os = "macos") { crate::hts::ENOENT } else { 0 };
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
         match c as u8 {
-            b'b' => {}
-            b'c' | b'm' => {
-                eprintln!("samtools index: CSI output is not supported by this port");
-                return 1;
+            b'b' => csi = false,
+            b'c' => csi = true,
+            b'm' => {
+                csi = true;
+                errno = 0;
+                match parse_int(&a).and_then(|v| i32::try_from(v).ok()) {
+                    Some(v) => min_shift = v,
+                    None => {
+                        eprintln!("samtools index: invalid min_shift");
+                        usage();
+                        return 1;
+                    }
+                }
             }
             b'M' => multiple = true,
             b'o' => fn_idx = Some(arg_str(&a)),
-            b'@' => match parse_int(&a).filter(|v| i32::try_from(*v).is_ok()) {
-                Some(v) => nthreads = v.max(0) as usize,
-                None => {
-                    eprintln!("samtools index: invalid thread count");
-                    usage();
-                    return 1;
+            b'@' => {
+                errno = 0;
+                match threads_arg(&a) {
+                    Some(v) => nthreads = v,
+                    None => {
+                        eprintln!("samtools index: invalid thread count");
+                        usage();
+                        return 1;
+                    }
                 }
-            },
+            }
             _ => {
                 usage();
                 return 1;
@@ -536,17 +552,12 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
         return crate::usage::print(crate::usage::INDEX, true, 0);
     }
     if files.len() == 2 && fn_idx.is_none() {
-        let f2 = &files[1];
-        let nonexistent_or_index = match std::fs::File::open(f2) {
-            Err(_) => true,
-            Ok(mut f) => {
-                use std::io::Read;
-                let mut m = [0u8; 4];
-                let n = f.read(&mut m).unwrap_or(0);
-                n == 4 && (&m == b"BAI\x01" || &m == b"CSI\x01" || &m == b"TBI\x01" || m == [0x1f, 0x8b, 0x08, 0x04])
-            }
-        };
-        if nonexistent_or_index {
+        // nonexistent_or_index: the older "in.bam out.index"
+        let index = crate::textin::is_index_file(&files[1]).unwrap_or_else(|e| {
+            errno = e.raw_os_error().unwrap_or(errno);
+            true
+        });
+        if index {
             fn_idx = files.pop();
         }
     }
@@ -558,27 +569,46 @@ pub fn index(args: &[Vec<u8>]) -> i32 {
         eprintln!("samtools index: can't use -o with multiple input alignment files");
         return 1;
     }
+    if let Some(o) = &fn_idx
+        && crate::alnout::output_is_input("index", o, files.iter().map(|f| f.as_str()))
+    {
+        return 1;
+    }
+    // A min_shift of 0 or less is a BAI, whatever -c said (sam_index_build3).
+    let min_shift = if csi { min_shift.max(0) } else { 0 };
     for f in &files {
-        let r = build_index(f, fn_idx.as_deref(), nthreads);
-        if r < 0 {
-            match r {
-                -2 => eprintln!("samtools index: failed to open \"{f}\""),
-                -7 => eprintln!("samtools index: failed to open \"{f}\": {}", crate::hts::strerror_text(crate::hts::ENOEXEC)),
-                -6 => eprintln!("samtools index: failed to open \"{f}\": {}", crate::hts::strerror_text(crate::hts::EINVAL)),
-                -3 => eprintln!("samtools index: \"{f}\" is in a format that cannot be usefully indexed"),
-                -4 => eprintln!("samtools index: failed to create or write index"),
-                // errno left by hts_open: ENOENT on macOS, 0 on Linux (print_error_errno then adds nothing).
-                -8 => eprintln!("samtools index: failed to create index for \"{f}\": {}", crate::hts::strerror_text(34)),
-                -5 if cfg!(target_os = "macos") => eprintln!("samtools index: failed to create index for \"{f}\": No such file or directory"),
-                _ => eprintln!("samtools index: failed to create index for \"{f}\""),
-            }
-            return 1;
+        let Err(e) = build_index_ms(f, fn_idx.as_deref(), min_shift, nthreads, None) else { continue };
+        let with = |errno: i32| if errno == 0 { String::new() } else { format!(": {}", crate::hts::strerror_text(errno)) };
+        match e {
+            IdxFail::Open(errno) => eprintln!("samtools index: failed to open \"{f}\"{}", with(errno)),
+            IdxFail::Format => eprintln!("samtools index: \"{f}\" is in a format that cannot be usefully indexed"),
+            IdxFail::Write => match &fn_idx {
+                Some(p) => eprintln!("samtools index: failed to create or write index \"{p}\""),
+                None => eprintln!("samtools index: failed to create or write index"),
+            },
+            IdxFail::Input(e) => eprintln!("samtools index: failed to create index for \"{f}\"{}", with(e.unwrap_or(errno))),
+            IdxFail::MinShift => eprintln!("samtools index: min_shift {min_shift} is too large: at most {MAX_MIN_SHIFT}"),
+            IdxFail::LongRef => eprintln!("samtools index: \"{f}\" has a reference longer than a CSI index can hold"),
         }
+        return 1;
     }
     0
 }
 
-/// sam_index_build3 for BAM with a BAI.
+/// Why no index was written: sam_index_build3's -2, -3, -4 and -1, each with the errno samtools index prints, and two
+/// of the port's own.
+pub enum IdxFail {
+    Open(i32),
+    Format,
+    Write,
+    /// The errno the failure left, None when it leaves the one before it.
+    Input(Option<i32>),
+    /// -m above MAX_MIN_SHIFT.
+    MinShift,
+    /// A reference no shift of a 64-bit number covers.
+    LongRef,
+}
+
 /// The index being built: BAI, or CSI (hts_idx_init with HTS_FMT_CSI).
 enum AnyIdx {
     Bai(IdxBuilder),
@@ -586,15 +616,16 @@ enum AnyIdx {
 }
 
 /// A BAI (min_shift 0) or CSI (min_shift > 0, its levels from the longest reference as sam_idx_init and
-/// sam_index_build3 set them) of a BAM or BGZF SAM file, written to `fn_idx`; sam_index_build3's return codes.
+/// sam_index_build3 set them) of a BAM or BGZF SAM file, written to `fn_idx`.
 /// `otf`: the offsets sam_write1 pushes while writing BGZF SAM without threads (sam_end_offsets).
-pub fn build_index_as(fname: &str, fn_idx: &str, min_shift: i32, nthreads: usize, otf: bool) -> i32 {
-    build_index_ms(fname, Some(fn_idx), min_shift, nthreads, otf)
+pub fn build_index_as(fname: &str, fn_idx: &str, min_shift: i32, nthreads: usize, otf: bool) -> Result<(), IdxFail> {
+    build_index_ms(fname, Some(fn_idx), min_shift, nthreads, Some(otf))
 }
 
-fn build_index(fname: &str, fn_idx: Option<&str>, nthreads: usize) -> i32 {
-    build_index_ms(fname, fn_idx, 0, nthreads, false)
-}
+/// The largest min_shift whose 9 levels (hts_adjust_csi_settings's limit) cover a length a signed 64-bit number holds.
+/// samtools shifts past the number with a larger one: -m 36 never ends, and -m 37 writes an index of min_shift 65.
+const MAX_MIN_SHIFT: i32 = 35;
+const ERANGE: i32 = 34;
 
 /// The record end offsets an unthreaded sam_write1 gives its index where they differ from a reader's: keyed by the
 /// address of a block B, the end of the block A before it. sam_write1 calls bgzf_flush_try before writing a line and
@@ -631,30 +662,15 @@ fn sam_end_offsets(fname: &str) -> std::io::Result<std::collections::HashMap<u64
     Ok(map)
 }
 
-fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: usize, otf: bool) -> i32 {
-    // stdin ("-") is detected from its first bytes, as hts_open does
-    let mut stdin_cram = None;
-    if fname == "-"
-        && let Ok(mut s) = open_src(fname)
-    {
-        if s.peek(6).map(crate::cram::is_cram).unwrap_or(false) {
-            stdin_cram = Some(s);
-        } else if s.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false) {
-            crate::hts::refuse_unknown_format(fname);
-            return -7;
-        }
-    }
-    if stdin_cram.is_some() || is_cram_path(fname) {
-        // sam_index_build3 -> cram_index_build: the .crai is created first, so it is left behind on failure too.
-        let src = match stdin_cram {
-            Some(s) => s,
-            None => match open_src(fname) {
-                Ok(s) => s,
-                Err(_) => return -2,
-            },
-        };
-        // -6: cram_dopen failed, errno EINVAL (htslib#2240's fix; NOTES.md, "Deliberate differences")
-        let Ok(mut c) = crate::cram::CramReader::open(src, fname) else { return -6 };
+/// `written`: for --write-index (build_index_as), with its `otf`.
+fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: usize, written: Option<bool>) -> Result<(), IdxFail> {
+    // hts_open
+    let (kind, compressed, mut src) =
+        crate::textin::open_detect(fname).map_err(|e| IdxFail::Open(crate::hts::log_open_failure(fname, &e)))?;
+    if kind == Kind::Cram && !compressed {
+        // cram_index_build: the .crai is created first, so it is left behind on failure too. A CRAM that cram_dopen
+        // refuses: errno EINVAL (htslib#2240's fix; NOTES.md, "Deliberate differences")
+        let mut c = crate::cram::CramReader::open(src, fname).map_err(|_| IdxFail::Open(crate::hts::EINVAL))?;
         if nthreads > 0 {
             c.set_threads(nthreads, crate::cram::qsize_nthreads(nthreads));
         }
@@ -663,60 +679,49 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
             None => format!("{fname}.crai"),
         };
         let (bytes, r) = c.build_index();
-        if std::fs::write(&out, &bytes).is_err() {
-            eprintln!("{out}: Permission denied");
-            return -4;
+        if let Err(e) = std::fs::write(&out, &bytes) {
+            eprintln!("{out}: {}", crate::cram::writer::strerror(&e));
+            return Err(IdxFail::Write);
         }
-        return r;
-    }
-    let (fmt, comp) = match detect_path(fname) {
-        Ok(x) => x,
-        Err(_) => return -2,
-    };
-    // hts_open refuses an unknown binary format (EFTYPE): -7
-    if fmt == Format::Other
-        && comp == Compression::None
-        && let Ok((_, _, mut src)) = crate::textin::open_detect(fname)
-        && src.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false)
-    {
-        crate::hts::refuse_unknown_format(fname);
-        return -7;
-    }
-    // SAM text: indexed as BAM when BGZF-compressed (sam_index; offsets into the compressed text).
-    let sam = fmt != Format::Bam && matches!(crate::textin::open_detect(fname), Ok((Kind::Sam, ..)));
-    if fmt != Format::Bam && !sam {
-        return -3;
-    }
-    if comp != Compression::Bgzf {
-        hts_err!("[E::sam_index_build3] {} file \"{fname}\" not BGZF compressed", if sam { "SAM" } else { "BAM" });
-        // errno is left at ENOENT from hts_open here on macOS, unless hts_set_threads ran (-@).
-        return if nthreads > 0 { -1 } else { -5 };
-    }
-    let (mut rd, h) = if sam {
-        let mut s = match crate::textin::open_detect(fname).and_then(|(_, c, src)| crate::samin::SamIn::with_threads(src, c, nthreads)) {
-            Ok(s) => s,
-            Err(_) => return -2,
+        return match r {
+            0 => Ok(()),
+            -4 => Err(IdxFail::Write),
+            _ => Err(IdxFail::Input(Some(0))),
         };
-        match s.read_header() {
-            Ok(h) => (Rd::Sam(s), h),
-            Err(_) => return -1,
-        }
+    }
+    if kind == Kind::Other && !compressed && src.peek(1024).map(crate::hts::is_unknown_binary).unwrap_or(false) {
+        crate::hts::refuse_unknown_format(fname);
+        return Err(IdxFail::Open(crate::hts::ENOEXEC));
+    }
+    // SAM text is indexed as BAM when BGZF-compressed (sam_index; offsets into the compressed text).
+    let sam = kind == Kind::Sam;
+    if kind != Kind::Bam && !sam {
+        return Err(IdxFail::Format);
+    }
+    let bgzf = compressed && src.peek(18).map(|h| h.len() >= 18 && h[3] & 4 != 0 && &h[12..16] == b"BC\x02\x00").unwrap_or(false);
+    if !bgzf {
+        hts_err!("[E::sam_index_build3] {} file \"{fname}\" not BGZF compressed", if sam { "SAM" } else { "BAM" });
+        return Err(IdxFail::Input(None));
+    }
+    let open = |e: std::io::Error| IdxFail::Open(e.raw_os_error().unwrap_or(0));
+    let (mut rd, h) = if sam {
+        let mut s = crate::samin::SamIn::with_threads(src, compressed, nthreads).map_err(open)?;
+        let h = s.read_header().map_err(|_| IdxFail::Input(None))?;
+        (Rd::Sam(s), h)
     } else {
-        let src = match open_src(fname) {
-            Ok(s) => s,
-            Err(_) => return -2,
+        // a file afresh, without the bytes read ahead; stdin can be read once only
+        let src = if fname == "-" {
+            src
+        } else {
+            drop(src);
+            open_src(fname).map_err(open)?
         };
         let mut rd = Bgzf::new(src, nthreads);
-        match Header::read(&mut rd) {
-            Ok(h) => (Rd::Bam(rd), h),
-            Err(_) => return -1,
-        }
+        let h = Header::read(&mut rd).map_err(|_| IdxFail::Input(None))?;
+        (Rd::Bam(rd), h)
     };
-    let ends = if otf && sam {
-        match sam_end_offsets(fname) {
-            Ok(m) => m,
-            Err(_) => return -2,
-        }
+    let ends = if written == Some(true) && sam {
+        sam_end_offsets(fname).map_err(open)?
     } else {
         Default::default()
     };
@@ -726,7 +731,16 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
         _ => tell(&mut rd),
     };
     let mut idx = if min_shift > 0 {
-        let max_len = h.lens.iter().map(|&l| l as i64).max().unwrap_or(0);
+        if min_shift > MAX_MIN_SHIFT {
+            return Err(IdxFail::MinShift);
+        }
+        // sam_index asks sam_hdr_tid2len, sam_idx_init (--write-index) the 32 bits of target_len
+        let len = |i| if written.is_some() { h.lens[i] as i64 } else { h.tid2len(i) };
+        let max_len = (0..h.lens.len()).map(len).max().unwrap_or(0);
+        // hts_adjust_csi_settings never ends on a longer one
+        if max_len > (1 << 62) - 256 {
+            return Err(IdxFail::LongRef);
+        }
         let (ms, nl) = crate::vcf::csi::adjust_csi(max_len, min_shift, 0);
         AnyIdx::Csi(crate::vcf::csi::Index::new(h.names.len(), last_tell, ms, nl))
     } else {
@@ -734,44 +748,30 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
     };
     let mut b = Record::default();
     loop {
-        // A failure here leaves errno at ENOENT (from hts_open, macOS) unless threads ran (-5: samtools index adds it).
-        // SAM text is read as without threads (samin::SamIn::with_threads), so its read errors are those of -@ 0.
-        let fail = if nthreads > 0 { -1 } else { -5 };
         match rd.read(&h, &mut b) {
             Ok(true) => {}
             Ok(false) => break,
-            Err(crate::bam::ReadErr::Range) => return -8,
-            Err(_) => return if sam { -5 } else { fail },
+            Err(crate::bam::ReadErr::Range) => return Err(IdxFail::Input(Some(ERANGE))),
+            Err(_) => return Err(IdxFail::Input(None)),
         }
         last_tell = tell(&mut rd);
         let off = if last_tell & 0xffff == 0 { ends.get(&(last_tell >> 16)).copied().unwrap_or(last_tell) } else { last_tell };
-        let pushed = match &mut idx {
-            AnyIdx::Bai(i) => i.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0),
-            // csi's push prints htslib's message itself.
-            AnyIdx::Csi(i) => match i.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0) {
-                Ok(()) => Ok(()),
-                Err(()) => return fail,
-            },
+        let (pushed, fmt) = match &mut idx {
+            AnyIdx::Bai(i) => (i.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0), "bai"),
+            AnyIdx::Csi(i) => (i.push(b.tid, b.pos, b.endpos(), off, b.flag & BAM_FUNMAP == 0), "csi"),
         };
         if let Err(e) = pushed {
-            match e {
-                PushErr::Unsorted(tid, a, c) => {
-                    hts_err!("[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}", tid + 1, a + 1, c + 1)
-                }
-                PushErr::NotContinuous => hts_err!("[E::hts_idx_push] Chromosome blocks not continuous"),
-                PushErr::NoCoorNotAtEnd => hts_err!("[E::hts_idx_push] NO_COOR reads not in a single block at the end"),
-                PushErr::Range => hts_err!("[E::hts_idx_check_range] Region cannot be stored in a bai index. Try using a csi index"),
-                PushErr::BadEnd => hts_err!("[E::hts_idx_push] Invalid record"),
-            }
+            e.log(fmt);
             hts_err!(
                 "[E::sam_index] Read '{}' with ref_name='{}', ref_length={}, flags={}, pos={} cannot be indexed",
                 String::from_utf8_lossy(&b.data[..b.qname_len()]),
                 if b.tid >= 0 { String::from_utf8_lossy(&h.names[b.tid as usize]).into_owned() } else { "(null)".into() },
-                if b.tid >= 0 { h.lens[b.tid as usize] as i64 } else { 0 },
+                if b.tid >= 0 { h.tid2len(b.tid as usize) } else { 0 },
                 b.flag,
                 b.pos + 1
             );
-            return fail;
+            // hts_idx_check_range sets errno
+            return Err(IdxFail::Input(matches!(e, PushErr::Range(..)).then_some(ERANGE)));
         }
     }
     // findings/noodles-bgzf-eof-virtual-position.md
@@ -780,7 +780,7 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
     // EOF block by then, so use the offset taken after the last record.
     let out = match fn_idx {
         Some(p) => p.to_string(),
-        None => format!("{fname}.bai"),
+        None => format!("{fname}.{}", if min_shift > 0 { "csi" } else { "bai" }),
     };
     let written = match &mut idx {
         AnyIdx::Bai(i) => {
@@ -792,10 +792,7 @@ fn build_index_ms(fname: &str, fn_idx: Option<&str>, min_shift: i32, nthreads: u
             crate::vcf::csi::write_index_file(&out, &i.csi_bytes(&[]))
         }
     };
-    match written {
-        Ok(()) => 0,
-        Err(_) => -4,
-    }
+    written.map_err(|_| IdxFail::Write)
 }
 
 pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
@@ -912,17 +909,234 @@ pub fn quickcheck(args: &[Vec<u8>]) -> i32 {
     ret
 }
 
-/// hts_detect_format's CRAM check on a file's first bytes.
-fn is_cram_path(path: &str) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
-    let mut h = [0u8; 6];
-    let mut n = 0;
-    while n < 6 {
-        match f.read(&mut h[n..]) {
-            Ok(0) | Err(_) => break,
-            Ok(k) => n += k,
+#[cfg(all(test, not(shuttle)))]
+mod index_tests {
+    use super::index;
+    use crate::index::PushErr;
+
+    /// Sixteen reads on c1 (249 Mb), c2 (70 kb) and without a position, written by samtools view -b.
+    const BAM: &str = "1f8b08040000000000ff06004243020076007372f4650c65606070f070e10cf3b332d433e30cf6b74acecf2f4ac9cc4b2c49e572\
+        080ee40cf6b34a36e4f4f1b33232b1340003b8b01148d81c45c8182464081261061a0cc2c9860c0e05d7f9c04c238602414688a8\
+        31c30b660606001c372d4f820000001f8b08040000000000ff060042430200e4009dd2cf09c2301406f0af7f3cc49364802ee0c5\
+        366daca77a6cd5831b78700317a862c7f0e02eddc61544220945a5bc3e8a0f4220e4f7e52544e35b81a8a407600ac07465d74f31\
+        ee0064294b693ea53b75e464c2c967e1a44f4ac549c3c9949393b5951bbadb8c93c5cdca2d2d35275fc6b3dd82944b4ed64d8440\
+        b4f4993927cf9c5c515275f2d24408452b8190f8098b3e2b0077b1d00e51c9003382c5d803b8e69e9b0722e61e17918c8930b58b\
+        f0e9083526e2f0b011bb812e522e42fd6c0f4539f084d97f4cf7d91b8ac71704bb0300001f8b08040000000000ff060042430200\
+        1b0003000000000000000000";
+    /// The same reads as BGZF SAM (samtools view -h -O sam,level=6).
+    const SAMGZ: &str = "1f8b08040000000000ff060042430200560073f070e10cf3b332d433e30cf6b74acecf2f4ac9cc4b2c49e572080ee40cf6b34a36\
+        e4f4f1b33232b1340003b8b01148d81c45c8182464686060c00500eefa7a78550000001f8b08040000000000ff060042430200a5\
+        0085d02b12c3300c0450bc3d8ad1ca1fd9869d82a214f506b941ee0f3a13ab4d41220321bdd991761310ab40d0215c104010f7c7\
+        f33d06e1b64523a48392214dcd63f960d961e5c7ba97a68365d2bdad5a5a1256cfb5e1223909ecffd0ab4e887cc8888e70ee04a2\
+        58230a3aca5248beca4564349af61327387d71acdae63c1b572b60c20bf2beb87c4b7df0015d88ffe77e0200001f8b0804000000\
+        0000ff0600424302001b0003000000000000000000";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("samtools-rs-index-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().to_string()
+        }
+
+        fn write(&self, name: &str, data: &[u8]) -> String {
+            std::fs::write(self.path(name), data).unwrap();
+            self.path(name)
+        }
+
+        fn read(&self, name: &str) -> Option<Vec<u8>> {
+            std::fs::read(self.path(name)).ok()
+        }
+
+        /// `samtools index ARGS`, each name that holds a '.' in this directory.
+        fn index(&self, args: &str) -> i32 {
+            let arg = |a: &str| if a.contains('.') { self.path(a) } else { a.to_string() };
+            index(&["index"].into_iter().map(String::from).chain(args.split(' ').map(arg)).map(String::into_bytes).collect::<Vec<_>>())
         }
     }
-    crate::cram::is_cram(&h[..n])
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The .csi files samtools 1.25 writes, byte for byte, for -c and for bins of 2, 32, 2^14 and 2^20 bases (9, 8, 5
+    /// and 3 levels); -@ changes nothing.
+    #[test]
+    fn csi_as_samtools() {
+        let d = Dir::new("csi");
+        d.write("t.bam", &unhex(BAM));
+        d.write("t.sam.gz", &unhex(SAMGZ));
+        let c14 = "1f8b08040000000000ff0600424302006600730ef664e46360606065800066283e2cc4c0308db11c2cc6c880603b324168af490c\
+        70c0042651e539a1728c50da13490d23121b662ec80c4f26847e4624b37c99b1db892ecfc2800998a034003944b986e80000001f\
+        8b08040000000000ff0600424302001b0003000000000000000000";
+        let want = [
+            ("-c t.bam", "t.bam.csi", c14),
+            ("-c -@ 3 -o a.csi t.bam", "a.csi", c14),
+            ("-b -m 14 t.bam b.csi", "b.csi", c14),
+            (
+                "-m 1 -o c.csi t.bam",
+                "c.csi",
+                "1f8b08040000000000ff060042430200a200730ef66464646060e06480006620e60062ff492a0c560ce56031903c8c5d02a51b27\
+        b330283122e461ec18283db14a8d611a92fc0528db9109427b8249843ccc5c981e4fa0fdc8f23036cc1daf6632a0980f63c3ecf1\
+        9aa402f3120313927e98fd30494628ed394d05ee0690d80b281be62f90199e4c08fd8c4866f93263b7135d9e8501133041690088\
+        cb6873880100001f8b08040000000000ff0600424302001b0003000000000000000000",
+            ),
+            (
+                "--min-shift 5 -o d.csi t.bam",
+                "d.csi",
+                "1f8b08040000000000ff0600424302009a00730ef66464656060e060800066206607e2a79358189418cbc1628c400c63c74069cf\
+        492a4012210f635b4169af492a106120604292776482d09c503998224f243520b112287b1ad43e1fa07d5648f230364cddd90d2c\
+        70b58c48fa60f6794e5181ab05c9bf80b261fe02b9d19309a19e1149af2f33763fa1cbb330600226280d00cdf0a498680100001f\
+        8b08040000000000ff0600424302001b0003000000000000000000",
+            ),
+            (
+                "-m 20 -c -o e.csi t.bam",
+                "e.csi",
+                "1f8b08040000000000ff0600424302005f00730ef66414616060606680006628f604f3cac12423127b1a2384f642623322b11d99\
+        a0f24c0c70c084a41f26cf0995634452e38924cf88c4f665c66e26ba3c0b032680690100f23165a6e80000001f8b080400000000\
+        00ff0600424302001b0003000000000000000000",
+            ),
+            (
+                "--csi t.sam.gz",
+                "t.sam.gz.csi",
+                "1f8b08040000000000ff0600424302006500730ef664e46360606065800066283e2cc4c0c0c3180e16636440b0dba0b4d7240638\
+        600293a8f29c50394628ed89a48611890d331764862713423f239259364cd8ed44976761c0044c501a009acd1c1de80000001f8b\
+        08040000000000ff0600424302001b0003000000000000000000",
+            ),
+        ];
+        for (args, file, hex) in want {
+            assert_eq!(d.index(args), 0, "{args}");
+            assert!(d.read(file) == Some(unhex(hex)), "{args}: not the file samtools writes");
+        }
+        assert!(d.read("t.bam.bai").is_none());
+    }
+
+    /// The last of -b, -c and -m decides, and a min_shift of 0 or less is a BAI; a min_shift samtools shifts out of its
+    /// 64 bits is refused, as is a number that is none.
+    #[test]
+    fn format_and_limits() {
+        let d = Dir::new("format");
+        d.write("t.bam", &unhex(BAM));
+        for args in ["t.bam", "-c -b t.bam", "-m 5 -b t.bam", "-c -m 0 t.bam", "-m -4 t.bam"] {
+            assert_eq!(d.index(args), 0, "{args}");
+            assert_eq!(d.read("t.bam.bai").unwrap()[..4], *b"BAI\x01", "{args}");
+            std::fs::remove_file(d.path("t.bam.bai")).unwrap();
+            assert!(d.read("t.bam.csi").is_none(), "{args}");
+        }
+        for m in ["36", "37", "64", "2147483647", "2147483648", "x", "14x"] {
+            assert_eq!(d.index(&format!("-m {m} -o a.csi t.bam")), 1, "-m {m}");
+            assert!(d.read("a.csi").is_none(), "-m {m}");
+        }
+        assert_eq!(d.index("-m 35 -o a.csi t.bam"), 0);
+        // samtools's loop over a reference of 5e18 bases never ends; the levels of one of 1e11 come from its length, which
+        // BAM's 32 bits do not hold
+        let sam = |len: u64| format!("@SQ\tSN:c\tLN:{len}\nr\t0\tc\t60\t0\t5M\t*\t0\t0\tACGTA\t*\n");
+        crate::vcf::csi::write_index_file(&d.path("huge.sam.gz"), sam(5_000_000_000_000_000_000).as_bytes()).unwrap();
+        assert_eq!(d.index("-c huge.sam.gz"), 1);
+        crate::vcf::csi::write_index_file(&d.path("long.sam.gz"), sam(100_000_000_000).as_bytes()).unwrap();
+        assert_eq!(d.index("-c long.sam.gz"), 0);
+        let (_, _, src) = crate::textin::open_detect(&d.path("long.sam.gz.csi")).unwrap();
+        let mut head = [0; 12];
+        std::io::Read::read_exact(&mut crate::textin::Gunzip::new(src).unwrap(), &mut head).unwrap();
+        assert_eq!(head, *b"CSI\x01\x0e\0\0\0\x08\0\0\0");
+    }
+
+    /// Two operands without -M: the second is the index to write only when it does not exist or is an index, as
+    /// samtools 1.25 answered for each of these files; another file, a second BAM above all, keeps its bytes.
+    #[test]
+    fn second_operand() {
+        let gz = |d: &[u8]| {
+            let mut z = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+            let mut o = vec![0; z.gzip_compress_bound(d.len())];
+            let n = z.gzip_compress(d, &mut o).unwrap();
+            o.truncate(n);
+            o
+        };
+        let d = Dir::new("second");
+        d.write("t.bam", &unhex(BAM));
+        crate::vcf::csi::write_index_file(&d.path("crai.bgz"), b"0\t1\t100\t300\t4\t500\n").unwrap();
+        let bgzf = d.read("crai.bgz").unwrap();
+        let fai = b"c\t10\t3\t60\t61\n";
+        let files: [(&str, Vec<u8>, bool); 31] = [
+            ("b.bam", unhex(BAM), false),
+            ("s.sam.gz", unhex(SAMGZ), false),
+            ("a.bai", b"BAI\x01xxxx".to_vec(), true),
+            ("a.x", b"CSI\x01".to_vec(), true),
+            ("a.tbi", b"TBI\x01".to_vec(), true),
+            ("b.bai", b"BAI\x02xxxx".to_vec(), false),
+            ("c.csi", gz(b"CSI\x01yyyy"), true),
+            ("d.csi", gz(b"BAM\x01yyyy"), false),
+            ("empty.bai", Vec::new(), false),
+            ("short.bai", b"CS".to_vec(), false),
+            ("a.gzi", vec![1, 0, 0, 0, 0, 0, 0, 0], true),
+            ("a.gz", vec![1, 0, 0, 0, 0, 0, 0, 0], false),
+            ("bcf.gzi", b"BCF\x02\x02\0".to_vec(), false),
+            ("bam.gzi", b"BAM\x01zzz".to_vec(), false),
+            ("h.fai", fai.to_vec(), true),
+            ("h.fai.gz", fai.to_vec(), true),
+            ("gz.fai", gz(fai), true),
+            ("h.faidx12", fai.to_vec(), true),
+            ("h.txt", fai.to_vec(), false),
+            ("cut.fa.fai", b"c\t10\t3\t60\t61".to_vec(), false),
+            ("six.fai", b"c\t10\t3\t60\t61\t9\n".to_vec(), false),
+            ("cigar.fai", b"c\t10\t3\t60\t61M\n".to_vec(), false),
+            ("fasta.fai", b">c\t10\t3\t60\t61\n".to_vec(), false),
+            ("i.fqi", b"c\t10\t3\t60\t61\t90\n".to_vec(), true),
+            ("n.fqi", b"1\t10\t3\t60\t61\t90\n".to_vec(), true),
+            ("crlf.fai", b"c d\t10\t3\t60\t61\r\n".to_vec(), true),
+            ("a.crai", gz(b"0\t-1\t+5\t300\t4\t500\n"), true),
+            ("b.crai", b"0\t1\t100\t300\t4\t500\n".to_vec(), false),
+            ("c.crai", bgzf, false),
+            ("d.crai", gz(b"0\t-1\t100\t300\t4\t500\t7\n"), false),
+            ("nine.longer123", b"CSI\x01".to_vec(), true),
+        ];
+        for (name, data, is_index) in files {
+            d.write(name, &data);
+            assert_eq!(d.index(&format!("t.bam {name}")), !is_index as i32, "{name}");
+            assert_eq!(d.read(name).unwrap() != data, is_index, "{name}");
+        }
+        assert_eq!(d.index("t.bam new.bai"), 0);
+        assert!(d.read("new.bai").is_some());
+        // samtools writes the index over its input here
+        assert_eq!(d.index("-o b.bam b.bam"), 1);
+        assert_eq!(d.read("b.bam"), Some(unhex(BAM)));
+    }
+
+    /// hts_idx_push's messages as samtools 1.25 printed them.
+    #[test]
+    fn refusals_as_htslib() {
+        let bai = "[E::hts_idx_check_range] Region 599999999..600000004 cannot be stored in a bai index. Try using a csi index";
+        assert_eq!(PushErr::Range(599_999_999, 600_000_004).message("bai"), bai);
+        let csi = "[E::hts_idx_check_range] Region 59999..60004 cannot be stored in a csi index with these parameters. Please use a larger min_shift or depth";
+        assert_eq!(PushErr::Range(59_999, 60_004).message("csi"), csi);
+        let mut b = crate::index::IdxBuilder::new(2, 0);
+        let mut c = crate::vcf::csi::Index::new(2, 0, 14, 0);
+        let mut push = |tid, beg, end| {
+            let (x, y) = (b.push(tid, beg, end, 1 << 16, true), c.push(tid, beg, end, 1 << 16, true));
+            (x.err().map(|e| e.message("csi")), y.err().map(|e| e.message("csi")))
+        };
+        let same = |got: (Option<String>, Option<String>), want: &str| {
+            assert_eq!(got.0.as_deref().unwrap_or(""), want);
+            assert_eq!(got.1, got.0);
+        };
+        same(push(0, 99, 104), "");
+        same(push(0, 59, 64), "[E::hts_idx_push] Unsorted positions on sequence #1: 100 followed by 60");
+        same(push(1, 70, 60), "[E::hts_idx_push] Invalid record on sequence #2: end 60 < begin 71");
+        same(push(1, 100, 105), "");
+        same(push(0, 59, 64), "[E::hts_idx_push] Chromosome blocks not continuous");
+        same(push(-1, -1, 0), "");
+        same(push(0, 59, 64), "[E::hts_idx_push] NO_COOR reads not in a single block at the end 0 -1");
+    }
 }
