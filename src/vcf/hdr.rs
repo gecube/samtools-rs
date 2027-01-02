@@ -102,11 +102,44 @@ impl IdInfo {
     }
 }
 
+/// The dictionaries' hash: eight bytes at a time, multiply and rotate (names are short).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fx;
+pub struct FxH(u64);
+impl std::hash::BuildHasher for Fx {
+    type Hasher = FxH;
+    fn build_hasher(&self) -> FxH {
+        FxH(0)
+    }
+}
+impl std::hash::Hasher for FxH {
+    fn write(&mut self, mut b: &[u8]) {
+        while b.len() >= 8 {
+            self.write_u64(u64::from_le_bytes(b[..8].try_into().unwrap()));
+            b = &b[8..];
+        }
+        if !b.is_empty() {
+            let mut x = [0u8; 8];
+            x[..b.len()].copy_from_slice(b);
+            self.write_u64(u64::from_le_bytes(x));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Header {
     pub hrecs: Vec<Hrec>,
-    id_dict: HashMap<Vec<u8>, usize>,
-    ctg_dict: HashMap<Vec<u8>, usize>,
+    id_dict: HashMap<Vec<u8>, usize, Fx>,
+    ctg_dict: HashMap<Vec<u8>, usize, Fx>,
     pub ids: Vec<Vec<u8>>,
     id_vals: Vec<Option<IdInfo>>,
     pub ctgs: Vec<Vec<u8>>,
