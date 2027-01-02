@@ -148,6 +148,8 @@ pub struct Header {
     samp_idx: HashMap<Vec<u8>, usize>,
     gens: HashSet<Vec<u8>>,
     pub version: i32,
+    /// Which of the file's samples are read, when not all (set_samples).
+    pub keep: Option<Vec<bool>>,
 }
 
 pub fn type_of(info: u32) -> u32 {
@@ -756,6 +758,26 @@ impl Header {
         self.samp_idx.insert(s.to_vec(), self.samples.len());
         self.samples.push(s.to_vec());
         true
+    }
+
+    /// bcf_hdr_set_samples: from here on only these samples, or all but these, are read and are in the header. The
+    /// number (from 1) of the first name that the header does not have, 0 when it has them all.
+    pub fn set_samples(&mut self, names: &[Vec<u8>], negate: bool) -> usize {
+        let mut keep = vec![negate; self.samples.len()];
+        let mut missing = 0;
+        for (i, n) in names.iter().enumerate() {
+            match self.samp_idx.get(n) {
+                Some(&j) => keep[j] = !negate,
+                None if missing == 0 => missing = i + 1,
+                None => {}
+            }
+        }
+        let mut k = keep.iter();
+        self.samples.retain(|_| *k.next().unwrap());
+        self.samp_idx = self.samples.iter().cloned().enumerate().map(|(i, s)| (s, i)).collect();
+        // with none left htslib forgets which they were, so that a BCF record keeps the columns of all
+        self.keep = Some(keep).filter(|_| !self.samples.is_empty());
+        missing
     }
 
     pub fn sample_index(&self, s: &[u8]) -> i32 {

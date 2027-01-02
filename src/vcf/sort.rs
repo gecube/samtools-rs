@@ -11,7 +11,7 @@
 use super::cmd::{apply_verbosity, fail, getopt, o, parse_otype, set_wmode, Opt};
 use super::cmd2::{hts_open_error, open_with_header, OpenStage};
 use super::hdr::Header;
-use super::io::{bgzf_close, bgzf_flushed, Writer};
+use super::io::{bgzf_close, bgzf_flushed, IndexFmt, Writer};
 use super::rec::{dec_size, Record, BT_CHAR, TYPE_SHIFT};
 use crate::hts::{log_enabled, strerror_text};
 use crate::out::BgzfOut;
@@ -677,10 +677,18 @@ struct Opts {
     level: i32,
     max_mem: usize,
     tmp: Option<String>,
+    /// --threads: for the output's blocks, as in the C
+    threads: i32,
+    /// -W
+    index: Option<IndexFmt>,
 }
 
 /// main_sort after its options. Returns how many blocks the last merge had.
 fn run(o: &Opts) -> Result<usize, Stop> {
+    run_to(o, |mode, level| Writer::create(&o.out, mode, level, o.threads))
+}
+
+fn run_to(o: &Opts, open: impl FnOnce(char, i32) -> io::Result<Writer>) -> Result<usize, Stop> {
     let mut s = Sorter::new(o.max_mem, o.tmp.as_deref())?;
     let verbose = log_enabled(4);
     let mut t0 = std::time::Instant::now();
@@ -692,7 +700,7 @@ fn run(o: &Opts) -> Result<usize, Stop> {
     // merge_to_output
     let out = &o.out;
     let (mode, level) = set_wmode(o.otype, out, o.level).map_err(Stop::Error)?;
-    let mut w = match Writer::create(out, mode, level, 0) {
+    let mut w = match open(mode, level) {
         Ok(w) => w,
         Err(e) => {
             hts_open_error(out, &e);
@@ -707,7 +715,15 @@ fn run(o: &Opts) -> Result<usize, Stop> {
     eprintln!("Merging {n} temporary files");
     let failed = || Stop::Throw(format!("[merge_blocks] Error: cannot write to {out}\n"));
     let mut rec = Record::default();
+    if o.index.is_some() {
+        w.will_index();
+    }
     let r = w.write_header(&h).map_err(|_| failed()).and_then(|()| {
+        if let Some(f) = o.index
+            && w.init_index(&h, out, f).is_err()
+        {
+            return Err(Stop::Error(format!("Error: failed to initialise index for {out}\n")));
+        }
         merge(src, |p| {
             Packed::new(p).fill(&mut rec);
             w.write(&h, &mut rec).map_err(|()| failed())
@@ -716,6 +732,12 @@ fn run(o: &Opts) -> Result<usize, Stop> {
     if let Err(e) = r {
         w.abandon();
         return Err(e);
+    }
+    if let Err(name) = w.save_index() {
+        return Err(Stop::Error(match w.close() {
+            Ok(()) => format!("Error: cannot write to index {name}\n"),
+            Err(_) => format!("Error: close failed .. {out}\n"),
+        }));
     }
     eprintln!("Done");
     if w.close().is_err() {
@@ -766,7 +788,7 @@ pub fn main_sort(args: &[String]) -> i32 {
         Err(e) => return usage(&e),
     };
     let mut op =
-        Opts { fname: "-".into(), out: "-".into(), otype: 'v', level: -1, max_mem: 768_000_000, tmp: None };
+        Opts { fname: "-".into(), out: "-".into(), otype: 'v', level: -1, max_mem: 768_000_000, tmp: None, threads: 0, index: None };
     for (n, a) in ps {
         match n.as_str() {
             "m" => match parse_mem(&a) {
@@ -774,12 +796,17 @@ pub fn main_sort(args: &[String]) -> i32 {
                 None => return fail(&format!("Could not parse the memory string: \"{a}\"\n")),
             },
             "T" => op.tmp = Some(a),
+            "threads" => op.threads = crate::getopt::strtol(a.as_bytes(), 0).0 as i32,
             "o" => op.out = a,
             "O" => match parse_otype(&a) {
                 Ok((t, l)) => {
                     op.otype = t.unwrap_or(op.otype);
                     op.level = l.unwrap_or(op.level);
                 }
+                Err(e) => return fail(&e),
+            },
+            "W" => match IndexFmt::parse(&a) {
+                Ok(f) => op.index = Some(f),
                 Err(e) => return fail(&e),
             },
             "v" => {
@@ -821,7 +848,7 @@ mod tests {
         /// bcftools sort -m `max_mem` -O`otype` FILE: the blocks the last merge had, and the output.
         fn sort(&self, file: &str, max_mem: usize, otype: char) -> (usize, Vec<u8>) {
             let (fname, out) = (self.p(file), self.p("out"));
-            let n = run(&Opts { fname, out: out.clone(), otype, level: -1, max_mem, tmp: Some(self.p("tmp.")) }).unwrap();
+            let n = run(&Opts { fname, out: out.clone(), otype, level: -1, max_mem, tmp: Some(self.p("tmp.")), threads: 0, index: None }).unwrap();
             (n, std::fs::read(out).unwrap())
         }
     }
@@ -860,6 +887,11 @@ mod tests {
         s
     }
 
+    /// `vcf` without its records at position 0: htslib's index takes only one of them on a contig.
+    fn vcf_from_1() -> String {
+        vcf().split_inclusive('\n').filter(|l| l.split('\t').nth(1) != Some("0")).collect()
+    }
+
     /// The blocks of the last merge ("Merging N temporary files") and the output are bcftools 1.25's (`bcftools sort
     /// -m N`), whose order of equal positions depends on where its blocks end and on its partial merges: 500 bytes
     /// make some 3000 blocks and two layers.
@@ -891,6 +923,90 @@ mod tests {
         let mut left: Vec<_> = std::fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().file_name()).collect();
         left.sort();
         assert_eq!(left, ["in.bcf", "in.vcf", "out"]);
+    }
+
+    /// The files -W writes are bcftools 1.25's, byte for byte (the numbers are its files' hashes): a CSI or a TBI of a
+    /// VCF, a CSI of a BCF; contigs with and without a length in the header (the CSI of a VCF has 6 levels then, 8
+    /// when `bcftools index` makes it), several blocks, and records longer than one.
+    #[test]
+    fn index_is_the_c_one() {
+        let d = Dir::new("index");
+        std::fs::write(d.p("nolen.vcf"), vcf_from_1()).unwrap();
+        let long = vcf_from_1().replace(";S=x", &format!(";S={}", "ACGT".repeat(40))).replacen(";S=", &format!(";S={}", "y".repeat(70000)), 2);
+        std::fs::write(d.p("len.vcf"), long.replace("<ID=1>", "<ID=1,length=900000000>").replace("<ID=X>", "<ID=X,length=5>")).unwrap();
+        for (f, otype, w, ext, want) in [
+            ("nolen.vcf", 'z', "-W", "csi", 0x2f96a14602671635),
+            ("nolen.vcf", 'z', "-W=tbi", "tbi", 0x48435a9765990349),
+            ("nolen.vcf", 'b', "-W=tbi", "csi", 0xf549d4b70c747914),
+            ("len.vcf", 'z', "--write-index=csi", "csi", 0x986c7d2b37f1cf47),
+            ("len.vcf", 'z', "-Wtbi", "tbi", 0x83a8cc9a53b7ad35),
+            ("len.vcf", 'b', "--write-index", "csi", 0xafbbbd3afd12cc9a),
+            ("len.vcf", 'u', "-W", "csi", 0xa3637fc68ac3271),
+        ] {
+            for threads in ["0", "3"] {
+                let out = d.p("o");
+                let a = ["sort", w, "-T", &d.p("tmp."), "--threads", threads, "-o", &out, &format!("-O{otype}"), &d.p(f)];
+                assert_eq!(main_sort(&a.map(String::from)), 0);
+                let got = std::fs::read(format!("{out}.{ext}")).unwrap();
+                assert_eq!((f, otype, w, threads, hash(&got)), (f, otype, w, threads, want));
+                std::fs::remove_file(format!("{out}.{ext}")).unwrap();
+            }
+        }
+    }
+
+    /// What -W refuses: a file that is not BGZF, standard output, an unknown format, a place that cannot be written,
+    /// and a position past 2^29 in a TBI. The status is the C's, and no temporary file is left.
+    #[test]
+    fn index_refusals() {
+        let d = Dir::new("noindex");
+        std::fs::write(d.p("in.vcf"), vcf_from_1()).unwrap();
+        std::fs::write(d.p("far.vcf"), vcf_from_1().replacen("\n1\t", "\n1\t536871000\t.\tA\tC\t.\t.\t.\tGT\t0\t0\n1\t", 1)).unwrap();
+        let named = format!("{}##idx##{}", d.p("o"), d.p("my.tbi"));
+        for (f, want, a) in [
+            ("in.vcf", 255, ["-W", "-Ov", "-o", &d.p("o")]),
+            ("in.vcf", 255, ["-W", "-Oz", "-o", "-"]),
+            ("in.vcf", 255, ["-W=x", "-Oz", "-o", &d.p("o")]),
+            ("in.vcf", 255, ["-W", "-Oz", "-o", &format!("{}##idx##{}", d.p("o"), d.p("no/dir"))]),
+            ("far.vcf", 255, ["-W=tbi", "-Oz", "-o", &d.p("o")]),
+            ("far.vcf", 0, ["-W", "-Oz", "-o", &d.p("o")]),
+            ("in.vcf", 0, ["-W", "-Oz", "-o", &named]),
+        ] {
+            let mut args = vec!["sort".to_string(), "-m1500".into(), "-T".into(), d.p("tmp.")];
+            args.extend(a.map(String::from));
+            args.push(d.p(f));
+            assert_eq!(main_sort(&args), want, "{args:?}");
+        }
+        let mut left: Vec<_> = std::fs::read_dir(&d.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["far.vcf", "in.vcf", "my.tbi", "o", "o.csi"]);
+    }
+
+    /// An output that fails, in the middle of the merge or with the last bytes when it is closed, makes the sort fail
+    /// (exit status 255 in `main_sort`) and leaves no temporary file.
+    #[test]
+    fn a_full_disk_fails_the_sort() {
+        let d = Dir::new("full");
+        std::fs::write(d.p("in.vcf"), vcf()).unwrap();
+        for otype in ['v', 'u'] {
+            let (_, whole) = d.sort("in.vcf", 1500, otype);
+            let n = whole.len();
+            assert!(n > 100000);
+            for (room, want) in [(0, false), (n / 2, false), (n - 1, false), (n, true)] {
+                let o = Opts { fname: d.p("in.vcf"), out: "x".into(), otype, level: -1, max_mem: 1500, tmp: Some(d.p("tmp.")), threads: 0, index: None };
+                let r = run_to(&o, |mode, _| Ok(super::super::io::tests::full_disk(room, mode)));
+                let msg = match &r {
+                    Ok(_) => "",
+                    Err(Stop::Throw(m) | Stop::Error(m)) => m,
+                };
+                // the last bytes are written by the close
+                let text = if room == n - 1 { "Close failed: x\n" } else { "[merge_blocks] Error: cannot write to x\n" };
+                assert_eq!((otype, room, msg), (otype, room, if want { "" } else { text }));
+                let left = std::fs::read_dir(&d.0).unwrap().count();
+                assert_eq!(left, 2, "{otype} {room}");
+            }
+        }
+        let a = ["sort", "-T", &d.p("tmp."), "-o", &d.p("no/dir"), &d.p("in.vcf")].map(String::from);
+        assert_eq!(main_sort(&a), 255);
     }
 
     /// An allele of no length (BCF only) is "." to the sort, between "*" and "/"; the order is that of bcftools 1.25

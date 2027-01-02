@@ -9,8 +9,9 @@ use std::collections::{HashMap, HashSet};
 use crate::bam::{BAM_FREVERSE, Header, Record, skip_aux};
 use crate::sortmem::{Chunk, Recs, View, on_chunk};
 use crate::getopt::{HasArg::*, getopt_long, lo, parse_int, strtol};
-use crate::hts::{Bgzf, open_src};
+use crate::hts::Bgzf;
 use crate::out::{BgzfOut, open_out};
+use crate::tempfile::TempFile;
 use crate::view::{Rd, sam_read1};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1310,17 +1311,13 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let mut mem_off = 0usize;
     // The name bytes every record so far starts with (-n/-N), which the name keys leave out.
     let mut name_prefix: Option<Vec<u8>> = None;
-    let fail = |tmp: &TmpFiles| {
-        tmp.remove_all();
-        1
-    };
     loop {
         match rd.read(&h, &mut b) {
             Ok(true) => {}
             Ok(false) => break,
             Err(_) => {
                 eprintln!("samtools sort: truncated file. Aborting");
-                return fail(&tmp);
+                return 1;
             }
         }
         let need = 80 + b.data.len();
@@ -1345,15 +1342,15 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             } else {
                 n_files
             };
-            let (path, w) = match tmp.create(&prefix) {
+            let (file, w) = match tmp.create(&prefix) {
                 Ok(x) => x,
                 Err(e) => {
                     eprintln!("samtools sort: failed to create temporary file: {e}");
-                    return fail(&tmp);
+                    return 1;
                 }
             };
             let mut sink = Sink::Bam(BgzfOut::new(w, Some(1), threads_io), Vec::with_capacity(1 << 20));
-            let srcs = tmp.files[consolidate_from..].to_vec();
+            let srcs = tmp.files.split_off(consolidate_from);
             let r = sink.header(&h).map_err(|_| "write".to_string()).and_then(|_| on_chunk!(&chunk, chunk => {
                 if srcs.is_empty() && order == Order::Coordinate && n_threads > 1 {
                     // One run: sort_blocks sorts a coordinate chunk at once.
@@ -1365,17 +1362,13 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 }
             }));
             if let Err(e) = r.and_then(|_| sink.close().map_err(|_| "close".to_string())) {
-                eprintln!("samtools sort: failed to write temporary file \"{path}\": {e}");
-                let _ = std::fs::remove_file(&path);
-                return fail(&tmp);
+                eprintln!("samtools sort: failed to write temporary file \"{file}\": {e}");
+                return 1;
             }
             if consolidate_from < n_files {
-                for f in tmp.files.drain(consolidate_from..) {
-                    let _ = std::fs::remove_file(&f);
-                }
                 n_big_files = consolidate_from + 1;
             }
-            tmp.files.push(path);
+            tmp.files.push(file);
             chunk.clear();
             mem_off = 0;
         }
@@ -1392,7 +1385,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let Sorted { runs, nkeys, n_blocks: num_in_mem } = sorted;
     chunk.trim();
     if set_sort_order(&mut h, order).is_err() {
-        return fail(&tmp);
+        return 1;
     }
     let lvl = oo.level(if level >= 0 { Some(level.min(9) as u8) } else { None });
     let single = tmp.files.is_empty() && num_in_mem < 2;
@@ -1406,29 +1399,29 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         Ok(s) => s,
         Err(e) => {
             eprintln!("samtools sort: failed to create \"{fnout}\": {e}");
-            return fail(&tmp);
+            return 1;
         }
     };
     // --rs-also-output: the same header and records into a second file (this port only)
     let mut also = match crate::alnout::AlsoOut::open("sort", &also_opts, threads_io, out_ref.clone(), write_index) {
         Ok(a) => a,
-        Err(()) => return fail(&tmp),
+        Err(()) => return 1,
     };
     if !no_pg && h.add_pg_line(Some(&crate::arg_list())).is_err() {
         eprintln!("samtools sort: failed to add PG line to the header");
-        return fail(&tmp);
+        return 1;
     }
     if write_index {
         sink.index_on_the_fly(&fnout, h.names.len());
     }
     if sink.header(&h).is_err() {
         eprintln!("samtools sort: failed to write header to \"{fnout}\"");
-        return fail(&tmp);
+        return 1;
     }
     if let Some(a) = also.as_mut()
         && a.header(&h).is_err()
     {
-        return fail(&tmp);
+        return 1;
     }
     // write_buffer (one block in memory) fails to bam_sort_core_ext's "failed to create", with the errno suffix
     // when errno is still ENOENT (`enoent`); bam_merge_simple fails without a message.
@@ -1446,7 +1439,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
         if r.is_err() {
             let _ = sink.close();
             single_failed(single);
-            return fail(&tmp);
+            return 1;
         }
         None
     } else {
@@ -1455,7 +1448,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             None => {
                 let _ = sink.close();
                 single_failed(single);
-                return fail(&tmp);
+                return 1;
             }
         }
     };
@@ -1478,16 +1471,15 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     } else if tmp.files.is_empty() && order == Order::Coordinate && n_threads > 1 {
         write_ordered(&h, chunk, &runs[0], n_threads, &mut sink, has_check, &mut each)
     } else if threads_io > 0 {
-        let srcs = tmp.files.clone();
+        let srcs = std::mem::take(&mut tmp.files);
         merge_sources_mt(order, &h, &srcs, chunk, &runs, &nkeys, nskip, threads_io, &mut sink, has_check, &mut each)
     } else {
-        let srcs = tmp.files.clone();
+        let srcs = std::mem::take(&mut tmp.files);
         merge_sources(order, &h, &srcs, chunk, &runs, threads_io, &mut |hh, b| {
             sink.write(hh, b)?;
             each(hh, b)
         })
     });
-    tmp.remove_all();
     if let Err(e) = r {
         eprintln!("samtools sort: failed writing to \"{fnout}\": {e}");
         let _ = sink.close();
@@ -1543,31 +1535,25 @@ is at least the minimum above, and much higher if you are sorting a large file.\
 
 const MAX_TMP_FILES: usize = 64;
 
-/// Temporary files of a sort ("<prefix>.%04d.bam", "-%03d" on a name clash), removed at the end.
+/// Temporary files of a sort ("<prefix>.%04d.bam", "-%03d" on a name clash).
 struct TmpFiles {
-    files: Vec<String>,
+    files: Vec<TempFile>,
     counter: u32,
 }
 
 impl TmpFiles {
-    fn create(&mut self, prefix: &str) -> std::io::Result<(String, Box<dyn std::io::Write + Send>)> {
+    fn create(&mut self, prefix: &str) -> std::io::Result<(TempFile, Box<dyn std::io::Write + Send>)> {
         let n = self.counter;
         self.counter += 1;
         for tries in 0..=1000 {
             let path = if tries > 0 { format!("{prefix}.{n:04}-{tries:03}.bam") } else { format!("{prefix}.{n:04}.bam") };
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => return Ok((path, Box::new(f))),
+            match TempFile::create(&path) {
+                Ok((t, f)) => return Ok((t, Box::new(f))),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
         }
         Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
-    }
-
-    fn remove_all(&self) {
-        for f in &self.files {
-            let _ = std::fs::remove_file(f);
-        }
     }
 }
 
@@ -1576,7 +1562,7 @@ impl TmpFiles {
 fn merge_sources<M: Recs>(
     order: Order,
     h: &Header,
-    files: &[String],
+    files: &[TempFile],
     mem: &M,
     runs: &[Vec<u32>],
     threads: usize,
@@ -1589,7 +1575,7 @@ fn merge_sources<M: Recs>(
     let mut pos = vec![0usize; runs.len()];
     let mut live = vec![false; ns];
     for f in files {
-        let src = open_src(f).map_err(|e| format!("fail to open \"{f}\": {e}"))?;
+        let src = f.read().map_err(|e| format!("fail to open \"{f}\": {e}"))?;
         let mut rd = Bgzf::new(src, threads);
         Header::read(&mut rd).map_err(|_| format!("failed to read header from \"{f}\""))?;
         readers.push(rd);
@@ -1802,7 +1788,7 @@ fn run_keys<M: Recs>(mem: &M, runs: &[Vec<u32>]) -> Vec<Vec<u128>> {
 fn merge_sources_mt<M: Recs>(
     order: Order,
     h: &Header,
-    files: &[String],
+    files: &[TempFile],
     mem: &M,
     runs: &[Vec<u32>],
     run_nkeys: &[Vec<NKey>],
@@ -1820,7 +1806,7 @@ fn merge_sources_mt<M: Recs>(
     let spare: Spare = Default::default();
     let mut rds = Vec::with_capacity(nf);
     for f in files {
-        let src = open_src(f).map_err(|e| format!("fail to open \"{f}\": {e}"))?;
+        let src = f.read().map_err(|e| format!("fail to open \"{f}\": {e}"))?;
         let mut rd = Bgzf::new_pooled(src);
         Header::read(&mut rd).map_err(|_| format!("failed to read header from \"{f}\""))?;
         rds.push(rd);
@@ -2850,6 +2836,118 @@ mod tests {
                 assert_eq!(coord_sort(&recs, 5, n, nref, 4), want2);
             }
         }
+    }
+
+    fn dir(what: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("samtools-rs-sort-{what}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn names(d: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    /// SAM of n reads at shuffled positions: about 300 bytes a read in memory.
+    fn sam(n: usize) -> Vec<u8> {
+        let mut t = b"@HD\tVN:1.6\n@SQ\tSN:c\tLN:100000000\n".to_vec();
+        let (seq, qual) = ("ACGT".repeat(32), "I".repeat(128));
+        for i in 0..n {
+            let k = i * 7919 % n;
+            t.extend_from_slice(format!("r{k}\t0\tc\t{}\t60\t128M\t*\t0\t0\t{seq}\t{qual}\n", k / 3 + 1).as_bytes());
+        }
+        t
+    }
+
+    /// The process the tests below kill: sort of stdin to stdout, its temporary files in SORT_TEST_DIR.
+    #[test]
+    fn child() {
+        let Some(d) = std::env::var_os("SORT_TEST_DIR") else { return };
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        // SAFETY: as main() does, SIGPIPE gets its default action back, which the test harness took away.
+        unsafe { signal(13, 0) };
+        let prefix = format!("{}/t", d.to_string_lossy());
+        let args = ["sort", "-m", "1M", "-u", "-T", &prefix, "-"].map(|a| a.as_bytes().to_vec());
+        std::process::exit(sort_main(&args));
+    }
+
+    /// Runs `child` on n reads; `stop` gets the process once the reads are in and before its input ends, so after it
+    /// made its temporary files. The signal that ended it, and the names left.
+    fn killed(what: &str, n: usize, stop: impl FnOnce(&mut std::process::Child)) -> (Option<i32>, Vec<String>) {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+        let d = dir(what);
+        let mut p = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sort::tests::child", "--nocapture"])
+            .env("SORT_TEST_DIR", &d)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // far more than the pipe and the reader's buffer hold: once it is written, records have been read
+        p.stdin.as_mut().unwrap().write_all(&sam(n)).unwrap();
+        stop(&mut p);
+        let st = p.wait().unwrap();
+        let left = names(&d);
+        std::fs::remove_dir_all(&d).unwrap();
+        (st.signal(), left)
+    }
+
+    /// Killed once it has temporary files, sort leaves none (samtools leaves them all).
+    #[test]
+    fn nothing_is_left_when_killed() {
+        for (name, signal) in [("-INT", 2), ("-TERM", 15), ("-KILL", 9)] {
+            let stop = |p: &mut std::process::Child| {
+                assert!(std::process::Command::new("kill").args([name, &p.id().to_string()]).status().unwrap().success());
+            };
+            assert_eq!(killed(&name[1..], 20_000, stop), (Some(signal), vec![]), "{name}");
+        }
+    }
+
+    /// The reader of its output gone (`sort | head`): killed by SIGPIPE, as samtools is, and nothing left.
+    #[test]
+    fn nothing_is_left_when_the_output_is_closed() {
+        let stop = |p: &mut std::process::Child| {
+            p.stdout.take();
+            p.stdin.take();
+        };
+        assert_eq!(killed("pipe", 20_000, stop), (Some(13), vec![]));
+    }
+
+    /// Through temporary files, merged into one on the way when there are 32, the records come in the order they get in
+    /// memory; only the output is left, and a file that has a temporary file's name.
+    #[test]
+    fn temporary_files_give_the_order_of_memory() {
+        let d = dir("run");
+        let at = |n: &str| d.join(n).to_str().unwrap().to_string();
+        let run = |more: &[&str]| {
+            let (i, o, t) = (at("in.sam"), at("out.sam"), at("t"));
+            let a: Vec<Vec<u8>> = [&["sort", "--no-PG", "-T", &t, "-o", &o], more, &[&i]].concat().iter().map(|a| a.as_bytes().to_vec()).collect();
+            (sort_main(&a), std::fs::read(&o).unwrap_or_default())
+        };
+        std::fs::write(at("t.0001.bam"), b"mine").unwrap();
+        let text = sam(130_000);
+        std::fs::write(at("in.sam"), &text).unwrap();
+        for by in [&[][..], &["-n"]] {
+            let want = run(by);
+            assert_eq!((want.0, want.1.len()), (0, text.len() + if by.is_empty() { 14 } else { 34 }));
+            for threads in ["0", "2"] {
+                assert!(run(&[by, &["-m", "1M", "-@", threads]].concat()) == want, "{by:?} -@ {threads}");
+                assert_eq!(names(&d), ["in.sam", "out.sam", "t.0001.bam"]);
+            }
+        }
+        std::fs::write(at("in.sam"), [&text[..], b"r1\tnot a flag\n"].concat()).unwrap();
+        std::fs::remove_file(at("out.sam")).unwrap();
+        assert_eq!(run(&["-m", "1M"]).0, 1);
+        assert_eq!(names(&d), ["in.sam", "t.0001.bam"]);
+        assert_eq!(std::fs::read(at("t.0001.bam")).unwrap(), b"mine");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
 

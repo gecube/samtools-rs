@@ -430,27 +430,7 @@ pub fn qat(b: &Record, i: usize) -> u8 {
 }
 
 pub const SEQ_NT16_INT: [u8; 16] = [4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4];
-pub const SEQ_NT16_TABLE: [u8; 256] = {
-    let mut t = [15u8; 256];
-    let rows: [&[u8; 16]; 6] = [
-        b"\x01\x02\x04\x08\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x00\x0f\x0f",
-        b"\x0f\x01\x0e\x02\x0d\x0f\x0f\x04\x0b\x0f\x0f\x0c\x0f\x03\x0f\x0f",
-        b"\x0f\x0f\x05\x06\x08\x08\x07\x09\x0f\x0a\x0f\x0f\x0f\x0f\x0f\x0f",
-        b"\x0f\x01\x0e\x02\x0d\x0f\x0f\x04\x0b\x0f\x0f\x0c\x0f\x03\x0f\x0f",
-        b"\x0f\x0f\x05\x06\x08\x08\x07\x09\x0f\x0a\x0f\x0f\x0f\x0f\x0f\x0f",
-        b"\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f",
-    ];
-    let mut r = 0;
-    while r < 5 {
-        let mut j = 0;
-        while j < 16 {
-            t[48 + r * 16 + j] = rows[r][j];
-            j += 1;
-        }
-        r += 1;
-    }
-    t
-};
+pub use crate::seqtext::NT16 as SEQ_NT16_TABLE;
 
 /// The reference base at x as htslib reads `ref[x]` (a NUL past the end).
 #[inline]
