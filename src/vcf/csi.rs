@@ -713,7 +713,7 @@ fn tbx_parse(line: &[u8]) -> Option<(&[u8], i64, i64)> {
     Some((name, beg, end))
 }
 
-/// A CSI or TBI index read back: per reference the chunks of every bin, the meta block, the stats.
+/// A CSI or TBI index read back: its bins for queries, the meta block, per reference the stats.
 #[derive(Default)]
 pub struct Loaded {
     pub min_shift: i32,
@@ -722,11 +722,14 @@ pub struct Loaded {
     pub refs: Vec<LoadedRef>,
     pub n_no_coor: u64,
     pub tbi: bool,
+    /// None for bins that cannot be numbered: a region is then read from its sequence's first record.
+    index: Option<crate::idxload::Index>,
 }
 
 #[derive(Default)]
 pub struct LoadedRef {
-    pub bins: Vec<(u32, Vec<(u64, u64)>)>,
+    /// The smallest chunk start: where its records begin.
+    first: Option<u64>,
     pub stats: (u64, u64),
     pub has: bool,
 }
@@ -772,15 +775,15 @@ impl Loaded {
             p += 28 + lnm;
         }
         let n_bins = (((1i64 << (3 * l.n_lvls + 3)) - 1) / 7) as u32;
+        let mut parts = Vec::new();
         for _ in 0..n {
             let mut r = LoadedRef::default();
+            let mut q = crate::idxload::RefParts::default();
             let nb = u32_(&mut p)?;
             r.has = nb > 0;
             for _ in 0..nb {
                 let bin = u32_(&mut p)?;
-                if csi {
-                    u64_(&mut p)?;
-                }
+                let loff = if csi { u64_(&mut p)? } else { 0 };
                 let nc = u32_(&mut p)?;
                 let mut ch = Vec::with_capacity(nc as usize);
                 for _ in 0..nc {
@@ -792,18 +795,20 @@ impl Loaded {
                     if ch.len() >= 2 {
                         r.stats = (ch[1].0, ch[1].1);
                     }
+                    q.meta = Some(ch);
                     continue;
                 }
-                r.bins.push((bin, ch));
+                r.first = ch.iter().map(|c| c.0).chain(r.first).min();
+                q.bins.push((bin, loff, ch));
             }
             if !csi {
                 let nl = u32_(&mut p)?;
-                for _ in 0..nl {
-                    u64_(&mut p)?;
-                }
+                q.linear = Some((0..nl).map(|_| u64_(&mut p)).collect::<Option<_>>()?);
             }
             l.refs.push(r);
+            parts.push(q);
         }
+        l.index = crate::idxload::Index::from_parts(l.min_shift, l.n_lvls, parts);
         if let Some(v) = b.get(p..p + 8) {
             l.n_no_coor = u64::from_le_bytes(v.try_into().unwrap());
         }
@@ -827,13 +832,23 @@ impl Loaded {
         }
     }
 
-    /// The smallest chunk start of ref i (where its records begin).
-    pub fn first_offset(&self, i: i32) -> Option<u64> {
-        if i < 0 {
-            return None;
-        }
-        let r = self.refs.get(i as usize)?;
-        r.bins.iter().flat_map(|(_, ch)| ch.iter().map(|c| c.0)).min()
+    /// The parts of the file that hold the records of ref i overlapping any of `regs`, in file order, as
+    /// hts_itr_multi_bam puts the regions' chunks together.
+    pub fn chunks(&self, i: i32, regs: &[super::regions::Region]) -> Chunks {
+        let mut v: Vec<(u64, u64)> = match &self.index {
+            _ if i < 0 => Vec::new(),
+            Some(x) => regs.iter().filter_map(|r| x.query(i, r.beg, r.end + 1)).flatten().collect(),
+            None => self.refs.get(i as usize).and_then(|r| r.first).map(|o| (o, u64::MAX)).into_iter().collect(),
+        };
+        v.sort_unstable();
+        v.dedup_by(|b, a| {
+            let joined = b.0 <= a.1 || b.0 >> 16 == a.1 >> 16;
+            if joined {
+                a.1 = a.1.max(b.1);
+            }
+            joined
+        });
+        Chunks { v, i: 0, started: false }
     }
 
     /// The sequence names of a tabix meta block.
@@ -847,6 +862,30 @@ impl Loaded {
             return None;
         }
         Some(m[28..28 + l].split(|&c| c == 0).filter(|n| !n.is_empty()).map(|n| n.to_vec()).collect())
+    }
+}
+
+/// The chunks of a region query, walked as hts_itr_next does.
+pub struct Chunks {
+    v: Vec<(u64, u64)>,
+    i: usize,
+    started: bool,
+}
+
+impl Chunks {
+    /// Called before each record: moves the reader to the next chunk when it has read the one before to its end.
+    /// Ok(false) when there are no more.
+    pub fn advance(&mut self, r: &mut super::io::Reader) -> std::io::Result<bool> {
+        let at = if self.started { r.tell() } else { 0 };
+        while self.i < self.v.len() && at >= self.v[self.i].1 {
+            self.i += 1;
+        }
+        let Some(&(u, _)) = self.v.get(self.i) else { return Ok(false) };
+        if !self.started || at < u {
+            r.seek(u)?;
+            self.started = true;
+        }
+        Ok(true)
     }
 }
 
@@ -886,5 +925,66 @@ mod tests {
                 assert_eq!(info_value(s.as_bytes(), key.as_bytes()), strstr_twice(s.as_bytes(), key.as_bytes()), "{s}");
             }
         }
+    }
+
+    /// Records read through the index's chunks are those a read of the whole sequence finds, whatever the regions.
+    #[test]
+    fn chunks_hold_every_record_of_the_regions() {
+        use super::super::regions::Region;
+        let mut x = 11u64;
+        let mut rnd = |m: i64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as i64 % m
+        };
+        let ctgs = [("a", 300_000_000), ("b", 2_000_000), ("c", 30_000)];
+        let mut text = String::from("##fileformat=VCFv4.2\n##INFO=<ID=END,Number=1,Type=Integer,Description=\"e\">\n");
+        ctgs.iter().for_each(|(n, l)| text += &format!("##contig=<ID={n},length={l}>\n"));
+        text += "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        for (name, len) in ctgs {
+            let mut pos: Vec<i64> = (0..4000).map(|i| 1 + rnd(if i % 2 == 0 { len } else { 30_000 })).collect();
+            pos.sort();
+            for p in pos {
+                let end = if rnd(20) == 0 { (p + rnd(len / 20)).min(len) } else { p };
+                text += &format!("{name}\t{p}\t.\tA\t<DEL>\t.\t.\tEND={end}\n");
+            }
+        }
+        let path = std::env::temp_dir().join(format!("chunks{}.vcf.gz", std::process::id()));
+        let path = path.to_str().unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        let mut w = crate::out::BgzfOut::new(Box::new(file), None, 0);
+        text.as_bytes().chunks(3000).for_each(|c| w.write_all(c).and_then(|_| w.flush_block()).unwrap());
+        w.finish().unwrap();
+        for shift in [0, 10, 14] {
+            let l = Loaded::parse(&build_index(path, shift, 0).unwrap()).unwrap();
+            let whole = Loaded { index: None, refs: Loaded::parse(&build_index(path, shift, 0).unwrap()).unwrap().refs, ..Default::default() };
+            let mut r = Reader::open(path).ok().unwrap();
+            let mut far = 0;
+            for i in 0..150 {
+                let t = rnd(3);
+                let mut regs: Vec<Region> = (0..[1, 1, 3, 20][i % 4])
+                    .map(|_| {
+                        let beg = rnd([ctgs[t as usize].1, 30_000][i % 2]);
+                        Region { beg, end: beg + [0, 50, 40_000, i64::from(u32::MAX)][rnd(4) as usize] }
+                    })
+                    .collect();
+                regs.sort_by_key(|g| g.beg);
+                let mut read = |l: &Loaded| {
+                    let (mut ch, mut rec, mut v, mut n) = (l.chunks(t as i32, &regs), Record::default(), Vec::new(), 0);
+                    // asking twice before a read changes nothing
+                    while ch.advance(&mut r).unwrap() && ch.advance(&mut r).unwrap() && r.read(&mut rec).unwrap() {
+                        n += 1;
+                        if rec.rid == t as i32 && regs.iter().any(|g| rec.pos <= g.end && rec.pos + rec.rlen > g.beg) {
+                            v.push((rec.pos, rec.rlen));
+                        }
+                    }
+                    (v, n)
+                };
+                let ((a, na), (b, nb)) = (read(&l), read(&whole));
+                assert!(a == b, "min_shift {shift}, sequence {t}, {regs:?}: {} records for {}", a.len(), b.len());
+                far += usize::from(na * 4 < nb);
+            }
+            assert!(far > 30, "{far} of 150 queries read less than a quarter");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

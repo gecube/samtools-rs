@@ -1,7 +1,7 @@
 //! bcftools 1.25 commands (view, query, index, sort, concat, filter): the Rust side of the Go port's
 //! cmd/bcftools. This file: dispatch, option parsing, shared pieces, the input source and view.
 
-use super::csi::{find_index, Loaded};
+use super::csi::{find_index, Chunks, Loaded};
 use super::filter::*;
 use super::hdr::*;
 use super::io::*;
@@ -319,7 +319,8 @@ pub struct Source {
     t_exclude: bool,
     pub err: bool,
     ri: i64,
-    in_region: bool,
+    /// What is left to read of the sequence `ri` of `regions`.
+    chunks: Option<Chunks>,
     idx: Option<(Loaded, Option<Vec<Vec<u8>>>)>,
     /// --regions-overlap and --targets-overlap: 0 POS in the region, 1 the record overlaps, 2 the variant overlaps
     /// (htslib's BCF_SR_REGIONS_OVERLAP, BCF_SR_TARGETS_OVERLAP); 1 and 0 by default.
@@ -393,7 +394,7 @@ impl Source {
             t_exclude: false,
             err: false,
             ri: -1,
-            in_region: false,
+            chunks: None,
             idx: None,
             reg_overlap: 1,
             tgt_overlap: 0,
@@ -431,16 +432,14 @@ impl Source {
         Ok(s)
     }
 
-    fn first_offset(&self, name: &[u8]) -> Option<u64> {
+    /// The parts of the file with the records of the regions on sequence `name`.
+    fn region_chunks(&self, name: &[u8]) -> Option<Chunks> {
         let (l, names) = self.idx.as_ref()?;
         let tid = match names {
             Some(ns) => ns.iter().rposition(|n| n == name).map(|i| i as i32).unwrap_or(-1),
             None => self.r.header.rid(name),
         };
-        if tid < 0 {
-            return None;
-        }
-        l.first_offset(tid)
+        Some(l.chunks(tid, self.regions.as_ref()?.regs.get(name)?))
     }
 
     /// The next record when streaming, as the synced reader hands it on (reader_fill_buffer): the records of one
@@ -484,19 +483,22 @@ impl Source {
     pub fn next(&mut self, rec: &mut Record) -> bool {
         loop {
             if self.regions.is_some() {
-                while !self.in_region {
+                loop {
+                    match self.chunks.as_mut().map(|c| c.advance(&mut self.r)) {
+                        Some(Ok(true)) => break,
+                        Some(Err(_)) => {
+                            self.err = true;
+                            return false;
+                        }
+                        Some(Ok(false)) | None => {}
+                    }
                     self.ri += 1;
                     let n = self.regions.as_ref().unwrap().names.len() as i64;
                     if self.ri >= n {
                         return false;
                     }
                     let name = self.regions.as_ref().unwrap().names[self.ri as usize].clone();
-                    let Some(off) = self.first_offset(&name) else { continue };
-                    if self.r.seek(off).is_err() {
-                        self.err = true;
-                        return false;
-                    }
-                    self.in_region = true;
+                    self.chunks = self.region_chunks(&name);
                 }
                 match self.r.read(rec) {
                     Err(()) => {
@@ -507,11 +509,11 @@ impl Source {
                         let rs = self.regions.as_ref().unwrap();
                         let name = &rs.names[self.ri as usize];
                         if !ok || self.r.header.ctg_name(rec.rid) != name.as_slice() {
-                            self.in_region = false;
+                            self.chunks = None;
                             continue;
                         }
                         if rec.pos > rs.last_end(name) {
-                            self.in_region = false;
+                            self.chunks = None;
                             continue;
                         }
                         let (beg, end) = if self.reg_overlap == 1 {

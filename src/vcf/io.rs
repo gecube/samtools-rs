@@ -811,6 +811,14 @@ impl Reader {
     /// Positions a BGZF input at a virtual offset.
     pub fn seek(&mut self, voff: u64) -> io::Result<()> {
         let Some(bg) = self.bg.as_mut() else { return Err(io::Error::other("not seekable")) };
+        self.last_end = voff;
+        // within the block that is here already
+        let at = (voff & 0xffff) as i64 - self.blk_off0;
+        if !self.blk.is_empty() && self.blk_base == voff >> 16 && self.err.is_none() && (0..=self.blk.len() as i64).contains(&at) {
+            self.blk_pos = at as usize;
+            self.pending = None;
+            return Ok(());
+        }
         bg.seek(voff >> 16)?;
         self.blk.clear();
         self.blk_pos = 0;
@@ -818,10 +826,10 @@ impl Reader {
         self.pending = None;
         let within = (voff & 0xffff) as usize;
         if within > 0 {
-            if !self.next_block() {
-                return Err(io::Error::other("seek past the data"));
+            // a block that cannot be read is reported by the next read, as after bgzf_seek
+            if self.next_block() {
+                self.blk_pos = within.min(self.blk.len());
             }
-            self.blk_pos = within.min(self.blk.len());
         }
         Ok(())
     }
@@ -1154,13 +1162,18 @@ mod tests {
         for n in [1, 2, 5] {
             assert!(lines(&mut open(p, n).unwrap(), usize::MAX) == whole, "{n} threads");
         }
-        // seeks, each after some lines have been read
+        // seeks, each after some lines have been read: far away, or a few lines on, often within the block
         let (mut one, mut many) = (open(p, 0).unwrap(), open(p, 3).unwrap());
-        for i in 0..200 {
-            let voff = if i % 20 == 19 { blocks[i % blocks.len()] << 16 } else { whole[i * 37 % 600].1 };
+        let mut k = 0;
+        for i in 0..400 {
+            k = if i % 2 == 0 { i * 37 % 600 } else { (k + i % 5) % 600 };
+            let at_block = i % 20 == 19;
+            let voff = if at_block { blocks[i % blocks.len()] << 16 } else { whole[k].1 };
             assert_eq!(one.seek(voff).is_ok(), many.seek(voff).is_ok());
-            let (a, b) = (lines(&mut one, i % 7 + 1), lines(&mut many, i % 7 + 1));
+            let n = i % 7 + 1;
+            let (a, b) = (lines(&mut one, n), lines(&mut many, n));
             assert!(a == b, "after a seek to {voff}");
+            assert!(at_block || a == whole[k + 1..(k + 1 + n).min(601)], "line {} after a seek to {voff}", k + 1);
         }
         // cut short or damaged anywhere
         let good = std::fs::read(p).unwrap();
