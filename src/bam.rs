@@ -556,28 +556,9 @@ impl Record {
     }
 
     /// bam_aux_get: Ok(Some(offset of the type byte)), Ok(None) when absent, Err on corrupt aux.
+    #[inline]
     pub fn aux_get(&self, tag: [u8; 2]) -> Result<Option<usize>, ()> {
-        let end = self.data.len();
-        let mut s = self.aux_off();
-        if end as isize - s as isize <= 2 {
-            return Ok(None);
-        }
-        s += 2;
-        loop {
-            if self.data[s - 2] == tag[0] && self.data[s - 1] == tag[1] {
-                let e = skip_aux(&self.data, s, end).ok_or(())?;
-                let t = self.data[s];
-                if (t == b'Z' || t == b'H') && self.data[e - 1] != 0 {
-                    return Err(());
-                }
-                return Ok(Some(s));
-            }
-            let next = skip_aux(&self.data, s, end).ok_or(())?;
-            if end as isize - next as isize <= 2 {
-                return Ok(None);
-            }
-            s = next + 2;
-        }
+        aux_get(&self.data, self.aux_off(), tag)
     }
 
     /// bam_aux_get as samtools sees it: a corrupt aux block reads as "absent".
@@ -605,12 +586,7 @@ impl Record {
 
     /// bam_aux2Z: a Z/H tag's value (up to its NUL), None for other types; `s` is the type byte's offset.
     pub fn aux_z(&self, s: usize) -> Option<&[u8]> {
-        let t = self.data[s];
-        if t != b'Z' && t != b'H' {
-            return None;
-        }
-        let e = self.data[s + 1..].iter().position(|&c| c == 0).map_or(self.data.len(), |x| s + 1 + x);
-        Some(&self.data[s + 1..e])
+        aux_z(&self.data, s)
     }
 
     /// bam_aux_update_str(b, tag, strlen(val)+1, val): replace a Z tag's value or append the tag.
@@ -813,6 +789,41 @@ fn aux_type2size(t: u8) -> u32 {
         b'Z' | b'H' | b'B' => t as u32,
         _ => 0,
     }
+}
+
+/// bam_aux_get on a record's data, whose aux block starts at `s`.
+pub fn aux_get(d: &[u8], mut s: usize, tag: [u8; 2]) -> Result<Option<usize>, ()> {
+    let end = d.len();
+    if end as isize - s as isize <= 2 {
+        return Ok(None);
+    }
+    s += 2;
+    loop {
+        if d[s - 2] == tag[0] && d[s - 1] == tag[1] {
+            let e = skip_aux(d, s, end).ok_or(())?;
+            let t = d[s];
+            if (t == b'Z' || t == b'H') && d[e - 1] != 0 {
+                return Err(());
+            }
+            return Ok(Some(s));
+        }
+        let next = skip_aux(d, s, end).ok_or(())?;
+        if end as isize - next as isize <= 2 {
+            return Ok(None);
+        }
+        s = next + 2;
+    }
+}
+
+/// bam_aux2Z on a record's data (Record::aux_z).
+#[inline]
+pub fn aux_z(d: &[u8], s: usize) -> Option<&[u8]> {
+    let t = d[s];
+    if t != b'Z' && t != b'H' {
+        return None;
+    }
+    let e = d[s + 1..].iter().position(|&c| c == 0).map_or(d.len(), |x| s + 1 + x);
+    Some(&d[s + 1..e])
 }
 
 /// htslib/samtools skip_aux: `s` points at the type byte; returns the offset after the value.

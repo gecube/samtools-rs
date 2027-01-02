@@ -26,10 +26,11 @@ floating point is the oracle's bit for bit (C's float/double types, its fused mu
 libm).
 
 `bcftools mpileup-call <mpileup args> -- <call args>` is the port's own: mpileup and call in one process, the output the
-pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`, `bgzf`) turns on NEON BAQ (bcftools and samtools mpileup)
+pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`, `bgzf`, `dense`) turns on NEON BAQ (bcftools and samtools mpileup)
 and, in `mpileup-call --gvcf`, a fast path for reference-only positions; `bgzf` reads BAM and BGZF input with `-@`
 through the port's own reader (batches of blocks inflated with libdeflate on the threads, read ahead in proportion to
-`-@`) instead of noodles' multithreaded one; the output is the same either way. `SAMTOOLS_RS_ACCEL=gpu` (not part of
+`-@`) instead of noodles' multithreaded one; `dense` packs the records `sort` holds, for 14% less memory; the output is
+the same either way. `SAMTOOLS_RS_ACCEL=gpu` (not part of
 `all`) puts minibwa's mate rescue and its seed extension (`ksw_extd2`) on the Mac's GPU, `gpu-rescue` or `gpu-extd2`
 one of them, for 0.7 to 3 GB more memory (docs/GENACGT.md: mate rescue gains on the whole genome, the seed
 extension on M5-class Macs; since 0.2.3 a GPU too slow for the seed extension hands it back to the CPU after a few
