@@ -17,6 +17,7 @@ use super::io::{OpenErr, Reader};
 use super::rec::*;
 use super::regidx::{d2u32, parse_tab, strtod_prefix, RegIdx};
 use super::usage::CONSENSUS as USAGE;
+use crate::hts::log_open_failure;
 
 const FLT_INCLUDE: u8 = 1;
 const FLT_EXCLUDE: u8 = 2;
@@ -444,16 +445,6 @@ fn load_regidx(fname: &str) -> Option<RegIdx<()>> {
     }
     idx.finish();
     Some(idx)
-}
-
-/// hts_open's report of a file it cannot open (hopen failed: hts_open_format's line alone; opened but not read, a
-/// directory: hts_hopen's first).
-fn log_open_failure(fname: &str, e: &std::io::Error) {
-    let errno = e.raw_os_error().unwrap_or(0);
-    if errno == 21 {
-        hts_err!("[E::hts_hopen] Failed to open file {fname}");
-    }
-    hts_err!("[E::hts_open_format] Failed to open file \"{fname}\" : {}", crate::hts::strerror_text(errno));
 }
 
 /// A text file as bgzf_open/hts_open read it: plain, gzip or BGZF, a line at a time.

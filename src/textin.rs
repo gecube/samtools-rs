@@ -337,6 +337,99 @@ pub fn open_detect(path: &str) -> io::Result<(Kind, bool, Src)> {
     Ok((classify(&first), false, src))
 }
 
+/// Whether hts_detect_format2 puts the file in category index_file: by its first bytes, decompressed (BAI, CSI, TBI),
+/// by its columns (a gzip-compressed CRAI), or by its extension with either (GZI; FASTA and FASTQ indexes). A file of
+/// another kind, or one that cannot be read, is none. Err: it cannot be opened.
+pub fn is_index_file(path: &str) -> io::Result<bool> {
+    let mut src = crate::hts::open_src(path)?;
+    let Ok(head) = src.peek(18).map(|h| h.to_vec()) else { return Ok(false) };
+    let gz = head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b;
+    let bgzf = gz && head.len() >= 18 && head[3] & 4 != 0 && &head[12..16] == b"BC\x02\x00";
+    let Ok(first) = src.peek(if gz { 2048 } else { 1024 }).map(|h| h.to_vec()) else { return Ok(false) };
+    let first = if gz {
+        let mut d = Vec::with_capacity(1024);
+        if let Ok(g) = Gunzip::new(io::Cursor::new(first)) {
+            let _ = g.take(1024).read_to_end(&mut d);
+        }
+        d
+    } else {
+        first
+    };
+    Ok(index_kind(&first, gz && !bgzf, if path == "-" { "" } else { file_extension(path) }))
+}
+
+/// hts_detect_format2's tests for an index, on a file's first (decompressed) bytes.
+fn index_kind(s: &[u8], gzip: bool, ext: &str) -> bool {
+    if s.len() >= 4 && s[3] <= 4 {
+        return matches!(&s[..4], b"BAI\x01" | b"CSI\x01" | b"TBI\x01")
+            || (ext.eq_ignore_ascii_case("gzi") && classify(s) == Kind::Other && !matches!(&s[..4], b"BCF\x02" | b"BCF\x04"));
+    }
+    if classify(s) != Kind::Other {
+        return false;
+    }
+    let ext = ext.to_ascii_lowercase();
+    match tabbed_columns(s).as_deref() {
+        Some(b"iiiiii") => gzip || ext.contains("fqi"),
+        Some([_, b'i', b'i', b'i', b'i', b'i']) => ext.contains("fqi"),
+        Some([_, b'i', b'i', b'i', b'i']) => ext.contains("fai"),
+        _ => false,
+    }
+}
+
+/// find_file_extension: what follows the last '.' of the file name (before "##idx##"), with the one before it for
+/// .gz and .bgz; empty for none or one of more than 8 or less than 2 characters.
+fn file_extension(path: &str) -> &str {
+    let p = path.find("##idx##").map_or(path, |i| &path[..i]);
+    let b = p.as_bytes();
+    let back = |mut i: usize| {
+        while i > 0 && (i == b.len() || !matches!(b[i], b'.' | b'/')) {
+            i -= 1;
+        }
+        i
+    };
+    let mut e = back(b.len());
+    if e > 0 && matches!(&b[e..], b".gz" | b".bgz") {
+        e = back(e - 1);
+    }
+    if b.get(e) != Some(&b'.') || !(3..=9).contains(&(b.len() - e)) { "" } else { &p[e + 1..] }
+}
+
+/// parse_tabbed_text: the types of the first line's columns ('i' integer, 'C' CIGAR or "*", 's' a sign or ".", 'O'
+/// an optional field, 'Z' other), at most 23; a column not ended by a tab or the line's end is not counted. None on a
+/// control character.
+fn tabbed_columns(s: &[u8]) -> Option<Vec<u8>> {
+    const DIGIT: u8 = 1;
+    const SIGN: u8 = 2;
+    const CIGAR: u8 = 4;
+    let (mut cols, mut start, mut seen) = (Vec::new(), 0, 0u8);
+    for (i, &c) in s.iter().enumerate() {
+        match c {
+            b'0'..=b'9' => seen |= DIGIT,
+            b'+' | b'-' if i == start => seen |= SIGN,
+            // a signed char: bytes from 0x80 are below ' ' and end the scan as a control character does
+            b' '..=0x7f if b"MIDNSHP=XB".contains(&c) && i > start && s[i - 1].is_ascii_digit() => seen |= CIGAR,
+            b' '..=0x7f => seen |= 8,
+            b'\t' | b'\r' | b'\n' => {
+                let f = &s[start..i];
+                cols.push(match (seen, f) {
+                    (DIGIT, _) | (3, _) => b'i',
+                    (5, _) | (_, b"*") => b'C',
+                    (_, b"+" | b"-" | b".") => b's',
+                    _ if f.len() >= 5 && f[2] == b':' && f[4] == b':' => b'O',
+                    _ => b'Z',
+                });
+                if c != b'\t' || cols.len() >= 23 {
+                    break;
+                }
+                start = i + 1;
+                seen = 0;
+            }
+            _ => return None,
+        }
+    }
+    Some(cols)
+}
+
 /// The text stream of a detected source. A BGZF one reports a missing EOF block at its end, as htslib does (it does
 /// not check up front for text: no bgzf_check_EOF outside bam_hdr_read and the synced VCF reader).
 pub fn text_reader(mut src: Src, compressed: bool) -> io::Result<Lines> {

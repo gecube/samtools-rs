@@ -26,10 +26,11 @@ floating point is the oracle's bit for bit (C's float/double types, its fused mu
 libm).
 
 `bcftools mpileup-call <mpileup args> -- <call args>` is the port's own: mpileup and call in one process, the output the
-pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`, `bgzf`) turns on NEON BAQ (bcftools and samtools mpileup)
+pipe's byte for byte. `SAMTOOLS_RS_ACCEL=all` (or `neon`, `gvcf`, `bgzf`, `dense`) turns on NEON BAQ (bcftools and samtools mpileup)
 and, in `mpileup-call --gvcf`, a fast path for reference-only positions; `bgzf` reads BAM and BGZF input with `-@`
 through the port's own reader (batches of blocks inflated with libdeflate on the threads, read ahead in proportion to
-`-@`) instead of noodles' multithreaded one; the output is the same either way. `SAMTOOLS_RS_ACCEL=gpu` (not part of
+`-@`) instead of noodles' multithreaded one; `dense` packs the records `sort` holds, for 14% less memory; the output is
+the same either way. `SAMTOOLS_RS_ACCEL=gpu` (not part of
 `all`) puts minibwa's mate rescue and its seed extension (`ksw_extd2`) on the Mac's GPU, `gpu-rescue` or `gpu-extd2`
 one of them, for 0.7 to 3 GB more memory (docs/GENACGT.md: mate rescue gains on the whole genome, the seed
 extension on M5-class Macs; since 0.2.3 a GPU too slow for the seed extension hands it back to the CPU after a few
@@ -80,11 +81,17 @@ and the region's reads encoded again (`-f` copies those whole instead); `-p N/M`
 `-r '#:A-B'` containers by number, and `-q` counts them.
 
 Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge and reheader), SAM text or FASTQ/FASTA, CRAM
-output only from `view`, `import`, `markdup` and `sort`; BAM indexes are read as BAI or CSI, but `index` writes only
-BAI for a BAM (`--write-index` writes both). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
+output only from `view`, `import`, `markdup` and `sort`. BAM indexes are read and written as BAI or CSI (`index -c`,
+`index -m INT` since 0.2.5). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
 besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
 (`STATUS.md` in hts-conformance); `view` from or to SAM text takes 11 to 48% fewer cycles (NOTES.md), but SAM input
 with thousands of contigs in its header several times more.
+
+`markdup` keeps every read at a position in memory until it has passed it, as samtools does: 40 million reads at one
+position take tens of GB ([samtools#2296](https://github.com/samtools/samtools/issues/2296)).
+`SAMTOOLS_RS_MARKDUP_MEM=SIZE` (bytes, or a number and K, M or G; off by default) bounds the record data held: past SIZE
+the oldest waiting reads go to a temporary file named by `-T` and come back when they are written. About 90 bytes per
+waiting read stay in memory (250 with `-t` or `-d`). The output, the statistics and the messages are the same.
 
 `markdup` and `sort` take `--rs-also-output FILE [--rs-also-output-fmt FMT] [--rs-also-output-optional]`, options of
 the port's that samtools refuses: a second output in the same run, the file the command would write with `-O FMT`

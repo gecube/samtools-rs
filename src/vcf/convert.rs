@@ -74,19 +74,6 @@ TSV conversion:\n       \
 -S, --samples-file FILE        File of sample names\n\
 \n";
 
-/// parse_overlap_option (version.c).
-fn parse_overlap(a: &str) -> Option<u8> {
-    if a.eq_ignore_ascii_case("pos") || a == "0" {
-        Some(0)
-    } else if a.eq_ignore_ascii_case("record") || a == "1" {
-        Some(1)
-    } else if a.eq_ignore_ascii_case("variant") || a == "2" {
-        Some(2)
-    } else {
-        None
-    }
-}
-
 /// An io::Error as strerror words it (Rust adds " (os error N)").
 fn strerror(e: &std::io::Error) -> String {
     let s = e.to_string();
@@ -228,13 +215,13 @@ pub fn main_convert(args: &[String]) -> i32 {
                 Err(e) => return fail(&e),
             },
             "no-version" => a.no_version = true,
-            "regions-overlap" => match parse_overlap(&v) {
-                Some(x) => a.reg_overlap = x,
-                None => return fail(&format!("Could not parse: --regions-overlap {}\n", v)),
+            "regions-overlap" => match parse_overlap(&n, &v) {
+                Ok(x) => a.reg_overlap = x,
+                Err(e) => return fail(&e),
             },
-            "targets-overlap" => match parse_overlap(&v) {
-                Some(x) => a.tgt_overlap = x,
-                None => return fail(&format!("Could not parse: --targets-overlap {}\n", v)),
+            "targets-overlap" => match parse_overlap(&n, &v) {
+                Ok(x) => a.tgt_overlap = x,
+                Err(e) => return fail(&e),
             },
             _ => {}
         }
