@@ -104,6 +104,7 @@ struct Args {
     clevel: i32,
     fasta: Option<String>,
     no_version: bool,
+    n_threads: i32,
 }
 
 pub fn main_convert(args: &[String]) -> i32 {
@@ -162,6 +163,7 @@ pub fn main_convert(args: &[String]) -> i32 {
         clevel: -1,
         fasta: None,
         no_version: false,
+        n_threads: 0,
     };
     let mut mode = Mode::Copy;
     let mut infname: Option<String> = None;
@@ -215,6 +217,7 @@ pub fn main_convert(args: &[String]) -> i32 {
                 Err(e) => return fail(&e),
             },
             "no-version" => a.no_version = true,
+            "threads" => a.n_threads = crate::getopt::strtol(v.as_bytes(), 0).0 as i32,
             "regions-overlap" => match parse_overlap(&n, &v) {
                 Ok(x) => a.reg_overlap = x,
                 Err(e) => return fail(&e),
@@ -263,6 +266,7 @@ fn open_vcf(a: &Args, infname: &str) -> Result<(Source, Option<Filter>), String>
             return Err(format!("{}\n", e));
         }
     };
+    src.r.set_threads(a.n_threads);
     src.reg_overlap = a.reg_overlap;
     src.tgt_overlap = a.tgt_overlap;
     let mut filt = None;
@@ -274,7 +278,7 @@ fn open_vcf(a: &Args, infname: &str) -> Result<(Source, Option<Filter>), String>
 
 fn create_writer(a: &Args) -> Result<Writer, String> {
     let (mode, level) = set_wmode(a.otype, &a.out, a.clevel)?;
-    Writer::create(&a.out, mode, level).map_err(|e| format!("Can't write to \"{}\": {}\n", a.out, strerror(&e)))
+    Writer::create(&a.out, mode, level, a.n_threads).map_err(|e| format!("Can't write to \"{}\": {}\n", a.out, strerror(&e)))
 }
 
 /// The end of the input: the synced reader's errnum is an error() (the output is never closed).

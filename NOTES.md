@@ -410,7 +410,7 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   too), then bgzf_read's "Read block operation failed with error E after N of M bytes" (the bytes of the read the
   caller asked for: bam_read1's 4, 32, ...; bcf_read1's 32, shared, indiv) or bgzf_peek's; getline (SAM, VCF text) adds
   nothing. fp->errcode then fails later reads and the close: view's "error closing ...: -1", bcftools view's
-  "[E::bcf_sr_destroy1] Error on closing". With `-@` (`--threads` for bcftools view and index) htslib's reader thread
+  "[E::bcf_sr_destroy1] Error on closing". With `-@` (`--threads` for bcftools view, index, concat and convert) htslib's reader thread
   meets the cut silently and the read fails with error 4: only bgzf_read's line. samtools merge reads its inputs on
   the calling thread: the port still decodes BAM inputs on `-@` threads but reports the cut as without them, and
   parses SAM inputs on one thread. BGZF SAM is read as without threads everywhere (Deliberate differences). How far
@@ -578,6 +578,15 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   ("verbosity set to", "checking", "opened", "is sequence data", "has N targets", the EOF verdict), as the C. An empty
   input (nothing at all, not even a BGZF EOF block) is htslib's empty format: the header read fails before any BGZF
   read, so view/flagstat/idxstats on an empty pipe no longer warn that the EOF marker is absent.
+- `--threads` in bcftools (since 0.2.5; before, only the reports of a damaged input followed it): view, filter, concat,
+  convert, call and mpileup compress the output's BGZF blocks on that many threads (`BgzfOut`, as `-@` in samtools),
+  and view, index, filter, concat, convert and call inflate the input's blocks on as many (`vcf/io.rs` `Inflater`:
+  the command reads the blocks, a `Pool` inflates them, and they are taken in order). bcftools gives filter's and
+  call's threads to the output only; here the input gets them too, and a cut block is still reported as bcftools
+  reports it there, as without threads. Blocks, offsets and bytes are the same with any number. 1.5M records, one
+  sample, Apple M4 Pro, `--threads 4`, seconds (bcftools / before / now): `view -Ob` of a BCF 0.43 / 1.83 / 0.34,
+  `concat -Oz` of two .vcf.gz 1.46 / 6.06 / 0.97, `view -Oz` of a .vcf.gz 1.07 / 2.83 / 1.07. Records are still parsed
+  and formatted on one thread. `sort --threads` is taken and does nothing.
 - Reading VCF text: a record is read into the buffers of the one before it (`Record::reset`), as `bcf_clear` keeps them
   and as the port did for BCF; the FORMAT columns' buffers are kept from line to line (`FmtScratch`), and lists of up to
   16 numbers need no allocation. rlen comes from the packed record, as the C's get_rlen takes it, so a record that is

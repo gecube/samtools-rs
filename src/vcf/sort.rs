@@ -692,7 +692,7 @@ fn run(o: &Opts) -> Result<usize, Stop> {
     // merge_to_output
     let out = &o.out;
     let (mode, level) = set_wmode(o.otype, out, o.level).map_err(Stop::Error)?;
-    let mut w = match Writer::create(out, mode, level) {
+    let mut w = match Writer::create(out, mode, level, 0) {
         Ok(w) => w,
         Err(e) => {
             hts_open_error(out, &e);
@@ -899,7 +899,7 @@ mod tests {
     fn empty_alleles() {
         let d = Dir::new("empty");
         let h = Header::parse(b"##fileformat=VCFv4.2\n##contig=<ID=1>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n").unwrap();
-        let mut w = Writer::create(&d.p("in.bcf"), 'u', -1).unwrap();
+        let mut w = Writer::create(&d.p("in.bcf"), 'u', -1, 0).unwrap();
         w.write_header(&h).unwrap();
         for (i, al) in ["A /", "A ", "A *", " ", "A", "B", "a *", "* C", "/ C", " C"].iter().enumerate() {
             let mut r = Record { id: format!("r{i}").into_bytes(), qual: super::super::rec::FLOAT_MISSING, ..Record::default() };
