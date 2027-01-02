@@ -344,6 +344,8 @@ struct Conf {
     no_del: i32,
     no_ends: bool,
     in_reference: Option<String>,
+    /// --input-fmt-option filter=
+    in_filter: Option<Vec<u8>>,
 }
 
 /// mplp_ref_t: three cached sequences, slot 0 the current tid.
@@ -968,6 +970,7 @@ fn mpileup(conf: &Conf, files: &[String], idx_files: Option<&[String]>) -> i32 {
                 return exit_fail();
             }
         };
+        rd.set_filter(conf.in_filter.as_deref());
         if let Rd::Cram(c) = &mut rd {
             c.decode_md = 0;
         }
@@ -1438,6 +1441,7 @@ pub fn mpileup_main(args: &[Vec<u8>]) -> i32 {
         no_del: 0,
         no_ends: false,
         in_reference: None,
+        in_filter: None,
     };
     let usage = |c: &Conf| {
         print_usage(c.max_depth, c.min_mq, c.min_baseq, c.rflag_require, c.rflag_filter);
@@ -1562,7 +1566,7 @@ pub fn mpileup_main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             c if c == b'a' as i32 => conf.all += 1,
-            1001 => match crate::alnout::input_fmt_option("mpileup", &a, &mut conf.in_reference) {
+            1001 => match crate::alnout::input_fmt_option("mpileup", &a, &mut conf.in_reference, &mut conf.in_filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => return usage(&conf),
                 Err(crate::alnout::InOptErr::Unsupported) => return 1,

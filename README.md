@@ -80,12 +80,13 @@ cuts a region the way samtools does, also byte for byte: the containers inside i
 and the region's reads encoded again (`-f` copies those whole instead); `-p N/M` takes part N of M of the containers,
 `-r '#:A-B'` containers by number, and `-q` counts them.
 
-Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge and reheader), SAM text or FASTQ/FASTA, CRAM
-output only from `view`, `import`, `markdup` and `sort`. BAM indexes are read and written as BAI or CSI (`index -c`,
-`index -m INT` since 0.2.5). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
-besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
-(`STATUS.md` in hts-conformance); `view` from or to SAM text takes 11 to 48% fewer cycles (NOTES.md), but SAM input
-with thousands of contigs in its header several times more.
+Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for reheader), SAM text or FASTQ/FASTA, CRAM
+output only from `view`, `import`, `markdup`, `sort` and `merge`. BAM indexes are read and written as BAI or CSI
+(`index -c`, `index -m INT` since 0.2.5). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
+besides `index`, `map` and `version`. Of `--input-fmt-option`, `reference=` and `filter=` are taken by every command
+that reads alignments, `required_fields=` by `view`; the others are refused. Speed matches samtools on the slice 1–2
+commands measured, with the same `-@` (`STATUS.md` in hts-conformance); `view` from or to SAM text takes 11 to 48%
+fewer cycles (NOTES.md), but SAM input with thousands of contigs in its header several times more.
 
 `markdup` keeps every read at a position in memory until it has passed it, as samtools does: 40 million reads at one
 position take tens of GB ([samtools#2296](https://github.com/samtools/samtools/issues/2296)).

@@ -1078,6 +1078,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
     let mut nthreads = 0usize;
     let mut tmp_prefix: Option<String> = None;
     let mut reference: Option<String> = None;
+    let mut filter: Option<Vec<u8>> = None;
     let mut out_fmt = OutFmt::Auto;
     // sam_order as the options leave it: -M, -I and --template-coordinate (which this port does not sort by) set
     // `other` to the option's name, -n/-N clear it; -t then turns QueryName into TagQueryName, the rest into
@@ -1190,7 +1191,7 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
                 usage();
                 return 1;
             }
-            1005 => match crate::alnout::input_fmt_option("sort", &a, &mut reference) {
+            1005 => match crate::alnout::input_fmt_option("sort", &a, &mut reference, &mut filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => {
                     usage();
@@ -1271,6 +1272,8 @@ pub fn sort_main(args: &[Vec<u8>]) -> i32 {
             return 1;
         }
     };
+    // samtools opens its temporary files with the filter too; every record in them has passed it.
+    rd.set_filter(filter.as_deref());
     // bam_sort_core_ext: a pool of n_threads on the input when n_threads > 1.
     if n_threads > 1 {
         rd.set_cram_threads(n_threads, crate::cram::qsize_pool(n_threads));
@@ -2253,6 +2256,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         lo("template-coordinate", No, 2),
         lo("output-fmt", Required, b'O' as i32),
         lo("input-fmt", Required, 1000),
+        lo("input-fmt-option", Required, 1005),
         lo("reference", Required, 1001),
         lo("write-index", No, 1002),
         lo("verbosity", Required, 1003),
@@ -2279,6 +2283,10 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     let mut no_pg = false;
     let mut write_index = false;
     let mut nthreads = 0usize;
+    let mut filter: Option<Vec<u8>> = None;
+    // --reference is the CRAM inputs' reference, and a CRAM output's (sam_opts.c adds it to ga.in and ga.out)
+    let mut reference: Option<String> = None;
+    let mut out_ref: Option<String> = None;
     let mut seed: i64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     for (c, a) in p.opts {
         let a = a.unwrap_or_default();
@@ -2333,6 +2341,14 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
                     return 1;
                 }
             }
+            1005 => match crate::alnout::input_fmt_option("merge", &a, &mut reference, &mut filter) {
+                Ok(()) => {}
+                Err(crate::alnout::InOptErr::Bad) => {
+                    usage();
+                    return 1;
+                }
+                Err(crate::alnout::InOptErr::Unsupported) => return 1,
+            },
             c if c == b'O' as i32 => {
                 if oo.output_fmt(&a).is_err() {
                     usage();
@@ -2342,11 +2358,21 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
                     Some(b"bam") => OutFmt::Bam,
                     Some(b"sam") => OutFmt::Sam,
                     Some(b"sam.gz") => OutFmt::SamGz,
+                    Some(b"cram") => OutFmt::Cram,
                     _ => {
                         eprintln!("samtools merge: output format not supported by this port");
                         return 1;
                     }
                 };
+            }
+            // --input-fmt is declared with '-' in SAM_OPT_GLOBAL_OPTIONS: getopt_long returns '?' for it.
+            1000 => {
+                usage();
+                return 1;
+            }
+            1001 => {
+                reference = Some(String::from_utf8_lossy(&a).into_owned());
+                out_ref = reference.clone();
             }
             _ => {
                 eprintln!("samtools merge: option not supported by this port");
@@ -2394,22 +2420,36 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     let mut hdrs = Vec::with_capacity(n);
     let mut trans = Vec::with_capacity(n);
     let mut resetorder = false;
+    let (mut refs, mut refs_out): (Option<std::sync::Arc<crate::cram::refs::Refs>>, _) = (None, None);
+    let mut refs_out_shared = true;
     for f in &operands {
         let (kind, compressed, mut src) = match crate::textin::open_detect(f) {
             Ok(s) => s,
             Err(e) => {
+                let e = crate::cram::writer::strerror(&e);
+                hts_err!("[E::hts_open_format] Failed to open file \"{f}\" : {e}");
                 eprintln!("samtools merge: fail to open \"{f}\": {e}");
                 return 1;
             }
         };
-        if src.peek(6).map(crate::cram::is_cram).unwrap_or(false) {
-            eprintln!("samtools merge: CRAM input is not supported by this port");
-            return 1;
-        }
+        let cram = src.peek(6).map(crate::cram::is_cram).unwrap_or(false);
         // samtools decompresses merge inputs on the calling thread; with -@ the port also reads them
         // with the multithreaded reader (same records, faster).
         let th = nthreads.min(2);
-        let hin = if kind == crate::textin::Kind::Sam {
+        let hin = if cram {
+            // Decoded on this thread, as in samtools: a slice that fails is then reported when the merge comes to it.
+            let c = crate::cram::CramReader::open(src, f).and_then(|mut c| match &reference {
+                Some(r) if c.set_reference(r).is_err() => Err(crate::hts::bad_reference(f)),
+                _ => Ok(c),
+            });
+            match c {
+                Ok(c) => Some((c.header(), Rd::Cram(Box::new(c)))),
+                Err(e) => {
+                    eprintln!("samtools merge: fail to open \"{f}\": {}", crate::hts::strerror_text(e));
+                    return 1;
+                }
+            }
+        } else if kind == crate::textin::Kind::Sam {
             // SAM is parsed as samtools parses merge inputs: on one thread (sam_set_threads would change how a
             // line that does not parse is lost).
             crate::samin::SamIn::with_threads(src, compressed, 0).ok().and_then(|mut s| s.read_header().ok().map(|h| (h, Rd::Sam(s))))
@@ -2417,7 +2457,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
             let mut rd = Bgzf::new_st_errors(src, th);
             Header::read(&mut rd).ok().map(|h| (h, Rd::Bam(rd)))
         };
-        let (mut hin, rd) = match hin {
+        let (mut hin, mut rd) = match hin {
             Some(h) => h,
             None => {
                 eprintln!("samtools merge: failed to read header from \"{f}\"");
@@ -2431,6 +2471,23 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         if t.lost_coord_sort && order == Order::Coordinate {
             eprintln!("[bam_merge_core] Order of targets in file {f} caused coordinate sort to be lost");
             resetorder = true;
+        }
+        rd.set_filter(filter.as_deref());
+        // CRAM files with the same targets share their reference sequences (CRAM_OPT_SHARED_REF), and if all the
+        // inputs have them, so does a CRAM output.
+        if (t.lost_coord_sort && order == Order::Coordinate) || trans.first().is_some_and(|t0: &Trans| t0.tid_trans != t.tid_trans) {
+            refs = None;
+            refs_out_shared = false;
+        } else {
+            if let Rd::Cram(c) = &mut rd {
+                match &refs {
+                    Some(r) => c.share_refs(r),
+                    None => refs = Some(c.refs().clone()),
+                }
+            }
+            if refs_out.is_none() {
+                refs_out = refs.clone();
+            }
         }
         trans.push(t);
         hdrs.push(hin);
@@ -2478,7 +2535,7 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
     }
     let lvl = oo.level(if level >= 0 { Some(level.min(9) as u8) } else { None });
     let threads = if uncomp { 0 } else { nthreads };
-    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads, oo.sam_bgzf, None) {
+    let mut sink = match Sink::open(&fnout, out_fmt, lvl, threads, oo.sam_bgzf, Some((&oo, out_ref))) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("samtools merge: failed to create \"{fnout}\": {e}");
@@ -2494,7 +2551,16 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
         return 1;
     }
     // auto_index: no message of merge's own when there is no index to write (standard output).
-    let out_idx = if write_index {
+    let out_idx = if !write_index {
+        None
+    } else if let Some(r) = sink.cram_auto_index(&fnout) {
+        // a CRAM's .crai: kept by the writer and written at close
+        if r.is_err() {
+            let _ = sink.close();
+            return 1;
+        }
+        None
+    } else {
         match crate::alnout::auto_index(&fnout, sink.is_bgzf(), true) {
             Some(i) => Some(i),
             None => {
@@ -2502,9 +2568,10 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
                 return 1;
             }
         }
-    } else {
-        None
     };
+    if let (Sink::Cram(o), true, Some(r)) = (&mut sink, refs_out_shared, &refs_out) {
+        o.share_refs(r);
+    }
     let mut check = out_idx.as_ref().map(|i| crate::alnout::IdxCheck::new(&hout, i.1, matches!(sink, Sink::Bam(..))));
     // Heap merge: smallest (key, file, record index) first.
     loop {
@@ -2557,6 +2624,109 @@ pub fn merge_main(args: &[Vec<u8>]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two contigs of 200 bases, c and d.
+    const C: &str = "GGATCACAGTCTACACTGCTCACTCCAACCCCGGCCCCTGAGTCCGAGGAGAGGGTGCTTCAGAGTATGTATACCACTGGGTAGGATACGGCGGAGGGCA\
+        CGTCAATACGGTTCAATGCCCTACTGCATGCTCTTGTGGTTCATCTGCATGGAGAGGGTGGGCATGGGTGGGGGTGCTGGCCCGTGATCTGGACCTCCCA";
+    const D: &str = "TCCACAGCTCATTGTACCGAGTGTAGAGAGGGGCTTGTCCTTCCAGATAGCGTTTCTGTTTCGGTGTAGGTGCTAATCGACTATGCTACTGCGGTTAACG\
+        GGGATGGCAAGTACATTTTTTCGTAGATGTGCCTTGCTAACGAAAGTATTAAACACGTCCCTCACAATAGAATCATAGTTGGACGCGCGACGGCCGTTCC";
+
+    fn run(main: fn(&[Vec<u8>]) -> i32, a: &[&str]) -> i32 {
+        main(&a.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>())
+    }
+
+    /// A directory with two sorted files of three reads each as 1/2.sam, .bam, .cram (against a.fa) and .nr.cram
+    /// (without a reference), and b.fa, which has the two contigs' sequences the other way round.
+    fn merge_inputs(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("samtools-rs-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+        for (f, c, d) in [("a.fa", C, D), ("b.fa", D, C)] {
+            std::fs::write(p(f), format!(">c\n{c}\n>d\n{d}\n")).unwrap();
+            std::fs::write(p(&format!("{f}.fai")), "c\t200\t3\t200\t201\nd\t200\t207\t200\t201\n").unwrap();
+        }
+        for (i, sm, reads) in [(1, "x", [("r1", "c", 1), ("r2", "c", 50), ("r3", "d", 7)]), (2, "y", [("q1", "c", 20), ("q2", "d", 1), ("q3", "d", 90)])] {
+            let mut t = format!("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:200\n@SQ\tSN:d\tLN:200\n@RG\tID:g\tSM:{sm}\n");
+            for (n, c, pos) in reads {
+                t += &format!("{}\tRG:Z:g\n", line(n, c, pos));
+            }
+            let sam = p(&format!("{i}.sam"));
+            std::fs::write(&sam, t).unwrap();
+            let view = |o: String, a: &[&str]| assert_eq!(run(crate::view::main, &[&["view", "--no-PG", "-o", &o], a, &[&sam]].concat()), 0);
+            view(p(&format!("{i}.bam")), &["-b"]);
+            view(p(&format!("{i}.cram")), &["-C", "-T", &p("a.fa")]);
+            view(p(&format!("{i}.nr.cram")), &["-C", "--output-fmt-option", "no_ref=1"]);
+        }
+        d
+    }
+
+    /// A read's SAM line up to the tags.
+    fn line(n: &str, c: &str, pos: usize) -> String {
+        let seq = if c == "c" { C } else { D };
+        format!("{n}\t0\t{c}\t{pos}\t60\t20M\t*\t0\t0\t{}\t{}", &seq[pos - 1..pos + 19], "I".repeat(20))
+    }
+
+    /// merge reads CRAM, alone and together with BAM and SAM: the header and records are samtools 1.25's (MD and NM
+    /// computed for the reads that come from a CRAM, M5 and UR when the first file has them).
+    #[test]
+    fn merge_reads_cram() {
+        let d = merge_inputs("mergecram");
+        let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+        let reads = [("r1", "c", 1), ("q1", "c", 20), ("r2", "c", 50), ("q2", "d", 1), ("r3", "d", 7), ("q3", "d", 90)];
+        for (a, b) in [("1.cram", "2.cram"), ("1.cram", "2.bam"), ("1.bam", "2.cram"), ("1.sam", "2.cram"), ("1.nr.cram", "2.cram"), ("1.bam", "2.sam")] {
+            let m5 = |m: &str| if a == "1.cram" { format!("\tM5:{m}\tUR:{}", p("a.fa")) } else { String::new() };
+            let (mc, md) = (m5("e8ecb131ae930d437fd93bdff81342a5"), m5("a045f65a079531ebd501aa91334056e0"));
+            let mut want = format!("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:200{mc}\n@SQ\tSN:d\tLN:200{md}\n@RG\tID:g\tSM:x\n@RG\tID:g-055424A4\tSM:y\n");
+            for (n, c, pos) in reads {
+                let (f, rg) = if n.starts_with('r') { (a, "g") } else { (b, "g-055424A4") };
+                let md = if f.len() == 6 && f.ends_with(".cram") { "\tMD:Z:20\tNM:i:0" } else { "" };
+                want += &format!("{}{md}\tRG:Z:{rg}\n", line(n, c, pos));
+            }
+            for extra in [&[][..], &["--reference", &p("a.fa")], &["-@", "2"]] {
+                let o = p("o.sam");
+                assert_eq!(run(merge_main, &[&["merge", "--no-PG", "-s", "1", "-f", "-o", &o], extra, &[&p(a), &p(b)]].concat()), 0);
+                assert_eq!(std::fs::read_to_string(&o).unwrap(), want, "{a} {b} {extra:?}");
+            }
+        }
+        // the wrong reference, none at all, and --input-fmt, which is merge's usage
+        let (c1, c2) = (p("1.cram"), p("2.cram"));
+        for bad in [["--reference", &p("b.fa")], ["--reference", &p("nope.fa")], ["--input-fmt", "cram"]] {
+            assert_eq!(run(merge_main, &["merge", "-f", bad[0], bad[1], "-o", &p("o.sam"), &c1, &c2]), 1, "{bad:?}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// merge writing CRAM: the bytes of samtools 1.25's files, but for the file definition's id (the output's name).
+    #[test]
+    fn merge_writes_cram() {
+        let d = merge_inputs("mergecramout");
+        let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+        let merge = |a: &[&str]| run(merge_main, &[&["merge", "--no-PG", "-s", "1", "-f", "-o", &p("o.cram")], a].concat());
+        for (a, len, md5) in [(&["--write-index", "--output-fmt-option", "no_ref=1"][..], 965, "8ae5bbd3dd9502892b40299d96af4fe6"), (&[], 1016, "7f6c5b652aafae6c1de64ed6fa2fa1ce")] {
+            for threads in [&[][..], &["-@", "2"]] {
+                assert_eq!(merge(&[a, threads, &[&p("1.nr.cram"), &p("2.nr.cram")]].concat()), 0);
+                let mut o = std::fs::read(p("o.cram")).unwrap();
+                o[6..26].fill(0);
+                let hex: String = crate::cram::md5::md5(&o).iter().map(|x| format!("{x:02x}")).collect();
+                assert_eq!((o.len(), hex.as_str()), (len, md5), "{a:?} {threads:?}");
+            }
+        }
+        let mut crai = String::new();
+        std::io::Read::read_to_string(&mut crate::textin::Gunzip::new(std::fs::File::open(p("o.cram.crai")).unwrap()).unwrap(), &mut crai).unwrap();
+        assert_eq!(crai, "0\t1\t69\t209\t189\t152\n1\t1\t109\t568\t189\t152\n");
+        // The output is encoded against the first CRAM's reference when every input has the same targets, whatever
+        // reference= it was given for itself: with b.fa the header keeps the input's M5 and the file is a.fa's.
+        let out = format!("reference={}", p("b.fa"));
+        let out = ["--output-fmt-option", out.as_str()];
+        assert_eq!(merge(&[&out[..], &[&p("1.cram"), &p("2.bam")]].concat()), 0);
+        for (r, want) in [("a.fa", 0), ("b.fa", 1)] {
+            assert_eq!(run(crate::view::main, &["view", "-T", &p(r), "-o", &p("v.sam"), &p("o.cram")]), want, "{r}");
+        }
+        // a BAM first: the header has b.fa's M5, which the CRAM's reference does not match
+        assert_eq!(merge(&[&out[..], &[&p("1.bam"), &p("2.cram")]].concat()), 1);
+        assert_eq!(merge(&[&out[..], &[&p("1.bam"), &p("2.bam")]].concat()), 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn rec(tid: i32, pos: i64, flag: u16) -> Record {
         Record { tid, pos, flag, ..Default::default() }

@@ -197,6 +197,11 @@ impl Header {
         Header { text: Vec::new(), names: self.names.clone(), lens: self.lens.clone(), hrecs: None }
     }
 
+    /// A copy whose text is this header's as it stands.
+    pub fn copy(&self) -> Header {
+        Header { text: self.out_text().into_owned(), names: self.names.clone(), lens: self.lens.clone(), hrecs: None }
+    }
+
     pub fn n_targets(&self) -> i32 {
         self.names.len() as i32
     }
@@ -375,6 +380,8 @@ pub enum ReadErr {
     Io,
     /// sam_read1_bam: tid or mtid past the header's targets or below -1 (-3, errno ERANGE).
     Range,
+    /// sam_read1: the input's filter expression could not be evaluated (-2).
+    Filter,
 }
 
 #[inline]

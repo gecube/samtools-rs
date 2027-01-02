@@ -231,6 +231,8 @@ pub struct CramReader {
     /// Only the records' reference ids and flags are read (read_tid_flag): the decoding threads check that each
     /// record converts but do not convert them.
     count_only: bool,
+    /// fp->filter: the records it is not true for are passed over (read).
+    pub filter: Option<Box<crate::expr::InFilter>>,
 }
 
 /// Peeks at a stream: is it CRAM (hts_detect_format's "CRAM" magic with a version byte)?
@@ -323,6 +325,7 @@ impl CramReader {
             index: None,
             mt: None,
             count_only: false,
+            filter: None,
         })
     }
 
@@ -363,6 +366,19 @@ impl CramReader {
             m.env = None;
         }
         r
+    }
+
+    /// cram_get_refs: this file's references, for others to share.
+    pub fn refs(&self) -> &Arc<refs::Refs> {
+        &self.refs
+    }
+
+    /// CRAM_OPT_SHARED_REF: reads against the sequences `of` holds, each loaded once for all the files that share it.
+    pub fn share_refs(&mut self, of: &refs::Refs) {
+        self.refs = Arc::new(self.refs.sharing(of));
+        if let Some(m) = &mut self.mt {
+            m.env = None;
+        }
     }
 
     /// sanitise_SQ_lines: an @SQ LN that disagrees with the loaded reference takes the reference's length.
@@ -888,6 +904,21 @@ impl CramReader {
 
     /// sam_read1 on a CRAM: Ok(true) a record, Ok(false) EOF, Err on failure (htslib's -2).
     pub fn read(&mut self, b: &mut Record) -> Result<bool, ReadErr> {
+        loop {
+            if !self.read_any(b)? {
+                return Ok(false);
+            }
+            let Some(mut f) = self.filter.take() else { return Ok(true) };
+            let pass = f.passes(|| self.header(), b);
+            self.filter = Some(f);
+            if pass? {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// sam_read1_cram.
+    fn read_any(&mut self, b: &mut Record) -> Result<bool, ReadErr> {
         match self.get_seq() {
             Ok(Some(i)) => {
                 let s = self.slice.as_ref().unwrap();
