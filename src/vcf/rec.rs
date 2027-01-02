@@ -250,6 +250,11 @@ impl Record {
     }
 
     pub fn unpack(&mut self) {
+        self.unpack_samples(None);
+    }
+
+    /// bcf_unpack, and with `keep` bcf_subset_format: only the samples marked get into the FORMAT fields.
+    pub fn unpack_samples(&mut self, keep: Option<&[bool]>) {
         if self.unpacked {
             return;
         }
@@ -333,9 +338,19 @@ impl Record {
             f.typ = t;
             f.n = n;
             f.data.clear();
-            f.data.extend_from_slice(&q[..ln]);
+            match keep {
+                Some(keep) if ln > 0 => {
+                    for (x, _) in q[..ln].chunks_exact(f.size()).zip(keep).filter(|(_, k)| **k) {
+                        f.data.extend_from_slice(x);
+                    }
+                }
+                _ => f.data.extend_from_slice(&q[..ln]),
+            }
             q = &q[ln..];
             i += 1;
+        }
+        if let Some(keep) = keep {
+            self.n_sample = keep.iter().take(self.n_sample).filter(|&&k| k).count();
         }
         while self.fmt.len() > i {
             let f = self.fmt.pop().unwrap();

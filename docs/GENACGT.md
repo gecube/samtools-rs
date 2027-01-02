@@ -46,7 +46,7 @@ index's bytes and the SAM's are compared (the @PG line included); `[M::...]` pro
 | Covered (GenACGT's arguments) | Not covered |
 |---|---|
 | samtools `view` (`-L` and `-M`, the mixed-sample split's, since 0.2.0), `index` (BAI; CSI with `-c` and `-m` since 0.2.5), `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import`, `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit; since 0.1.4, BAQ since 0.1.5), `coverage` (since 0.1.4) | |
-| bcftools `view`, `query`, `index`, `sort`, `concat` (with `--naive`), `filter`, `mpileup`, `call`, `convert --gvcf2vcf` (since 0.1.4), `consensus` (since 0.2.0: the mitochondrion's sequence, every option) | the other `convert` modes |
+| bcftools `view`, `query`, `index`, `sort`, `concat` (with `--naive`), `filter`, `mpileup`, `call`, `convert --gvcf2vcf` (since 0.1.4), `consensus` (since 0.2.0: the mitochondrion's sequence, every option) | the other `convert` modes; `query` of several files at once (`-v LIST` works) and with functions in its format (`%MAX(AD)`) |
 | BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup, and `cat` since 0.2.0, with `-r`/`-p`/`-q` since 0.2.2; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, by `sort` since 0.1.8, and read and written by `merge` after 0.2.4: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of the others, and the `small`/`archive` profiles; CRAM into reheader |
 | minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
@@ -68,7 +68,9 @@ After 0.2.4 `bcftools sort` keeps to `-m` (768M by default, as bcftools) and put
 0.2.4 it held the whole input in memory, 2 GB for 1.5M records. It prints bcftools' lines on stderr now (`Writing to
 DIR`, `Merging N temporary files`, `Done`, `Cleaning`), and a sort that is killed leaves no temporary files behind.
 `bcftools view`, `filter`, `concat` and `sort` also fail when the last piece of the output cannot be written (a full
-disk); they used to end with exit status 0.
+disk); they used to end with exit status 0. After 0.2.4 `-W[=csi|tbi]` (`--write-index`) works
+in `view`, `filter`, `concat`, `sort`, `call`, `mpileup` and `convert`: the index is written with the output, the same
+bytes as bcftools', so `bcftools index` need not read the output again.
 
 ## The mitochondrion's sequence: `bcftools consensus` (since 0.2.0)
 

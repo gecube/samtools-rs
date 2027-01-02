@@ -30,7 +30,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
 | `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell` |
 | `htslog.rs` | hts_log's level (`hts_verbose`), `hts_log_warning`, `perror`: apart from hts.rs so that minibwa's BAM output can take bam.rs and hrecs.rs without the input plumbing (bam.rs reads through a `BamRead` trait, hts.rs's `Bgzf` its implementation) |
-| `samparse.rs` | sam.c `sam_parse1`, `aux_parse`, `sam_parse_B_vals`; hts.c `hts_str2uint`/`hts_str2int` (from samin.rs, for the same reason) |
+| `samparse.rs` | sam.c `sam_parse1`, `aux_parse`, `sam_parse_B_vals`; hts.c `hts_str2uint`/`hts_str2int`; textutils.c `hts_strprint` (from samin.rs, for the same reason) |
 | `seqtext.rs` | sam_internal.h `nibble2base_default`, simd.c `nibble2base_neon`, sam.c `add33` and sam_parse1's `COPY_MINUS_N` and base packing, hts.c `seq_nt16_table`/`seq_nt16_str` |
 | `fixmate_core.rs` | bam_mate.c's record work (`sync_mate`, `sync_mq_mc`, `add_mate_score`, `template_coordinate`'s ct, the sanitizer `bam_sanitize`, a template's fixing) and `Mating`, bam_mating_core's grouping for records handed over one by one (fixmate.rs keeps the command) |
 | `out.rs` | bgzf.c writing: `bgzf_write` (BGZF_BLOCK_SIZE blocks), `bgzf_flush_try` (a record starts a new block when it does not fit), `bgzf_compress` (libdeflate at htslib's level map), `bgzf_close` (EOF block); with threads `bgzf_mt` / `bgzf_thread_pool` (blocks deflated on a pool, written in order; several files on one pool) |
@@ -58,7 +58,8 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `cram/fqzcomp.rs` | htscodecs fqzcomp_qual.c `fqz_decompress` (`fqz_read_parameters`, `read_array`, `fqz_update_ctx`, `decompress_new_read`) |
 | `cram/tok3.rs` | htscodecs tokenise_name3.c `tok3_decode_names`, `decode_name` |
 | `cram/bz2.rs`, `cram/md5.rs` | bzip2 blocks through the platform libbz2 (`BZ2_bzBuffToBuffDecompress`); MD5 for the slice reference checksums |
-| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
+| `vcf/query.rs` | bcftools vcfquery.c, convert.c's format expressions (without the functions of `-i`/`-e` and the tags only vcfconvert.c uses), smpl_ilist.c with SMPL_REORDER, kfunc.c `kf_betai` |
+| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfindex.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
 | `vcf/sort.rs` | bcftools vcfsort.c: `main_sort`, `parse_mem_string`, `init`, `buf_push` with `pack_bcf_data`'s sizes, `cmp_packed_bcf_pos_ref_alt_stable`, `buf_flush`, `do_partial_merge`, `merge_blocks` with `cmp_bcf_pos_ref_alt`, `merge_to_output`; reheader.c `init_tmp_prefix` |
 | `vcf/consensus.rs` | bcftools consensus.c, all of it: `main_consensus` (options, usage), `init_data`, `init_region`, `next_vcf_line`, `unread_vcf_line`, `flush_fa_buffer`, `apply_absent`, `freeze_ref`, `mark_del`/`mark_ins`/`mark_snv`, `iupac_init`/`iupac_add_gt`/`iupac_set_allele`, `apply_variant`, `mask_region`, `consensus`, `init_chain`, `push_chain_gap`, `print_chain`; bcftools.h `iupac2bitmask`, `bitmask2iupac`; smpl_ilist.c `smpl_ilist_init`; regidx.c `regidx_init` (the parser its file name picks), `regidx_parse_bed`, `regidx_parse_vcf`, `regitr_overlap` (over regidx.rs); synced_bcf_reader.c with one reader and require_index: `bcf_sr_add_reader`'s checks in their order, `bcf_sr_set_regions` after the reader, `_readers_next_region`, `_reader_seek`, `reader_fill_buffer` (a position at a time, the regions overlap), `bcf_sr_next_line`, `bcf_sr_strerror`; vcf.c `bcf_set_variant_type` (with its length), `bcf_set_variant_types`, `bcf_get_variant_type`, `bcf_has_variant_types` (the types kept in the record), `bcf_update_alleles_str`; bcftools rbuf.h (`rbuf_append`, `rbuf_shift`); bcf_sr_sort.c `bcf_sr_sort_next` for one reader |
 | `minibwa/main.rs` | minibwa r429 (lh3/minibwa 18bd00a) main.c: `main`, `usage`, `version` |
@@ -124,6 +125,30 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   port writes the same record from SAM and CRAM input, and the same line, without its tags, from BAM input to SAM;
   from BAM input to BAM or CRAM, and with `-S`, it leaves the record out
   (`markdup::tests::filtered_reads_at_the_end`). A file whose last record passes has none of this.
+
+- `markdup -t` or `-d` with a `-l` smaller than the soft clip at the start of a read (300 by default, so reads longer
+  than that): samtools writes reads that are still in a chain of duplicates, frees them and then follows the chain to
+  them. It reads freed memory, and mostly crashes or never ends
+  ([samtools#2468](https://github.com/samtools/samtools/issues/2468)). The port does not crash. As long as samtools
+  gets through, the output is samtools'; on 1,500 random inputs with `-l` 0, 5, 10, 20, 30, 50 and the default it was
+  the same in all 10,242 runs in which samtools reads no freed memory and ends. Where samtools would read a freed
+  record or go round in a circle the port leaves the read as it was marked when it was found to be a duplicate: its
+  flag, its `do` tag (which then may name a read that is itself a duplicate) and its `dt` tag. From there to the end
+  of the file it follows only links to reads that are still waiting (markdup.rs `KList::lost`). Every read is written
+  once, and the output does not depend on `-@`. Duplicates may be missed, as with any `-l` that is too small; `-l` of
+  at least the longest read finds them all.
+
+- `sort` leaves no temporary files behind. samtools removes them once they are merged, so a sort that is killed, by a
+  signal or by the reader of its output going away (`sort in.bam | head`), leaves all it has written: 12 files with
+  124 MB of a 126 MB BAM with `-m 30M` ([samtools#932](https://github.com/samtools/samtools/issues/932) is the same in
+  collate). The port removes each file's name as soon as it has made it and reads the file back through the handle it
+  wrote it with (tempfile.rs `TempFile`), so the space is given back however the process ends, by SIGKILL too; only a
+  kill between the two calls, microseconds apart, leaves an empty file. The names, the messages that name them, the
+  exit status, the signal it dies of and the output are samtools'. While sort runs the files do not show in the folder
+  (`lsof +L1` lists them). They stay open until they are merged, where samtools opens 32 or so at a time: never more
+  than the 65 that samtools needs at the most, and the same least `ulimit -n` at `-m 30M` and `-m 2M`, but up to 31
+  more than samtools at the peak of a sort that writes more than 65 of them. On a file system that does not remove an
+  open file they keep their names, and go when they are merged or sort fails.
 
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
   definition or the header container, nothing after the file definition, a major version above 4, a bad container
@@ -592,7 +617,17 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   reports it there, as without threads. Blocks, offsets and bytes are the same with any number. 1.5M records, one
   sample, Apple M4 Pro, `--threads 4`, seconds (bcftools / before / now): `view -Ob` of a BCF 0.43 / 1.83 / 0.34,
   `concat -Oz` of two .vcf.gz 1.46 / 6.06 / 0.97, `view -Oz` of a .vcf.gz 1.07 / 2.83 / 1.07. Records are still parsed
-  and formatted on one thread. `sort --threads` is taken and does nothing.
+  and formatted on one thread. `sort --threads` compresses its output that way too, as the C does.
+- `-W[=FMT]` (`--write-index`) in view, filter, concat, sort, call, mpileup and convert (since 0.2.5; before, sort
+  ignored it and the others refused it) writes the index while the output is written, as `init_index2` and
+  `bcf_idx_save` do (`vcf/csi.rs` `Writing`, `vcf/io.rs` `Writer::init_index` and `index_done`): a CSI, or a TBI of a
+  VCF, beside the output or where `##idx##FILE` says. Records are pushed at their place in the uncompressed data and
+  turned into file offsets when the blocks are written, so `--threads` changes nothing. The CSI of a VCF is not the
+  one `bcftools index` makes: -W counts its levels from the contigs' lengths (6 when the header gives none), index
+  always takes 8. Like the C's, a BCF, and any output with -W, can have only one record at POS 0 on a contig
+  ("Unsorted positions .. 1 followed by 0", exit status 255), while `bcftools index` of a VCF takes them. With
+  `view -H` and a compressed VCF, where bcftools 1.25 crashes or writes no index, the port writes one. `mpileup-call`
+  takes -W in the call part.
 - Reading VCF text: a record is read into the buffers of the one before it (`Record::reset`), as `bcf_clear` keeps them
   and as the port did for BCF; the FORMAT columns' buffers are kept from line to line (`FmtScratch`), and lists of up to
   16 numbers need no allocation. rlen comes from the packed record, as the C's get_rlen takes it, so a record that is
@@ -618,10 +653,8 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   bases at a time; tests check both against the C's loops. The qualities are plain loops, which the compiler makes
   vectors of; line ends and the tabs after the longer fields are found with memchr, as in the C; numbers are written two
   digits at a time, as kputuw does. A record read from text keeps its buffer for the next line, as a bam1_t does (each
-  line allocated one). Reference names are still looked up in the header one after another, where the C has a hash: with
-  3,366 contigs `view -h` of SAM takes nine times samtools' cycles. Billions of cycles, medians of 5 (Apple M4 Pro; 1.28M
-  reads of 100 to 150 bases, a 126 MB BAM or 410 MB of SAM; the long reads are 600 of up to 500,000 bases; the same
-  memory on one thread):
+  line allocated one). Billions of cycles, medians of 5 (Apple M4 Pro; 1.28M reads of 100 to 150 bases, a 126 MB BAM or
+  410 MB of SAM; the long reads are 600 of up to 500,000 bases; the same memory on one thread):
 
   | command | before | after | samtools 1.25 |
   |---|---|---|---|
@@ -631,6 +664,20 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   | view -b -1, SAM to BAM | 6.63 | 5.62 | 6.42 |
   | view -c, SAM | 1.87 | 0.80 | 1.35 |
   | view -h, SAM to SAM, long reads | 1.61 | 0.43 | 0.85 |
+- RNAME and RNEXT of SAM text are looked up as sam_parse1 does, in the header's hash of names, so that an @SQ line's
+  alternative names (AN:) lead to it too, an SN: of the same name first. They were searched for one after another, SN:
+  only: with `AN:1` on chr1 a read on `1` became unmapped. The table has a short hash function of its own (with Rust's
+  default one the commands below took 2 to 6% more), and the reference of the read before is tried first. A name that
+  is not there makes the read unmapped; the header never grows by it. The warning quotes it as hts_strprint does, cut
+  to fit 40 bytes. The digits 0 to 3 in SEQ are A, C, G and T (seq_nt16_table; they became N). Billions of cycles,
+  `view -h` of 300,000 reads of SAM, medians of 5 (Apple M4 Pro; the same memory):
+
+  | contigs in the header | before | after | samtools 1.25 |
+  |---|---|---|---|
+  | 1 | 0.282 | 0.280 | 0.524 |
+  | 25, reads in any order | 0.326 | 0.307 | 0.554 |
+  | 3,366, reads in order of position | 4.145 | 0.300 | 0.580 |
+  | 3,366, reads in any order | 4.154 | 0.312 | 0.617 |
 - Single-thread work besides: the name tokeniser no longer allocates per name, MD5 has its 64 steps written out,
   `cram_to_bam` writes in place.
 - The rANS Nx16 encoder's 32-state loops have NEON too (rans_enc_neon.rs), one loop for orders 0 and 1, which differ
@@ -746,12 +793,33 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   A small `-m` on a VCF in order is where the C stays cheaper: the port spends more on writing and reading the
   temporary files.
 
+### bcftools query
+
+- `-f` is parsed and printed as convert.c does it, messages included. A newline is added at the end when the format
+  has none anywhere, unless `-N` is given; before, the port never added one and did not know `-N`. `-u` prints "." for
+  undefined tags. `-s` and `-S` keep only those samples in the header and while reading (bcf_hdr_set_samples) and
+  print them in the order of the list, a name given twice twice.
+- Refused as "not supported by this port": in the format the functions of `-i`/`-e` (`%MAX(AD)`, `%SMPL_MAX(AD)`,
+  `%N_PASS(...)` and so on), `%VKX`, `%_GT_TO_PROB3`, `%_PL_TO_PROB3`, `%_GP_TO_PROB3`, `%_GT_TO_HAP`, `%_GT_TO_HAP2`;
+  and several files at once, which the C pairs by position and allele (the port used to read the first and ignore the
+  others). `-v LIST`, one file after the other, works.
+- Three odd inputs have a plain answer in the port: `%RSX` of an ID shorter than two characters is 00000000 (the C
+  prints what an earlier, longer ID has left behind), `%TBCSQ` skips a consequence the
+  record does not have, and a backslash at the very end of the format is dropped.
+- `-s` or `-S` with `--force-samples` when none of the names is in the header but one is up to its first space: the C
+  prints "." for that sample, the port no sample.
+- A failing write gives the C's message and status 255: "[query_vcf] Error: cannot write to ..." when it fails on the
+  way, "[main_vcfquery] Error: close failed .. ..." when all of it fits stdio's buffer and only the last flush fails.
+- `-i`/`-e` in all commands: GT="mis" takes a genotype with one missing allele too, the classes rr, ra, aa, aA, r and
+  a are known, && and || keep the samples the C keeps, numbers are compared as floats, a string that is not there
+  differs from every value, and a name that is both INFO and FORMAT is an error. TAG[n] of a FORMAT tag (sample n in
+  the C) is refused; it was read as the tag of all samples.
+
 ### bcftools consensus
 
 - Every option of consensus.c is ported (`-c`, `-a`, `-e`/`-i`, `-f`, `-H` in all its forms, `-I`, `--mark-del`,
   `--mark-ins`, `--mark-snv`, `-m` and `--mask-with`, `-M`, `-o`, `-p`, `--regions-overlap`, `-s`, `-S`, `-v`); none
-  is refused. `-i`/`-e` take filter.rs's expressions, the subset view and filter take, with its messages (an undefined
-  tag reads "No such tag in the header" where filter.c names itself and a line number).
+  is refused. `-i`/`-e` take filter.rs's expressions, the subset view and filter take, with its messages.
 - The FASTA is read a line at a time as bgzf_getline reads it (plain, gzip or BGZF, a file or `-`; with no `-f` and
   stdin not a terminal, stdin), and every line goes through consensus.c's own buffer, its flushes (60 bases a line, only
   up to the last frozen position until the sequence ends) and its frozen position, so the output, where it stops on an

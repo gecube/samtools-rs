@@ -7,7 +7,7 @@ use super::b2b_indel::gap_prep;
 use super::baq::{Realn, RealnJob, SEQ_NT16_TABLE, realn_finish, realn_prepare, sam_cap_mapq, sam_prob_realn};
 use super::hdr::Header as VHeader;
 use super::fuse::{MpOut, SnpSite};
-use super::io::Writer;
+use super::io::{IndexFmt, Writer};
 use super::plp::{CD_INDEL, CD_REALN, CD_SOFT_CLIP, Feeder, Mplp, Node, Pileup1, cd_sample};
 use super::rec::{BT_CHAR, BT_NULL, Record as VRec, enc_int1, enc_size, enc_vchar, enc_vfloat, enc_vint};
 use crate::bam::{BAM_FDUP, BAM_FPAIRED, BAM_FPROPER_PAIR, BAM_FQCFAIL, BAM_FSECONDARY, BAM_FUNMAP, Header, Record};
@@ -1232,6 +1232,7 @@ fn opts() -> Vec<super::cmd::Opt> {
         o(0, "no-version", false),
         o(0, "threads", true),
         o(b'v', "verbosity", true),
+        o(b'W', "write-index", false),
         o(0, "max-BQ", true),
         o(0, "max-bq", true),
         o(0, "delta-BQ", true),
@@ -1309,6 +1310,7 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
     let mut output_type = 'v';
     let mut clevel = -1i32;
     let mut output_fname: Option<String> = None;
+    let mut index = None;
     let mut use_orphan = false;
     let mut file_list: Option<String> = None;
     let (pairs, rest) = match super::cmd::getopt(&args[1..], &opts()) {
@@ -1338,6 +1340,10 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
                 }
             }
             "output" => output_fname = Some(v.clone()),
+            "W" => match IndexFmt::parse(v) {
+                Ok(f) => index = Some(f),
+                Err(e) => return super::cmd::fail(&e),
+            },
             "open-prob" => conf.openq = atoi(v),
             "ignore-RG" | "ignore-rg" => bsmpl.ignore_rg = true,
             "f" => {
@@ -1452,7 +1458,11 @@ pub fn main_mpileup_with(args: &[String], sink: Option<Box<dyn MpOut>>) -> i32 {
         eprintln!("[mpileup-call] -o/--output is not accepted in the mpileup part (call writes the output)");
         return 255;
     }
-    run(conf, files, bsmpl, fasta, fai_fname, record_cmd_line, reg_fname, reg_is_file, (output_type, clevel, n_threads), output_fname, args, sink)
+    if sink.is_some() && index.is_some() {
+        // as the C's mpileup, which writes to a pipe then
+        return super::cmd::fail("Error: failed to initialise index for (null)\n");
+    }
+    run(conf, files, bsmpl, fasta, fai_fname, record_cmd_line, reg_fname, reg_is_file, (output_type, clevel, n_threads, index), output_fname, args, sink)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1465,7 +1475,7 @@ fn run(
     record_cmd_line: bool,
     reg_fname: Option<String>,
     reg_is_file: bool,
-    (output_type, clevel, n_threads): (char, i32, i32),
+    (output_type, clevel, n_threads, index): (char, i32, i32, Option<IndexFmt>),
     output_fname: Option<String>,
     args: &[String],
     sink: Option<Box<dyn MpOut>>,
@@ -1626,6 +1636,7 @@ fn run(
             }
         }
     };
+    let out_name = output_fname.clone().unwrap_or_else(|| "standard output".into());
     // the header
     let mut text: Vec<u8> = b"##fileformat=VCFv4.2\n".to_vec();
     let mut add = |s: &str| {
@@ -1743,9 +1754,16 @@ fn run(
     };
     match &mut out {
         Out::W(w) => {
+            w.will_index(index);
             if w.write_header(&vh).is_err() {
-                eprintln!("[mpileup] Error: failed to write the header to standard output");
+                eprintln!("[mpileup] Error: failed to write the header to {out_name}");
                 return 255;
+            }
+            if let Err(e) = w.init_index(&vh, output_fname.as_deref().unwrap_or(""), "(null)") {
+                if let Out::W(w) = out {
+                    w.abandon();
+                }
+                return super::cmd::fail(&e);
             }
         }
         Out::Sink(s) => {
@@ -1812,7 +1830,7 @@ fn run(
         refs: RefCache { slots: [(-1, None), (-1, None)] },
     };
     let baq = if crate::accel::neon() { Some(BaqBatch::new()) } else { None };
-    let mut ctx = Ctx { mplp, bca, bc, bcr, ids, nsmpl, out, vh, baq };
+    let mut ctx = Ctx { mplp, bca, bc, bcr, ids, nsmpl, out, out_name, vh, baq };
     let mut ret = 0;
     match regs {
         Some(r) if nregs > 0 => {
@@ -1855,8 +1873,13 @@ fn run(
         return 1;
     }
     if let Out::W(w) = ctx.out {
+        let not_closed = format!("[mpileup] Error: close failed .. {}\n", output_fname.as_deref().unwrap_or("(null)"));
+        let w = match w.index_done(&not_closed) {
+            Ok(w) => w,
+            Err(e) => return super::cmd::fail(&e),
+        };
         if w.close().is_err() {
-            eprintln!("[mpileup] Error: close failed .. standard output");
+            eprint!("{not_closed}");
             return 255;
         }
     }
@@ -1900,6 +1923,7 @@ struct Ctx {
     ids: Ids,
     nsmpl: usize,
     out: Out,
+    out_name: String,
     vh: VHeader,
     baq: Option<BaqBatch>,
 }
@@ -1909,7 +1933,7 @@ impl Ctx {
         match &mut self.out {
             Out::W(w) => {
                 if w.write(&self.vh, &mut rec).is_err() {
-                    eprintln!("[flush_bcf_records] Error: failed to write the record to standard output");
+                    eprintln!("[flush_bcf_records] Error: failed to write the record to {}", self.out_name);
                     std::process::exit(255);
                 }
             }
