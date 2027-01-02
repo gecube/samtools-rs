@@ -23,6 +23,8 @@ pub mod md5;
 pub mod rans;
 pub mod rans_enc;
 #[cfg(target_arch = "aarch64")]
+mod rans_enc_neon;
+#[cfg(target_arch = "aarch64")]
 pub mod rans_neon;
 pub mod refs;
 pub mod slice;
@@ -41,22 +43,7 @@ use crate::tpool::Pool;
 use io::{Block, COMPRESSION_HEADER, Container, Input, ReadCont, read_container};
 use slice::{CompHdr, ContInfo, Ctx, Packed, Slice};
 
-unsafe extern "C" {
-    fn memchr(s: *const std::ffi::c_void, c: std::ffi::c_int, n: usize) -> *mut std::ffi::c_void;
-}
-
-/// The first `c` in `s`, through the C library's memchr as htslib finds it (the decoder's searches for a stop byte,
-/// a NUL or an N in the reference; an iterator's `position` went byte by byte and showed in profiles).
-#[inline]
-pub fn find_byte(s: &[u8], c: u8) -> Option<usize> {
-    if s.is_empty() {
-        return None;
-    }
-    // SAFETY: memchr reads at most s.len() bytes of s.
-    let p = unsafe { memchr(s.as_ptr().cast(), c as std::ffi::c_int, s.len()) };
-    if p.is_null() { None } else { Some(p as usize - s.as_ptr() as usize) }
-}
-
+pub use crate::seqtext::find_byte;
 pub use slice::{
     ALL_FIELDS, SAM_AUX, SAM_CIGAR, SAM_FLAG, SAM_MAPQ, SAM_POS, SAM_QNAME, SAM_QUAL, SAM_RGAUX, SAM_RNAME, SAM_RNEXT, SAM_SEQ,
 };
@@ -244,6 +231,8 @@ pub struct CramReader {
     /// Only the records' reference ids and flags are read (read_tid_flag): the decoding threads check that each
     /// record converts but do not convert them.
     count_only: bool,
+    /// fp->filter: the records it is not true for are passed over (read).
+    pub filter: Option<Box<crate::expr::InFilter>>,
 }
 
 /// Peeks at a stream: is it CRAM (hts_detect_format's "CRAM" magic with a version byte)?
@@ -336,6 +325,7 @@ impl CramReader {
             index: None,
             mt: None,
             count_only: false,
+            filter: None,
         })
     }
 
@@ -376,6 +366,19 @@ impl CramReader {
             m.env = None;
         }
         r
+    }
+
+    /// cram_get_refs: this file's references, for others to share.
+    pub fn refs(&self) -> &Arc<refs::Refs> {
+        &self.refs
+    }
+
+    /// CRAM_OPT_SHARED_REF: reads against the sequences `of` holds, each loaded once for all the files that share it.
+    pub fn share_refs(&mut self, of: &refs::Refs) {
+        self.refs = Arc::new(self.refs.sharing(of));
+        if let Some(m) = &mut self.mt {
+            m.env = None;
+        }
     }
 
     /// sanitise_SQ_lines: an @SQ LN that disagrees with the loaded reference takes the reference's length.
@@ -901,6 +904,21 @@ impl CramReader {
 
     /// sam_read1 on a CRAM: Ok(true) a record, Ok(false) EOF, Err on failure (htslib's -2).
     pub fn read(&mut self, b: &mut Record) -> Result<bool, ReadErr> {
+        loop {
+            if !self.read_any(b)? {
+                return Ok(false);
+            }
+            let Some(mut f) = self.filter.take() else { return Ok(true) };
+            let pass = f.passes(|| self.header(), b);
+            self.filter = Some(f);
+            if pass? {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// sam_read1_cram.
+    fn read_any(&mut self, b: &mut Record) -> Result<bool, ReadErr> {
         match self.get_seq() {
             Ok(Some(i)) => {
                 let s = self.slice.as_ref().unwrap();

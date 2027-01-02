@@ -394,6 +394,8 @@ pub fn main_query(args: &[String]) -> i32 {
         o(b'R', "regions-file", true),
         o(b't', "targets", true),
         o(b'T', "targets-file", true),
+        o(0, "regions-overlap", true),
+        o(0, "targets-overlap", true),
         o(b's', "samples", true),
         o(b'S', "samples-file", true),
         o(b'o', "output", true),
@@ -408,6 +410,7 @@ pub fn main_query(args: &[String]) -> i32 {
     let (mut format, mut incl, mut excl, mut regions, mut targets, mut samples, mut out) =
         (String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new());
     let (mut header, mut list, mut reg_file, mut tgt_file, mut smpl_file) = (false, false, false, false, false);
+    let (mut reg_ov, mut tgt_ov) = (1, 0);
     for (n, a) in ps {
         match n.as_str() {
             "f" => format = a,
@@ -419,6 +422,11 @@ pub fn main_query(args: &[String]) -> i32 {
             "R" => (regions, reg_file) = (a, true),
             "t" => (targets, tgt_file) = (a, false),
             "T" => (targets, tgt_file) = (a, true),
+            "regions-overlap" | "targets-overlap" => match super::cmd::parse_overlap(&n, &a) {
+                Ok(x) if n == "regions-overlap" => reg_ov = x,
+                Ok(x) => tgt_ov = x,
+                Err(e) => return fail(&e),
+            },
             "s" => (samples, smpl_file) = (a, false),
             "S" => (samples, smpl_file) = (a, true),
             "o" => out = a,
@@ -444,6 +452,7 @@ pub fn main_query(args: &[String]) -> i32 {
         Ok(s) => s,
         Err(e) => return fail(&format!("{}\n", e)),
     };
+    (src.reg_overlap, src.tgt_overlap) = (reg_ov, tgt_ov);
     let dst = match crate::out::open_out(if out.is_empty() { None } else { Some(&out) }) {
         Ok(d) => d,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),
@@ -737,120 +746,6 @@ fn index_stats(fname: &str, stats: i32) -> i32 {
 }
 
 
-/// vcfsort.c's key: the alleles as htslib's d.allele strings (an empty allele is ""), joined by tabs.
-fn sort_key(r: &Record) -> Vec<u8> {
-    let mut k = Vec::new();
-    for i in 0..r.n_allele {
-        if i > 0 {
-            k.push(b'\t');
-        }
-        if r.al_len[i] > 0 {
-            k.extend_from_slice(&r.alleles[i]);
-        }
-    }
-    k
-}
-
-pub fn main_sort(args: &[String]) -> i32 {
-    const OPTS: &[Opt] = &[
-        o(b'm', "max-mem", true),
-        o(b'o', "output", true),
-        o(b'O', "output-type", true),
-        o(b'T', "temp-dir", true),
-        o(0, "write-index", true),
-        o(0, "threads", true),
-        o(b'v', "verbosity", true),
-        o(b'W', "", false),
-        o(b'h', "help", false),
-        o(b'?', "", false),
-    ];
-    let (ps, rest) = match getopt(&args[1..], OPTS) {
-        Ok(x) => x,
-        Err(e) => return super::usage::fail(&e, super::usage::SORT, 1),
-    };
-    let (mut out, mut otype) = (String::new(), String::new());
-    for (n, a) in ps {
-        match n.as_str() {
-            "o" => out = a,
-            "O" => otype = a,
-            "v" => {
-                if let Err(m) = super::cmd::apply_verbosity(&a) {
-                    return fail(&m);
-                }
-            }
-            "h" | "?" => return super::usage::fail("", super::usage::SORT, 1),
-            _ => {}
-        }
-    }
-    if rest.is_empty() && super::usage::stdin_is_tty() {
-        return super::usage::fail("", super::usage::SORT, 1);
-    }
-    let fname = rest.first().cloned().unwrap_or_else(|| "-".into());
-    let mut r = match Reader::open(&fname) {
-        Ok(r) => r,
-        Err(_) => return fail(&format!("Could not read: {}\n", fname)),
-    };
-    let mut recs: Vec<Record> = Vec::new();
-    loop {
-        let mut rec = Record::default();
-        match r.read(&mut rec) {
-            Err(()) => return fail("Error encountered while parsing the input\n"),
-            Ok(false) => break,
-            Ok(true) => {}
-        }
-        if rec.is_64bit {
-            // buf_push's assertion: htslib marks the record (unpacked |= BCF_IS_64BIT), so it no longer equals
-            // BCF_UN_STR, and bcftools sort aborts.
-            eprintln!(
-                "Assertion failed: (rec->unpacked==BCF_UN_STR && !rec->d.flt && !rec->d.info && !rec->d.fmt && !rec->d.var), function buf_push, file vcfsort.c, line 477."
-            );
-            std::process::abort();
-        }
-        if rec.errcode != 0 {
-            return fail(&format!(
-                "Error encountered while parsing the input at {}:{}\n",
-                String::from_utf8_lossy(r.header.ctg_name(rec.rid)),
-                rec.pos + 1
-            ));
-        }
-        // vcfsort.c packs the record (pack_bcf_data): its errcode does not travel with it.
-        let mut c = rec.clone_packed();
-        c.errcode = 0;
-        c.unpack();
-        recs.push(c);
-    }
-    // cmp_packed_bcf_pos_ref_alt_stable: rid, pos, then strcmp of the tab-joined alleles, then input order.
-    let keys: Vec<Vec<u8>> = recs.iter().map(sort_key).collect();
-    let mut order: Vec<usize> = (0..recs.len()).collect();
-    order.sort_by(|&i, &j| {
-        let (a, b) = (&recs[i], &recs[j]);
-        a.rid.cmp(&b.rid).then(a.pos.cmp(&b.pos)).then_with(|| keys[i].cmp(&keys[j]))
-    });
-    let mut recs: Vec<Record> = {
-        let mut slots: Vec<Option<Record>> = recs.into_iter().map(Some).collect();
-        order.iter().map(|&i| slots[i].take().unwrap()).collect()
-    };
-    let (mode, level) = match out_mode(&otype, &out) {
-        Ok(x) => x,
-        Err(e) => return fail(&e),
-    };
-    let mut w = match Writer::create(&out, mode, level, 0) {
-        Ok(w) => w,
-        Err(e) => return fail(&format!("{}: {}\n", out, e)),
-    };
-    let _ = w.write_header(&r.header);
-    for rec in recs.iter_mut() {
-        if w.write(&r.header, rec).is_err() {
-            std::mem::forget(w);
-            return 1;
-        }
-    }
-    if w.close().is_err() {
-        return 1;
-    }
-    0
-}
-
 /// bcf_translate for headers with the same lines (ids may differ).
 fn translate(src: &Header, dst: &Header, r: &mut Record) {
     if src.ids == dst.ids && src.ctgs == dst.ctgs {
@@ -950,21 +845,39 @@ pub fn main_concat(args: &[String]) -> i32 {
     concat_files(args, &files, &o)
 }
 
-/// hts_open + bcf_hdr_read for concat, with htslib's messages; Err is the start of concat's own.
-fn concat_open(f: &str) -> Result<Reader, &'static str> {
+/// What failed in `open_with_header`: hts_open or bcf_hdr_read.
+pub enum OpenStage {
+    File,
+    Header,
+}
+
+/// hts_open + bcf_hdr_read for concat and sort, with htslib's messages.
+pub fn open_with_header(f: &str) -> Result<Reader, OpenStage> {
     match Reader::open(f) {
         Ok(r) => Ok(r),
         Err((None, OpenErr::Io(e))) => {
-            crate::hts::perror(&format!("[E::hts_open_format] Failed to open file \"{f}\" "), e.raw_os_error().unwrap_or(0));
-            Err("Failed to open: ")
+            if std::fs::metadata(f).is_ok_and(|m| m.is_dir()) {
+                // it opens, and reading it fails
+                warn(&format!("[E::hts_hopen] Failed to open file {f}"));
+            }
+            hts_open_error(f, &e);
+            Err(OpenStage::File)
         }
-        Err((None, _)) => Err("Failed to open: "),
+        Err((None, _)) => Err(OpenStage::File),
         Err((Some(r), OpenErr::Format | OpenErr::Empty)) if !r.detected => {
             warn("[E::bcf_hdr_read] Input is not detected as bcf or vcf format");
-            Err("Failed to parse header: ")
+            Err(OpenStage::Header)
         }
-        Err((Some(_), _)) => Err("Failed to parse header: "),
+        Err((Some(_), _)) => Err(OpenStage::Header),
     }
+}
+
+/// open_with_header for concat: Err is the start of its own message.
+fn concat_open(f: &str) -> Result<Reader, &'static str> {
+    open_with_header(f).map_err(|e| match e {
+        OpenStage::File => "Failed to open: ",
+        OpenStage::Header => "Failed to parse header: ",
+    })
 }
 
 struct ConcatOpts {
@@ -1082,10 +995,19 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
                         String::from_utf8_lossy(name)
                     ));
                 }
-                let after = line.get(tab + 1..).unwrap_or(&[]);
-                if crate::getopt::strtol(after, 10).1 == 0 {
+                let (pos, used) = crate::getopt::strtol(line.get(tab + 1..).unwrap_or(&[]), 10);
+                if used == 0 {
                     w.abandon();
                     return fail(&format!("Could not parse line: {}\n", String::from_utf8_lossy(line)));
+                }
+                // The C means to check the order here, but never sets prev_pos, which stays -1, and its pos is an int:
+                // what stops is a position below zero, as one past 2^31 becomes.
+                if ((pos as i32).wrapping_sub(1)) < -1 {
+                    w.abandon();
+                    return fail(&format!(
+                        "\nThe chromosome block {} is not sorted, consider running with -a.\n",
+                        String::from_utf8_lossy(name)
+                    ));
                 }
                 seen[chr as usize] = true;
                 prev_chr = chr;
@@ -1109,6 +1031,14 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
                             String::from_utf8_lossy(h.ctg_name(rec.rid))
                         ));
                     }
+                    if rec.pos < -1 {
+                        // as above, with the record's 64-bit position
+                        w.abandon();
+                        return fail(&format!(
+                            "\nThe chromosome block {} is not sorted, consider running with -a.\n",
+                            String::from_utf8_lossy(h.ctg_name(rec.rid))
+                        ));
+                    }
                     seen[rec.rid as usize] = true;
                 }
                 prev_chr = rec.rid;
@@ -1129,7 +1059,7 @@ fn concat_files(args: &[String], files: &[String], o: &ConcatOpts) -> i32 {
 }
 
 /// hts_open's message for a file it cannot open, as htslib prints it.
-fn hts_open_error(fname: &str, e: &std::io::Error) {
+pub fn hts_open_error(fname: &str, e: &std::io::Error) {
     let m = e.to_string();
     let m = match m.find(" (os error ") {
         Some(i) => m[..i].to_string(),
@@ -1503,6 +1433,8 @@ pub fn main_filter(args: &[String]) -> i32 {
         o(b'R', "regions-file", true),
         o(b't', "targets", true),
         o(b'T', "targets-file", true),
+        o(0, "regions-overlap", true),
+        o(0, "targets-overlap", true),
         o(0, "threads", true),
         o(b'v', "verbosity", true),
         o(b'h', "", false),
@@ -1524,6 +1456,7 @@ pub fn main_filter(args: &[String]) -> i32 {
         String::new(),
     );
     let (mut reg_file, mut tgt_file, mut no_version, mut n_threads) = (false, false, false, 0i32);
+    let (mut reg_ov, mut tgt_ov) = (1, 0);
     for (n, a) in ps {
         match n.as_str() {
             "threads" => n_threads = crate::getopt::strtol(a.as_bytes(), 0).0 as i32,
@@ -1539,6 +1472,11 @@ pub fn main_filter(args: &[String]) -> i32 {
             "R" => (regions, reg_file) = (a, true),
             "t" => (targets, tgt_file) = (a, false),
             "T" => (targets, tgt_file) = (a, true),
+            "regions-overlap" | "targets-overlap" => match super::cmd::parse_overlap(&n, &a) {
+                Ok(x) if n == "regions-overlap" => reg_ov = x,
+                Ok(x) => tgt_ov = x,
+                Err(e) => return fail(&e),
+            },
             "v" => {
                 if let Err(m) = super::cmd::apply_verbosity(&a) {
                     return fail(&m);
@@ -1557,6 +1495,7 @@ pub fn main_filter(args: &[String]) -> i32 {
         Err(e) => return fail(&format!("{}\n", e)),
     };
     src.r.inflate_on(n_threads);
+    (src.reg_overlap, src.tgt_overlap) = (reg_ov, tgt_ov);
     let expr = if incl.is_empty() { excl.clone() } else { incl.clone() };
     let mut filt = None;
     if !expr.is_empty() {
@@ -1639,8 +1578,10 @@ pub fn main_filter(args: &[String]) -> i32 {
                 set_genotypes(h, &mut rec, pass, spass.as_deref(), !excl.is_empty(), &set_gt);
             }
             if w.write(h, &mut rec).is_err() {
+                // error() exits before the output is closed
                 std::mem::forget(w);
-                return 1;
+                eprintln!("[main_vcffilter] Error: cannot write to {}", if out.is_empty() { "-" } else { &out });
+                return 255;
             }
         }
     }

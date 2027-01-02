@@ -3,21 +3,7 @@
 //! and numfmt's strtod.
 
 use crate::bam::{Header, Record, reg2bin};
-
-const NT16: [u8; 256] = {
-    let mut t = [15u8; 256];
-    let s = b"=ACMGRSVTWYHKDBN";
-    let mut i = 0;
-    while i < 16 {
-        t[s[i] as usize] = i as u8;
-        t[s[i].to_ascii_lowercase() as usize] = i as u8;
-        i += 1;
-    }
-    // seq_nt16_table: U is T
-    t[b'U' as usize] = 8;
-    t[b'u' as usize] = 8;
-    t
-};
+use crate::seqtext::{NT16, find_byte, pack_bases, push_quals_from_text};
 
 pub fn nt16(c: u8) -> u8 {
     NT16[c as usize]
@@ -67,11 +53,24 @@ fn str2int(s: &[u8], p: &mut usize, bits: u32, overflow: &mut bool) -> i64 {
     }
 }
 
+/// _read_token
 fn token<'a>(s: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
+    let t = find_byte(&s[*p..], b'\t')?;
+    Some(field(s, p, t))
+}
+
+/// As `token`, for the fields of a few bytes, where a call of memchr costs more than looking at each.
+#[inline]
+fn short_token<'a>(s: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
+    let t = s[*p..].iter().position(|&c| c == b'\t')?;
+    Some(field(s, p, t))
+}
+
+#[inline]
+fn field<'a>(s: &'a [u8], p: &mut usize, len: usize) -> &'a [u8] {
     let st = *p;
-    let t = s[st..].iter().position(|&c| c == b'\t')?;
-    *p = st + t + 1;
-    Some(&s[st..st + t])
+    *p = st + len + 1;
+    &s[st..st + len]
 }
 
 const CIGAR_OPS: &[u8] = b"MIDNSHP=XB";
@@ -106,6 +105,9 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
     };
     let mut ov = false;
     let mut p = 0usize;
+    // The record's buffer is used again, as bam1_t's is.
+    let mut data = std::mem::take(&mut b.data);
+    data.clear();
     *b = Record::default();
     let qname = token(s, &mut p).ok_or(())?;
     if qname.is_empty() {
@@ -115,7 +117,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
         err("query name too long");
         return Err(());
     }
-    let mut data = Vec::with_capacity(s.len());
+    data.reserve_exact(s.len());
     data.extend_from_slice(qname);
     data.push(0);
     let extranul = (4 - (data.len() & 3)) & 3;
@@ -127,7 +129,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
         return Err(());
     }
     p += 1;
-    let rname = token(s, &mut p).ok_or(())?;
+    let rname = short_token(s, &mut p).ok_or(())?;
     if rname != b"*" {
         if h.names.is_empty() {
             err("no SQ lines present in the header");
@@ -200,7 +202,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
         return Err(());
     }
     b.bin = reg2bin(b.pos, b.pos + cigreflen, 14, 5) as u16;
-    let rnext = token(s, &mut p).ok_or(())?;
+    let rnext = short_token(s, &mut p).ok_or(())?;
     if rnext == b"=" {
         b.mtid = b.tid;
     } else if rnext == b"*" {
@@ -232,14 +234,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
     let seq = token(s, &mut p).ok_or(())?;
     if seq != b"*" {
         b.l_qseq = seq.len() as i32;
-        let mut i = 0;
-        while i + 1 < seq.len() {
-            data.push((NT16[seq[i] as usize] << 4) | NT16[seq[i + 1] as usize]);
-            i += 2;
-        }
-        if i < seq.len() {
-            data.push(NT16[seq[i] as usize] << 4);
-        }
+        pack_bases(seq, &mut data);
     } else {
         b.l_qseq = 0;
     }
@@ -252,13 +247,7 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
             err("SEQ and QUAL are of different length");
             return Err(());
         }
-        let mut uflow = 0u8;
-        for &c in &s[p..p + lq] {
-            let v = c.wrapping_sub(33);
-            uflow |= v;
-            data.push(v);
-        }
-        if uflow & 0x80 != 0 {
+        if !push_quals_from_text(&s[p..p + lq], &mut data) {
             err("invalid QUAL character");
             return Err(());
         }
@@ -478,4 +467,47 @@ fn parse_b_vals(ty: u8, s: &[u8], q: &mut usize, b: &mut Record, overflow: &mut 
     }
     *q = p;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same(a: &Record, b: &Record) -> bool {
+        let core = |r: &Record| (r.tid, r.pos, r.bin, r.qual, r.l_qname, r.l_extranul, r.flag, r.n_cigar, r.l_qseq, r.mtid, r.mpos, r.isize);
+        core(a) == core(b) && a.data == b.data
+    }
+
+    /// A record that has held other lines, longer, shorter or refused, parses a line as a new one does.
+    #[test]
+    fn a_used_record_parses_as_a_new_one() {
+        let h = crate::hrecs::sam_text_header(b"@SQ\tSN:c1\tLN:5000\n@SQ\tSN:c2\tLN:5000\n").ok().unwrap();
+        let read = |n: usize| format!("{}\t{}", "ACGTN".repeat(n), "!5?I~".repeat(n));
+        let lines = [
+            format!("long\t99\tc1\t100\t60\t500M\t=\t300\t700\t{}\tNM:i:3\tXB:B:S,1,2,65535\tRG:Z:g", read(100)),
+            format!("s\t16\tc2\t7\t0\t2S3M\t*\t0\t0\t{}", read(1)),
+            "noseq\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\tXZ:Z:".to_string(),
+            "noqual\t0\tc1\t1\t9\t3M\tc2\t5\t-7\tACG\t*".to_string(),
+            // refused: lengths that differ, a quality below '!', a CIGAR of another length, a cut line, a bad tag
+            "r\t0\tc1\t1\t9\t3M\t*\t0\t0\tACG\tII".to_string(),
+            "r\t0\tc1\t1\t9\t3M\t*\t0\t0\tACG\tI I".to_string(),
+            "r\t0\tc1\t1\t9\t4M\t*\t0\t0\tACG\tIII".to_string(),
+            "r".to_string(),
+            "r\t0\tc1\t1\t9\t3M".to_string(),
+            "r\t0\tc1\t1\t9\t3M\t*\t0\t0\tACG".to_string(),
+            "r\t0\tc1\t1\t9\t3M\t*\t0\t0\tACG\tIII\tNM:i".to_string(),
+        ];
+        let mut used = Record::default();
+        for i in 0..lines.len() * lines.len() {
+            for l in [&lines[i / lines.len()], &lines[i % lines.len()]] {
+                let mut new = Record::default();
+                let want = sam_parse1(l.as_bytes(), &h, &mut new);
+                assert_eq!(want.is_ok(), lines[..4].contains(l), "{l}");
+                assert_eq!(sam_parse1(l.as_bytes(), &h, &mut used), want, "{l}");
+                assert!(same(&used, &new), "{l}");
+            }
+        }
+        assert!(sam_parse1(lines[0].as_bytes(), &h, &mut used).is_ok());
+        assert_eq!((used.l_qseq, used.data[used.qual_off()]), (500, 0));
+    }
 }

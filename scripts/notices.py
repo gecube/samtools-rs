@@ -14,17 +14,18 @@ import sys
 PORTED = {
     "htslib 1.25": ("htslib-1.25", [
         "sam.c", "hts.c", "bgzf.c", "hfile.c", "faidx.c", "header.c", "hts_expr.c", "textutils.c", "kstring.c",
+        "htslib/kstring.h", "sam_internal.h", "simd.c",
         "htslib/khash.h", "htslib/ksort.h", "vcf.c", "vcfutils.c", "tbx.c", "synced_bcf_reader.c", "bcf_sr_sort.c", "regidx.c",
         "realn.c", "probaln.c", "errmod.c", "kfunc.c", "cram/cram_io.c", "cram/cram_decode.c", "cram/cram_codecs.c",
         "cram/cram_index.c", "cram/open_trace_file.c"]),
     "htscodecs (bundled with htslib 1.25)": ("htslib-1.25/htscodecs/htscodecs", [
-        "rANS_static.c", "rANS_static4x16pr.c", "rANS_static32x16pr.c", "rANS_static16_int.h", "rANS_word.h",
-        "rANS_byte.h", "arith_dynamic.c", "c_simple_model.h", "c_range_coder.h", "fqzcomp_qual.c", "tokenise_name3.c",
-        "pack.c", "rle.c", "varint.h", "utils.h"]),
+        "rANS_static.c", "rANS_static4x16pr.c", "rANS_static32x16pr.c", "rANS_static32x16pr_neon.c",
+        "rANS_static16_int.h", "rANS_word.h", "rANS_byte.h", "arith_dynamic.c", "c_simple_model.h", "c_range_coder.h",
+        "fqzcomp_qual.c", "tokenise_name3.c", "pack.c", "rle.c", "varint.h", "utils.h"]),
     "samtools 1.25": ("samtools-1.25", [
         "sam_view.c", "bam_sort.c", "bam_cat.c", "bam_reheader.c", "bam_stat.c", "bam_index.c", "bam_quickcheck.c",
-        "faidx.c", "sam_utils.c", "sam_opts.c", "bamshuf.c", "bam_mate.c", "bam_markdup.c", "bam_fastq.c",
-        "bam_import.c"]),
+        "faidx.c", "sam_utils.c", "sam_opts.c", "bamshuf.c", "bam_mate.c", "bam_markdup.c", "tmp_file.c",
+        "lz4/lz4.c", "bam_fastq.c", "bam_import.c"]),
     "bcftools 1.25": ("bcftools-1.25", [
         "vcfview.c", "vcfquery.c", "convert.c", "vcfindex.c", "vcfsort.c", "vcfconcat.c", "vcffilter.c", "filter.c",
         "version.c", "mpileup.c", "bam2bcf.c", "bam2bcf.h", "bam2bcf_indel.c", "bam_sample.c", "str_finder.c",
@@ -55,15 +56,16 @@ def notices(src):
            "and (the `minibwa` binary) of minibwa r429 with the libsais it bundles, function by function. The files "
            "it derives from are listed below with the notice at the top of each, as it stands; the ported parts stay "
            "under them. They are under the MIT/Expat licence, except htslib's `header.c` and its CRAM code (`cram/`, "
-           "3-clause BSD) and the htscodecs library bundled with htslib (3-clause BSD; its rANS state code and range "
-           "coder are public domain), and libsais (Apache-2.0).", "",
+           "3-clause BSD), the htscodecs library bundled with htslib (3-clause BSD; its rANS state code and range "
+           "coder are public domain), the LZ4 bundled with samtools (`lz4/lz4.c`, 2-clause BSD), and libsais "
+           "(Apache-2.0).", "",
            "The Rust crates compiled into the binary, and libdeflate inside libdeflate-sys, are listed with their "
            "licences in THIRD_PARTY_LICENSES.txt.", ""]
     for project, (folder, files) in PORTED.items():
         out += [f"## {project}", ""]
         if project.startswith("htscodecs"):
-            out += ["The CRAM block codecs (`src/cram/rans.rs`, `arith.rs`, `fqzcomp.rs`, `tok3.rs`) are ported from these "
-                    "files.", ""]
+            out += ["The CRAM block codecs (in `src/cram`: `rans.rs`, `rans_enc.rs`, `rans_neon.rs`, `rans_enc_neon.rs`, `arith.rs`, "
+                    "`fqzcomp.rs`, `tok3.rs` and `tok3_enc.rs`) are ported from these files.", ""]
         for f in files:
             out += [f"### {f}", "", "```", notice(os.path.join(src, folder, f)), "```", ""]
     out += minibwa_notices(os.path.join(src, MINIBWA))

@@ -45,9 +45,9 @@ index's bytes and the SAM's are compared (the @PG line included); `[M::...]` pro
 
 | Covered (GenACGT's arguments) | Not covered |
 |---|---|
-| samtools `view` (`-L` and `-M`, the mixed-sample split's, since 0.2.0), `index`, `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import`, `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit; since 0.1.4, BAQ since 0.1.5), `coverage` (since 0.1.4) | |
+| samtools `view` (`-L` and `-M`, the mixed-sample split's, since 0.2.0), `index` (BAI; CSI with `-c` and `-m` since 0.2.5), `idxstats`, `flagstat`, `quickcheck`, `sort`, `merge`, `cat`, `reheader`, `faidx`, `collate`, `fixmate`, `markdup`, `fastq`, `import`, `mpileup` (the text pileup: Y and mtDNA haplogroups, alignment statistics, PersonSplit; since 0.1.4, BAQ since 0.1.5), `coverage` (since 0.1.4) | |
 | bcftools `view`, `query`, `index`, `sort`, `concat` (with `--naive`), `filter`, `mpileup`, `call`, `convert --gvcf2vcf` (since 0.1.4), `consensus` (since 0.2.0: the mitochondrion's sequence, every option) | the other `convert` modes |
-| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup, and `cat` since 0.2.0, with `-r`/`-p`/`-q` since 0.2.2; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, and by `sort` since 0.1.8: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of merge and the others, and the `small`/`archive` profiles; CRAM into merge, reheader |
+| BAM, CRAM 2.1/3.0/3.1 (read: view, index, idxstats, flagstat, quickcheck, sort, collate, fixmate, markdup, fastq, bcftools mpileup, and `cat` since 0.2.0, with `-r`/`-p`/`-q` since 0.2.2; written by `view` and `import` since 0.1.5, by `markdup` since 0.1.7, by `sort` since 0.1.8, and read and written by `merge` after 0.2.4: 3.0 and 3.1, `embed_ref=0/1/2`, `no_ref`, `--write-index`), SAM, FASTQ, FASTA, VCF, BCF | CRAM output of the others, and the `small`/`archive` profiles; CRAM into reheader |
 | minibwa `index` (default and `-l`, `-b`, `-s`, `-u`, `-t`), `map` (`-t`, `-Y`, `-R`, `-H`, `-K`, the defaults; two files, one, or `-`), `version` | minibwa `map --meth`, `-f` (PAF), `--chain-only`; `index --meth`; `mem`, `fastmap` and the other subcommands |
 
 Outside the covered commands and arguments the port refuses with "not supported by this port" (exit 1) rather than
@@ -58,6 +58,17 @@ AlignmentStats reads a CRAM whose reference is missing with `view --input-fmt-op
 0.2.4 the port's view takes `required_fields=`, but in base 10 only, because samtools 1.25 does (htslib 1.24 took hex
 too): with 0x1FF both print `Unrecognised suffix 'x1FF'` and fail. `required_fields=511` is the same mask and works in
 1.24, 1.25 and the port.
+
+`--input-fmt-option 'filter=EXPR'` is taken by every command that reads alignments, merge among them (0.2.4 refused it
+with "not supported by this port"): the command works as if the reads the expression is not true for were not in the
+file, so `coverage --input-fmt-option 'filter=mapq>=20 && !flag.dup'` needs no `view -e ... |` before it. On CRAM,
+samtools' fastq, idxstats and `view -c` do not decode every field, and the filter is tested on what they decode: with
+`mapq>20` all reads pass there, in the port too. Use `view -e` into them, or BAM.
+After 0.2.4 `bcftools sort` keeps to `-m` (768M by default, as bcftools) and puts temporary files where `-T` says; up to
+0.2.4 it held the whole input in memory, 2 GB for 1.5M records. It prints bcftools' lines on stderr now (`Writing to
+DIR`, `Merging N temporary files`, `Done`, `Cleaning`), and a sort that is killed leaves no temporary files behind.
+`bcftools view`, `filter`, `concat` and `sort` also fail when the last piece of the output cannot be written (a full
+disk); they used to end with exit status 0.
 
 ## The mitochondrion's sequence: `bcftools consensus` (since 0.2.0)
 
@@ -110,6 +121,17 @@ What it saves is Make CRAM's reading of the finished BAM: on a 30x genome about 
 again, one to two minutes from an internal SSD, five or so from an external disk. The CRAM's own encoding is the same
 work either way, now beside markdup on the same threads.
 
+## markdup's memory at a very deep position
+
+markdup holds all reads that start within a read's length of the one being read, so its memory follows the depth: a
+few tens of MB on a 30x genome, GB where millions of reads share a position (amplicons, a collapsed repeat, chrM of a
+deep sample). `SAMTOOLS_RS_MARKDUP_MEM=512M` in its environment bounds the records it holds; the rest of them wait in a
+temporary file in the `-T` folder, deleted from it as soon as it is made, so nothing is left behind if the run is
+killed. The files and the messages are the same with and without it. It is off by default, and slows nothing down until
+the limit is reached. 6 million reads at one position took 2.5 GB without it and 0.7 GB with 512M, for 1.5 times the CPU
+time and 0.5 GB of disk (M4 Pro; samtools 1.25: 4.5 GB). A value that is not a size stops markdup with exit status 1
+before it opens a file.
+
 ## The first use: the whole-genome gVCF pieces
 
 GenACGT runs each piece of the genome as a pipe (PipelineExport, the gVCF export):
@@ -130,7 +152,8 @@ Its output is the pipe's, byte for byte (`piece.vcf.gz` included), and its exit 
 gives it: mpileup's when mpileup fails, else call's. The mpileup part's `-O` is accepted and ignored; `-o` there is
 refused. The input is a BAM with its .bai or a CRAM with its .crai, decoded against `-f`. The reference may be plain or
 bgzipped (`.fa.gz` with its `.fai` and `.gzi`), as with bcftools; a missing index is built beside it as bcftools
-builds it.
+builds it. Building it (`samtools faidx REF` too) takes about 2 MB of memory; up to 0.2.4 it took the FASTA's size, 3 GB
+for a human genome.
 
 `SAMTOOLS_RS_ACCEL` turns on the port's accelerations; the output is the same with or without it (the release
 workflow runs slice 5, mpileup and call, both ways):
@@ -141,7 +164,8 @@ workflow runs slice 5, mpileup and call, both ways):
 | `neon` | BAQ for four reads at once with NEON (Apple silicon), bit for bit the scalar result: in bcftools `mpileup` and `mpileup-call` the reads of a column, in samtools `mpileup` with `-f` and one input up to 64 reads taken ahead on the current reference |
 | `gvcf` | in `mpileup-call` with `--gvcf`: a position where every passing base is the reference goes straight into call's gVCF block, without building the record mpileup would write and call would read; taken only where the full path is certain to end in that block |
 | `bgzf` | every BAM and BGZF input read with `-@` (view, sort and merge inputs, markdup, collate, fixmate, fastq, flagstat, index, import of BGZF FASTQ) goes through the port's own reader: one thread reads batches of up to 8 blocks, the `-@` threads inflate them with libdeflate, about two batches per thread in flight (at most 32), starting small after an index seek; without `-@` the input is inflated on the calling thread as before. Damaged input (a block cut short, no EOF block, a bad block header) gives htslib's messages and exit status as without the flag |
-| `all` | all three |
+| `dense` | `samtools sort` keeps its records packed in memory: about 14% less at the peak, the same speed (NOTES.md) |
+| `all` | all four |
 | `gpu` | `minibwa map` only, and not part of `all`: mate rescue's local alignments on the Mac's GPU (below, under minibwa) |
 
 `SAMTOOLS_RS_ACCEL_STATS=1` prints to stderr the share of positions the `gvcf` path took.
@@ -363,7 +387,11 @@ since 0.2.3, below; small jobs use it poorly: 5,400 calls take 0.84 µs each, a 
 batch's first pass runs;
 the second pass finishes the reads, and a call takes the GPU's answer when its inputs and both sequences are the
 recorded call's, byte for byte, and is computed on the CPU otherwise. Pairing follows the second pass. The reads wait
-between the passes, so up to two batches are held: about 2.4 GB more at `-K 50m`.
+between the passes, so up to two batches are held: about 2.4 GB more at `-K 50m` until 0.2.4, and 1.3 GB since (chr20
+index, 2 million pairs, `-t 14`, medians of 3: the CPU alone 894 MB; `gpu-extd2` 3188 MB before and 2197 after, `gpu`
+2988 and 2165, with 1-2% fewer cycles). A waiting read now keeps its hits and anchors without the room they grew into,
+and the calls are written once, into the memory the GPU reads, where there were three copies. The tables below are
+from before.
 
 Checked: a cargo test against `ksw2::extd2` on 6,700 random extension calls (Z-drop, the read's end and gaps among
 them); hts-conformance slice 7 with `gpu` and with `gpu-extd2`; 9.5 million HG002 pairs give the CPU's SAM on the chr20
@@ -485,6 +513,12 @@ grow with `-K` and read length, the per-thread scratch with `-t` (a few MB per t
 the levels and profiles moved the time by under 3% and the memory by 0.2 GB: the numbers in this section are from the
 150 Mb genome and do not carry over.
 
+`--mmap`, r429's own option, leaves the index in its files and maps them: several `minibwa map` at once on one machine
+then share one copy of it, and its pages count as file cache, which the system can drop when memory is short, rather
+than as the process's own memory. The SAM is the same. Mapping took 8% more CPU cycles with it on a chr20 index (18%
+more in the C), so it is off by default and worth it only for several processes or a machine short of memory; it has
+not been measured on GRCh38. On Linux the files are read in at the start, and `--mmap=lite` reads only what is used.
+
 `scripts/minibwa-tune.zsh` (in the source at each release's tag, not in the release archive) runs a grid of these on
 your own index and reads with GenACGT's arguments, checks that every run's SAM (minus @PG) hashes the same as the
 first, and prints wall, CPU and peak memory per setting, with suggested `PROFILES` lines (the fastest setting per
@@ -516,7 +550,7 @@ the index files can be compared the same way.
   extension back to the CPU after a few batches ("A slow GPU"); mate rescue (`gpu-rescue`) has no such guard.
 - minibwa `index -l` on a genome of under 8 bases or of exactly 9 fails as the C's does (exit 1 or a crash), after
   writing the .l2b.
-- CRAM is written by `view`, `import`, `markdup` and `sort` only (and by `cat`, which copies its inputs' containers), and merge and reheader take BAM only. The reference is never fetched over the network:
+- CRAM is written by `view`, `import`, `markdup`, `sort` and `merge` only (and by `cat`, which copies its inputs' containers), and reheader takes BAM only. The reference is never fetched over the network:
   `-T`/`-f`, then REF_CACHE and local REF_PATH directories by the @SQ M5, then the @SQ UR file.
 - bcftools itself computes BAQ differently on x86-64 and on arm64 (a read with zero alignment likelihood gets BAQ on
   arm64 and not on x86-64); the port follows the CPU it is built for, so this macOS build matches bcftools on

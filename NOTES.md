@@ -13,8 +13,8 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `bam.rs` | sam.c `bam_hdr_read` + `sam_hdr_sanitise`, `bam_hdr_write`, `bam_read1` (qname NUL fix-up, `bam_tag2cigar`, bin recompute, CIGAR/SEQ check), `bam_write1` (long CIGAR to `CG:B,I`), `bam_endpos`, `bam_aux_get`, `skip_aux`, `hts_reg2bin`; `sam_hdr_write` for SAM (text as is incl. NUL padding, `@SQ` from targets when the text has none; rebuilt from hrecs once parsed); `sam_hdr_fill_hrecs`, target-array rebuild |
 | `hrecs.rs` | header.c `sam_hrecs_*` (parse, `update_hashes`, `vadd`/`vupdate`, global/type line order, @SQ stubs from targets, `rebuild_text`), `sam_hdr_link_pg`, `sam_hdr_pg_id`, `sam_hdr_add_pg`; samtools `samtools_add_pg_line`, `stringify_argv` |
 | `samfmt.rs` | sam.c `sam_format1_append`, sam.h `sam_format_aux1` |
-| `numfmt.rs` | kstring.c `kputd` (B:f elements); `%g` / `%.2f` through libc `snprintf` |
-| `index.rs` | hts.c `hts_idx_init/push/finish`, `insert_to_b/l`, `update_loff`, `compress_binning`, `idx_save_core`; `hts_idx_check_local` (the index file lookup, BAM/SAM and VCF/BCF) and `hts_idx_load3`'s check of the index's age |
+| `numfmt.rs` | kstring.h `kputuw`/`kputll` (two digits at a time); kstring.c `kputd` (B:f elements); `%g` / `%.2f` through libc `snprintf` |
+| `index.rs` | hts.c `hts_idx_init/push/finish`, `insert_to_b/l`, `update_loff`, `compress_binning`, `idx_save_core`, the messages of `hts_idx_push` and `hts_idx_check_range`; `hts_idx_check_local` (the index file lookup, BAM/SAM and VCF/BCF) and `hts_idx_load3`'s check of the index's age |
 | `idxload.rs` | hts.c `idx_read`, `idx_read_core` (BAI and CSI), `hts_idx_load3`, `hts_idx_get_stat`, `hts_itr_query`, `reg2bins`, `hts_itr_off` |
 | `khash.rs` | klib khash.h (int keys), needed for the BAI bin order |
 | `region.rs` | hts.c `hts_parse_region` (braces `{name}`, whole-name-with-colon check), `hts_parse_decimal` |
@@ -23,38 +23,43 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `view.rs` | sam_view.c `main_samview`, `process_aln`, `adjust_tags`, `stream_view`, `multi_region_view`, `multi_region_init` (-M, -L, --region-file), `populate_lookup_from_file` (-N); hts.c `hts_itr_next`, `hts_itr_querys` (`.`, `*`), `hts_itr_regions`, `hts_itr_multi_bam`, `hts_itr_multi_cram`, `hts_itr_multi_next` (see below); sam.c `bam_str2flag`; sam_utils.c `parse_aux_list` |
 | `bedidx.rs` | samtools bedidx.c `bed_read`, `bed_index`, `bed_index_core`, `bed_minoff`, `bed_overlap`, `bed_unify`, `bed_insert`, `bed_filter`, `bed_hash_regions`, `bed_reglist`; htslib khash.h string tables (FNV-1a, the probing and resizing: the lists come out in the C's bucket order); hts.c `hts_parse_reg` |
 | `sort.rs` | bam_sort.c `bam_sort`, `bam_sort_core_ext` (chunks by bam_mem, `sort_blocks`, radix key, `ks_mergesort`, `strnum_cmp`, `heap_lt`, `bam_merge_simple`), `set_sort_order`; `bam_merge`, `bam_merge_core2`, `trans_tbl_init` (`trans_tbl_add_hd/sq`, `trans_rg_pg`, `finish_rg_pg`, `gen_unique_id`), `finish_merged_header`, `bam_translate`; POSIX `srand48`/`lrand48` |
+| `sortmem.rs` | not in the C: the records sort holds, as they are read or packed (`SAMTOOLS_RS_ACCEL=dense`) |
 | `catrh.rs` | bam_cat.c `main_cat`, `bam_cat`, `cat_check_merge_hdr` (for BAM and CRAM: the CRAM versions, the @RG order check), `cram_cat`'s opening of the output and its RG mapping; bam_reheader.c `bam_reheader`, `main_reheader`; header.c `sam_hdr_build_from_sam_file`, `sam_hdr_line_index` for @RG |
 | `cram/cat.rs` | bam_cat.c `cram_cat`'s copy loop (with `-r`, `-p` and `-f`), `cram_handle_region`, `cram_handle_cnum_region`, `cram_subdivide_part`, `cram_query_ncont`'s count for one input; cram_io.c `cram_write_container`, `cram_write_block`, `cram_block_size`, `cram_flush` (CramWriter::flush); cram_external.c `cram_copy_slice`, `cram_container_is_empty`, `cram_filter_container`, `cram_skip_container`, `cram_container_get_coords`, `cram_transcode_rg`, `cram_block_compression_hdr_set_rg`, `cram_block_compression_hdr_decoder2encoder`; cram_codecs.c `cram_codec_decoder2encoder`, `cram_huffman_decode_init`'s code order and the `cram_*_encode_store` functions; cram_encode.c `cram_encode_compression_header` (its preservation map for a reading fd) |
 | `faidx.rs` | samtools faidx.c `faidx_core`, `write_output`, reverse complement; htslib faidx.c `fai_build_core`, `fai_insert_index`, `fai_save`, `fai_read`, `fai_get_val`, `fai_retrieve`; bgzf.c `bgzf_index_dump` (.gzi) |
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
 | `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell` |
 | `htslog.rs` | hts_log's level (`hts_verbose`), `hts_log_warning`, `perror`: apart from hts.rs so that minibwa's BAM output can take bam.rs and hrecs.rs without the input plumbing (bam.rs reads through a `BamRead` trait, hts.rs's `Bgzf` its implementation) |
-| `samparse.rs` | sam.c `sam_parse1`, `aux_parse`, `sam_parse_B_vals`, `seq_nt16_table`; hts.c `hts_str2uint`/`hts_str2int` (from samin.rs, for the same reason) |
+| `samparse.rs` | sam.c `sam_parse1`, `aux_parse`, `sam_parse_B_vals`; hts.c `hts_str2uint`/`hts_str2int` (from samin.rs, for the same reason) |
+| `seqtext.rs` | sam_internal.h `nibble2base_default`, simd.c `nibble2base_neon`, sam.c `add33` and sam_parse1's `COPY_MINUS_N` and base packing, hts.c `seq_nt16_table`/`seq_nt16_str` |
 | `fixmate_core.rs` | bam_mate.c's record work (`sync_mate`, `sync_mq_mc`, `add_mate_score`, `template_coordinate`'s ct, the sanitizer `bam_sanitize`, a template's fixing) and `Mating`, bam_mating_core's grouping for records handed over one by one (fixmate.rs keeps the command) |
 | `out.rs` | bgzf.c writing: `bgzf_write` (BGZF_BLOCK_SIZE blocks), `bgzf_flush_try` (a record starts a new block when it does not fit), `bgzf_compress` (libdeflate at htslib's level map), `bgzf_close` (EOF block); with threads `bgzf_mt` / `bgzf_thread_pool` (blocks deflated on a pool, written in order; several files on one pool) |
 | `tpool.rs` | thread_pool.c, a pool with one process queue: `hts_tpool_init`, `hts_tpool_process_init`, `hts_tpool_dispatch2`, `hts_tpool_next_result_wait` (results in dispatch order), the `n_input` / `n_processing` / `n_output` counters (`hts_tpool_process_len`, `_sz`, `_empty`) |
+| `tmpfile.rs` | samtools tmp_file.c (markdup's temporary file: `tmp_file_open_write`'s names, one record after another, written and read back in order) and the part of lz4/lz4.c it needs: `LZ4_compress_generic` without a dictionary on a table of u32, `LZ4_decompress_safe` |
 | `getopt.rs` | getopt_long with permutation and the platform libc's error messages (opterr, `report_libc`: BSD on macOS, glibc elsewhere), getopt (quickcheck), `strtol`, `parse_int_value` |
 | `usage.rs`, `vcf/usage.rs` | the usage texts: bamtk.c and main.c `usage`, sam_opts.c `sam_global_opt_help`, and each command's usage function (bam2fq_usage and bamshuf.c's usage as functions, the others as the reference build prints them) |
 | `vcf/hdr.rs` | vcf.c `bcf_hdr_parse_line`, `bcf_hdr_register_hrec` (IDX, PASS replacement), `bcf_hrec_check`, `bcf_hdr_add_hrec`, `bcf_hdr_parse`, `bcf_hdr_parse_sample_line`, `bcf_hdr_format`, `bcf_hdr_dup`, `bcf_hdr_subset` |
 | `vcf/rec.rs` | vcf.c `bcf_enc_size`, `bcf_enc_int1`, `bcf_enc_vint`, `bcf_enc_vfloat`, `bcf_enc_vchar`, `bcf_dec_*`, `bcf_unpack`, `bcf1_sync`, `bcf_write1` body |
 | `vcf/text.rs` | vcf.c `vcf_parse` (`vcf_parse_filter`, `vcf_parse_info`, `vcf_parse_format_*` dict2/max3/alloc4/fill5/gt6/check7), dummy header lines, `get_rlen`, `vcf_format`, `bcf_fmt_array`, `bcf_fmt_array1`, `bcf_format_gt_v2`; `hts_str2int`, `hts_str2uint` |
 | `vcf/io.rs` | hts.c/vcf.c open and header read for VCF (plain, gzip, BGZF) and BCF, `bgzf_getline`/`bgzf_tell` virtual offsets (BGZF blocks read here with libdeflate, CRC checked), `bcf_read1`, `bcf_write`, `vcf_hdr_write`/`bcf_hdr_write` |
-| `vcf/csi.rs` | hts.c `hts_idx_*` with min_shift/n_lvls, `hts_adjust_csi_settings`, CSI/TBI save, `bcf_index_build3`, tbx.c `tbx_index`, `tbx_parse1` (VCF preset), index load |
+| `vcf/csi.rs` | hts.c `hts_idx_*` with min_shift/n_lvls, `hts_adjust_csi_settings`, CSI/TBI save (also the CSI of a BAM or BGZF SAM: cmds.rs `build_index_ms`, sam.c `sam_index` and `sam_index_build3`), `bcf_index_build3`, tbx.c `tbx_index`, `tbx_parse1` (VCF preset), index load |
 | `vcf/regions.rs` | synced_bcf_reader.c `bcf_sr_regions_init` (string and file), `_regions_parse_line`, `_regions_sort_and_merge` |
 | `vcf/filter.rs` | bcftools filter.c, the subset the contract uses (as the Go port: columns, INFO/FORMAT, TYPE, GT classes, computed AF/AC/AN/MAF/MAC, per-sample `&`/`|`), vcfutils.c `bcf_set_variant_type` |
 | `cram/mod.rs` | cram_io.c `cram_dopen` (reading), `cram_read_file_def`, `cram_seek` (draining the decode queue), `cram_check_EOF`, CRAM_OPT_REQUIRED_FIELDS/RANGE/NTHREADS/THREAD_POOL; cram_decode.c `cram_first_slice`, `cram_next_slice` (both loops: one slice at a time, and the thread pool's read-ahead with `job_pending` and fd->ctr / fd->ctr_mt), `cram_decode_slice_mt`, `cram_decode_slice_thread`, `cram_drain_rqueue`, `cram_get_seq`, `cram_get_bam_seq` (s->bl); cram_index.c `cram_seek_to_refpos`, `cram_index_build`, `cram_index_container`, `cram_index_slice`, `cram_index_build_multiref`; sam.c `cram_itr_query`, `sam_hdr_dup` of the CRAM header |
 | `cram/io.rs` | cram_io.c `itf8_decode_crc`, `ltf8_decode_crc`, `safe_itf8_get`, `safe_ltf8_get`, `cram_read_block`, `cram_uncompress_block` (block CRC32 check), `cram_read_container`, `cram_read_SAM_hdr` |
 | `cram/codec.rs` | cram_codecs.c decoders: EXTERNAL, HUFFMAN (canonical codes, `code_sort`), BETA, SUBEXP, GAMMA, BYTE_ARRAY_LEN, BYTE_ARRAY_STOP (TOK3's NUL stop), `cram_codec_to_id`, `get_bits_MSB` and friends, `cram_not_enough_bits`; cram_io.h `cram_get_block_by_id` |
 | `cram/slice.rs` | cram_decode.c `cram_decode_compression_header`, `cram_decode_TD`, `cram_decode_slice_header`, `cram_dependent_data_series`, `cram_decode_slice`, `cram_decode_seq` (CIGAR, bases from reference and features, MD/NM), `cram_decode_aux` (MD\*/NM\* placeholders, cF), `cram_decode_slice_xref`, `cram_to_bam` (generated names), `bulk_cram_to_bam`; cram_io.c `cram_read_slice`; sam.c `bam_set1` |
-| `cram/refs.rs` | cram_io.c `refs_from_header`, `refs_load_fai`, `refs2id`, `sanitise_SQ_lines`, `cram_load_reference`, `cram_populate_ref`, `cram_get_ref`, `expand_cache_path`; open_trace_file.c `tokenise_search_path`, `expand_path` |
+| `cram/refs.rs` | cram_io.c `refs_from_header`, `refs_load_fai`, `refs2id`, `sanitise_SQ_lines`, `cram_load_reference`, `cram_populate_ref`, `cram_get_ref`, CRAM_OPT_SHARED_REF (`Refs::sharing`), `expand_cache_path`; open_trace_file.c `tokenise_search_path`, `expand_path` |
 | `cram/index.rs` | cram_index.c `cram_index_load`, `link_index`, `cram_index_query` (from a previous entry too), `cram_index_query_last`, `cram_index_extents`, `cram_num_containers_between`, `cram_num_containers`, `cram_container_num2offset`, `cram_container_offset2num`; bgzf.c mode "wg" writing (`bgzf_write`, `bgzf_gzip_compress`, `bgzf_close`) through the platform zlib |
 | `cram/rans.rs` | htscodecs rANS_static.c `rans_uncompress` (4x8 order 0/1), rANS_static4x16pr.c and rANS_static32x16pr.c `rans_uncompress_to_4x16` with its order-0/1 4- and 32-way decoders, rANS_static16_int.h frequency tables, pack.c `hts_unpack_meta`/`hts_unpack`, rle.c `hts_rle_decode`, utils.h `unstripe`, varint.h `var_get_u32`; `rans_dec_func` (the NEON decoders for 32 states on arm64) |
 | `cram/rans_neon.rs` | htscodecs rANS_static32x16pr_neon.c `rans_uncompress_O0_32x16_neon`, the vector loop of `rans_uncompress_O1_32x16_neon` (both shifts), the `idx`/`idx2` shuffle tables |
+| `cram/rans_enc_neon.rs` | htscodecs rANS_static32x16pr_neon.c, the vector loops of `rans_compress_O0_32x16_neon` and `rans_compress_O1_32x16_neon` with `vtab` and `nbits` (rans_enc.rs has the encoders around them) |
 | `cram/arith.rs` | htscodecs c_range_coder.h (decoding), c_simple_model.h, arith_dynamic.c `arith_uncompress_to` (order 0/1, RLE, PACK, CAT, STRIPE, bzip2 EXT) |
 | `cram/fqzcomp.rs` | htscodecs fqzcomp_qual.c `fqz_decompress` (`fqz_read_parameters`, `read_array`, `fqz_update_ctx`, `decompress_new_read`) |
 | `cram/tok3.rs` | htscodecs tokenise_name3.c `tok3_decode_names`, `decode_name` |
 | `cram/bz2.rs`, `cram/md5.rs` | bzip2 blocks through the platform libbz2 (`BZ2_bzBuffToBuffDecompress`); MD5 for the slice reference checksums |
-| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfsort.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
+| `vcf/cmd.rs`, `vcf/cmd2.rs` | bcftools vcfview.c, vcfquery.c/convert.c (format elements), vcfindex.c, vcfconcat.c (init_data's header checks with bcf_hdr_merge, the as-is concatenation with its contiguity checks, `--naive`), vcffilter.c (`set_genotypes`), vcfutils.c `bcf_trim_alleles`, `bcf_remove_allele_set`, `bcf_calc_ac` |
+| `vcf/sort.rs` | bcftools vcfsort.c: `main_sort`, `parse_mem_string`, `init`, `buf_push` with `pack_bcf_data`'s sizes, `cmp_packed_bcf_pos_ref_alt_stable`, `buf_flush`, `do_partial_merge`, `merge_blocks` with `cmp_bcf_pos_ref_alt`, `merge_to_output`; reheader.c `init_tmp_prefix` |
 | `vcf/consensus.rs` | bcftools consensus.c, all of it: `main_consensus` (options, usage), `init_data`, `init_region`, `next_vcf_line`, `unread_vcf_line`, `flush_fa_buffer`, `apply_absent`, `freeze_ref`, `mark_del`/`mark_ins`/`mark_snv`, `iupac_init`/`iupac_add_gt`/`iupac_set_allele`, `apply_variant`, `mask_region`, `consensus`, `init_chain`, `push_chain_gap`, `print_chain`; bcftools.h `iupac2bitmask`, `bitmask2iupac`; smpl_ilist.c `smpl_ilist_init`; regidx.c `regidx_init` (the parser its file name picks), `regidx_parse_bed`, `regidx_parse_vcf`, `regitr_overlap` (over regidx.rs); synced_bcf_reader.c with one reader and require_index: `bcf_sr_add_reader`'s checks in their order, `bcf_sr_set_regions` after the reader, `_readers_next_region`, `_reader_seek`, `reader_fill_buffer` (a position at a time, the regions overlap), `bcf_sr_next_line`, `bcf_sr_strerror`; vcf.c `bcf_set_variant_type` (with its length), `bcf_set_variant_types`, `bcf_get_variant_type`, `bcf_has_variant_types` (the types kept in the record), `bcf_update_alleles_str`; bcftools rbuf.h (`rbuf_append`, `rbuf_shift`); bcf_sr_sort.c `bcf_sr_sort_next` for one reader |
 | `minibwa/main.rs` | minibwa r429 (lh3/minibwa 18bd00a) main.c: `main`, `usage`, `version` |
 | `minibwa/mapmain.rs` | map-main.c `main_map` (both option passes), `mb_map_file`, `worker_pipeline` (batches and fragments, "/1" "/2" trimming, sub-batches, per-batch insert sizes, output loop), `worker_for_se_batch` (with apple-speed's sub-batch SA lookup), `worker_for_pe`, `mb_insert_hdr`, `set_ins_size`, `yes_or_no`, `usage_map`; map-algo.c `mb_idx_load`; kthread.c `kt_for`/`kt_pipeline` as threads and channels |
@@ -63,6 +68,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `minibwa/bwtlow.rs` | `index -l`: the port's own blockwise BWT builder (bwtgen.c is GPL-2 and not ported); `mb_bwt_gen_sa`'s samples by LF walks from the block starts |
 | `minibwa/bwt.rs` | bwt.c: `mb_bwt_init_from_raw` (as an encoder fed in order), `mb_bwt_rank11/1a/2a` (`rank_half`, `rank1a_core`), `mb_bwt_extend`, `mb_bwt_smem_batch` (its queue and prefetches; `se_forward`, `se_forward_end`, `se_text_base` and stages 7 to 9), `bwt_invPsi`, `mb_bwt_sa_batch`, `mb_bwt_count_kmer`, `mb_bwt_cache`, `mb_bwt_load`, `mb_bwt_save` |
 | `minibwa/l2b.rs` | l2bit.c: `l2b_import`, `l2b_format_seq` (the seeded base for ambiguous ones), `l2b_add_seq`, `l2b_save`, `l2b_load`, `l2b_save_pac`, `l2b_intv2cid`, `l2b_getseq`, `l2b_getambi` |
+| `minibwa/words.rs` | kommon.c `kom_mmap_file`: the index's arrays in memory or in the mapped files (`--mmap`) |
 | `minibwa/kseq.rs` | kseq.h (kstream, `ks_getuntil2`, `kseq_read`) over zlib's gzread, made here or ahead on a thread; bseq.c `mb_bseq_read`, `mb_bseq_read_frag`, `kseq2bseq`, `mb_qname_same` |
 | `minibwa/ketopt.rs` | ketopt.h (argument permutation included: it shows in @PG CL) |
 | `minibwa/opt.rs` | options.c (`mb_opt_init`, `mb_opt_preset`, `mb_opt_adap`), minibwa.h flags |
@@ -93,11 +99,31 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
 - An output that is also an input is refused before it is opened: `samtools cat: output file "x.bam" is also an input
   file; nothing was written`, exit status 1 (alnout.rs `output_is_input`, by device and inode, so links and other
   spellings of the path count; cat, merge, view, collate, fixmate, markdup with `--rs-also-output`, fastq/fasta and
-  import). samtools opens the output, which empties the input it is still reading: `cat -o x.bam x.bam y.bam` ends with
-  exit status 0 and an unreadable x.bam, view, collate, fixmate and markdup with 1 and the input gone
-  ([samtools#2462](https://github.com/samtools/samtools/issues/2462)). `sort -o x.bam x.bam` reads everything before it
-  opens the output and works in both. A shell redirection (`> x.bam`) empties the file before the program starts, and
-  nothing here can see it.
+  import; since 0.2.5 index). samtools opens the output, which empties the input it is still reading: `cat -o x.bam
+  x.bam y.bam` ends with exit status 0 and an unreadable x.bam, view, collate, fixmate and markdup with 1 and the
+  input gone ([samtools#2462](https://github.com/samtools/samtools/issues/2462)). `sort -o x.bam x.bam` reads
+  everything before it opens the output and works in both. `index -o x.bam x.bam` in samtools reads the BAM and then
+  writes the index over it, with exit status 0. A shell redirection (`> x.bam`) empties the file before the program
+  starts, and nothing here can see it.
+
+- `collate` leaves no temporary files behind. samtools removes each of its `-n` files (64) after reading it back, so
+  a collate that fails, or is killed by a signal (`collate -O in.bam prefix | head`: SIGPIPE), leaves those it has not
+  read yet, hundreds of MB, and a full disk after a few such runs
+  ([samtools#932](https://github.com/samtools/samtools/issues/932)). The port removes each file's name as soon as it has
+  made it and reads the file back through the handle it wrote it with (collate.rs `TempFile`), so the space is given
+  back however the process ends, by SIGKILL too; only a kill between the two calls, microseconds apart, leaves an empty
+  file. The names, the messages that name them, the exit status, the signal it dies of and the output are samtools'; the
+  files are open all along, no more of them at once than samtools has while it writes them (at macOS's default limit of
+  256 open files both take `-n` up to 252, and fail with the same line above it). While it runs the files do not show in
+  the folder (`lsof +L1` lists them). On a file system that does not remove an open file they keep their names, and go
+  when they are read or collate fails.
+
+- `markdup --input-fmt-option filter=EXPR` when the file's last records do not pass: samtools 1.25 still writes the
+  last record it passed over (write_out_end_of_list goes by the name;
+  [samtools#2464](https://github.com/samtools/samtools/issues/2464)): the BAM is broken, a CRAM output crashes it. The
+  port writes the same record from SAM and CRAM input, and the same line, without its tags, from BAM input to SAM;
+  from BAM input to BAM or CRAM, and with `-S`, it leaves the record out
+  (`markdup::tests::filtered_reads_at_the_end`). A file whose last record passes has none of this.
 
 - A CRAM whose file definition or header container is cut short or damaged (cut inside the 26-byte file
   definition or the header container, nothing after the file definition, a major version above 4, a bad container
@@ -111,6 +137,11 @@ hts-conformance holds the port to the fixed output (`spec/known.tsv` rows marked
   open file "X" : Invalid argument`, then the command's own line ending in ": Invalid argument", on every platform
   (`CramReader::open`, `hts::log_hopen_failure`). A wrong magic number (a version byte htslib does not take for
   CRAM, an unknown binary format) stays "Exec format error", as in samtools, which sets that errno itself.
+- `samtools index -m INT` above 35 is refused ("min_shift 36 is too large: at most 35", exit status 1), and so is a CSI
+  of a reference longer than 2^62 - 256 bases. hts_adjust_csi_settings compares the longest reference with
+  1 << (min_shift + 27), which a 64-bit number no longer holds from 36 on. What samtools 1.25 does then is undefined: on
+  this Mac `-m 36` and `-m 100` never end, and `-m 37` to `-m 64` end with exit status 0 and (for a 249 Mb contig) an
+  index whose min_shift says 65.
 - SAM text (plain, gzip or BGZF) read with `-@`/`--threads`, by any command: the port reads it as samtools 1.25 reads
   it without threads, the same on every run and at any `-@` (`samin::SamIn::with_threads`). htslib 1.25's
   multithreaded SAM reader (sam_set_threads: sam_dispatcher_read cuts the text into 240000-byte chunks at line ends,
@@ -186,16 +217,34 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   default, 10, 12. A bad value prints get_int_kmg's error, an unknown key hts_opt_add's, and the command's usage. SAM
   output stays text, except that `-O sam` with a level option (and `-O sam.gz`) is BGZF SAM (parse_sam_global_opt);
   view writes its header for -b (out_mode 'b') even when -O makes the output SAM.
-- `--input-fmt-option OPT[=VAL]` (alnout::input_fmt_option, for view, sort, collate, fixmate, markdup, fastq/fasta,
-  import, coverage, mpileup, flagstat, idxstats): `reference=FILE` is the CRAM input's reference, and view also takes
-  `required_fields=N` (CRAM_OPT_REQUIRED_FIELDS; with -c view sets its own fields, as in the C). An option hts_opt_add
-  refuses (an unknown name, a bad value) prints its error and the command's usage. Every other option samtools takes is
-  refused with "not supported by this port" and exit status 1, never ignored: `filter=` chooses the records, so
-  ignoring it, as coverage, fastq, collate, fixmate, markdup and import did up to 0.2.3, gives a wrong result with exit
-  status 0. `--input-fmt` is the usage in all of them, as in the C (SAM_OPT_GLOBAL_OPTIONS declares it '-',
-  getopt_long's '?'). merge does not take `--input-fmt-option` here. htslib 1.25 reads the number of
+- `--input-fmt-option OPT[=VAL]` (alnout::input_fmt_option, for view, sort, merge, collate, fixmate, markdup,
+  fastq/fasta, import, coverage, mpileup, flagstat, idxstats): `reference=FILE` is the CRAM input's reference,
+  `filter=EXPR` chooses the records (the next item), and view also takes `required_fields=N`
+  (CRAM_OPT_REQUIRED_FIELDS; with -c view sets its own fields, as in the C). An option hts_opt_add refuses (an unknown
+  name, a bad value) prints its error and the command's usage. Every other option samtools takes is refused with "not
+  supported by this port" and exit status 1, never ignored. `--input-fmt` is the usage in all of them, as in the C
+  (SAM_OPT_GLOBAL_OPTIONS declares it '-', getopt_long's '?'), so `--input-fmt bam,filter=EXPR` is taken by none: in
+  samtools 1.25 only ampliconstats, checksum and addreplacerg have it, which are not ported. htslib 1.25 reads the number of
   `required_fields=` in base 10 only (1.24 took 0x1FF too, [htslib#2263](https://github.com/samtools/htslib/issues/2263)),
   and so does the port: 511, not 0x1FF.
+- `--input-fmt-option filter=EXPR` is htslib's fp->filter: the reader itself passes over the records the expression (the
+  language of `-e`, expr.rs) is not true for, so the command never sees them (`hts::Bgzf`, `samin::SamIn` and
+  `cram::CramReader` each keep an `expr::InFilter`, None without the option). As in htslib: the last one given counts,
+  `filter` without a value is "1"; the expression is not looked at before the first record, so a bad one is
+  `[E::sam_passes_filter] Couldn't process filter expression` and the command's own read-failure line (view's ends in the
+  errno of the last tag the filter did not find: `Filter::errno`), and nothing at all on an input without records;
+  import takes the option and its FASTQ records are not tested. idxstats with an index reads no records and counts all
+  of them. Three things follow from where htslib tests the record, and are kept:
+  - On CRAM a command that decodes only some fields tests the filter on those: fastq, idxstats and `view -c` do not
+    decode the mapping quality, so `mapq>20` is true for every read there (255), as in samtools.
+  - htslib's region iterator (hts_itr_next) checks whether the file position has left the index chunk before it reads,
+    and one read can now pass over many records. When it passes over all from the end of one chunk into the next, the
+    first record found is returned, and then the iterator goes to the start of the next chunk and returns it again:
+    `view FILE REGION` has the read twice, coverage counts it twice; `-M` does not
+    (`view::tests::region_with_a_filter_as_htslib`).
+  - `retrieval of region #N failed` takes N from the iterator's current record, and a bad expression fails before there
+    is one: it is #0 here. For a region of a CRAM, `.` and `*` samtools prints a variable that was never set (#1 in
+    the builds tried).
 - Records keep htslib's in-memory layout (`bam1_t`: qname padded to 4, cigar, seq, qual, aux), so the C
   logic (fix-ups, tag removal, formatting) ports line for line; noodles' record types are not used.
 - The header is parsed into a port of htslib's hrecs only where samtools does (@PG, sort order, merge, cat,
@@ -233,7 +282,7 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   floats, then `bam1_cmp_core` by position or with -n/-N by name) and `SS:unsorted:TAG:...`, cut at a NUL as
   snprintf leaves it for a one-letter tag. Not ported: `-M`/`-I` (minimiser order) and `--template-coordinate`
   (each says "not supported by this port", unless `-t` overrides the order as it does in samtools), and
-  `--input-fmt-option` other than `reference=`; `-K`, `-w`, `-R`, `-H` are checked and have no effect without `-M`.
+  `--input-fmt-option` other than `reference=` and `filter=`; `-K`, `-w`, `-R`, `-H` are checked and have no effect without `-M`.
 - sort speed, with samtools' order kept (every comparison gives samtools' result, or the order is one that any
   stable sort by the same total key gives): a coordinate chunk is one stable LSD radix sort of (key, index) on
   threads instead of per-thread blocks and a heap merge (the blocks' merge by (key, block) is that stable sort; the
@@ -248,6 +297,38 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   6.01/726 (5 runs); `-n -m 1G` 7.96/4169, 8.69/3899, 5.72/4323 (3 runs); `fixmate -m -u | sort -m 1G -l 1`
   6.84, 7.41, 6.11. The rest is mostly BGZF compression (level 7 by default) on the 8 threads, as in samtools; the
   -n keys cost about 240 MB (24 bytes a record) with all records in memory.
+- sort's memory (sortmem.rs): a record in memory is a 72-byte Record and its data in a malloc block of its own. With
+  `SAMTOOLS_RS_ACCEL=dense` (part of `all`) the records lie one after another in 1 MB blocks, 40 bytes of fixed fields
+  (52 when a position does not fit 32 bits) and the data, and 8 bytes for where each starts; the sort reads what it
+  compares from there, and a record is made a Record again when it is written. When a chunk spills is still counted
+  as samtools counts it, 80 bytes and the data, so the temporary files and the messages are the same. With either
+  storage the next records to be written are prefetched: they lie in memory in the input's order. 1.28M reads, Apple
+  M4 Pro, medians of 5, Gcycles / peak footprint in MB, before, now, and with `dense`: `-@ 4` 20.2 / 447, 19.6 / 448,
+  19.8 / 385; one thread 19.5 / 420, 19.1 / 420, 19.1 / 357; `-@ 8 -m 20M` (two temporary files) 26.9 / 244,
+  26.4 / 245, 26.4 / 214; `-O cram -@ 4` 11.0 / 518, 10.6 / 524, 10.7 / 460.
+- markdup's temporary file (`-S`; tmpfile.rs) holds the records' fields and bytes in LZ4 blocks of 128 KB, as samtools'
+  holds its bam1_t in groups of 100 records, and is deleted as soon as it is open, as samtools deletes its own. Up to
+  0.2.4 it was a level-1 BAM: almost two thirds of the cycles of `-S -u` went into it, a position past 2^31 in SAM
+  input failed ("Positional data is too large for BAM format", where samtools goes on), and a killed run left it
+  behind. On the harness's 1.28 M reads (M4 Pro, Gcycles, samtools / 0.2.4 / now): `-S -d 100 -@ 4` 28.6 / 31.0 /
+  26.9, `-S -u` 7.9 / 10.1 / 6.1; the memory is 0.2.4's. The file takes 215 MB, samtools' 215, the level-1 BAM 146. Not
+  compressed at all it takes 375 MB and `-S -u` 2.4 Gcycles less: on a whole genome that is hundreds of gigabytes of
+  disk more than samtools needs, so LZ4 stays.
+- markdup's memory at a deep position ([samtools#2296](https://github.com/samtools/samtools/issues/2296), 40 million
+  reads at one place). All reads from the one being read back to the first that may still be marked wait in memory, in
+  samtools too. `SAMTOOLS_RS_MARKDUP_MEM=SIZE` (off by default; markdup.rs `Spill`) bounds their records, each counted
+  as 80 bytes and its data: past SIZE the oldest go to a temporary file (tmpfile.rs) until half of SIZE is left. The
+  oldest are also the first to be written, so the file is read in the order it was written. It starts over whenever
+  all of it has been read back, so it grows to the size of one deep stretch, and at most to that of a chromosome's reads
+  when SIZE is below what ordinary coverage holds. The decisions need little of a record: the keys, the links of a
+  chain and the score are in its node, and of the record itself its name, its flag and the tags ms, do, dt, SA and XA
+  (`kept_part`); without `-t` or `-d` not even those, if neither hash points at it. The flag and the tags it got while
+  it waited are put on it when it comes back (`take_back`). A record whose tags do not parse to the end stays in memory.
+  The nodes, 96 bytes each, and the hashes' keys are not bounded.
+  6 M reads (3 M pairs) with one end at one position, `-u -@ 4`, M4 Pro, medians of 3, MB / Gcycles: samtools 4523 /
+  17.5, 0.2.4 2820 / 16.9, now 2541 / 16.3, with 512M 678 / 24.4, 64M 539 / 26.0, 1 byte 522 / 26.2, and 529 MB of
+  file (C's LZ4 makes 518 of it). With `-t`: 4524 / 25.0, 4490 / 29.0, 4224 / 29.7, with 64M 1480 / 42.3. What makes
+  the run without a limit lighter is the node: one key of 40 bytes and 4-byte links instead of two and 16-byte ones.
 - merge's random ID suffixes use a port of POSIX `srand48`/`lrand48` seeded like samtools (`-s`, else the time).
 - cat and reheader copy BGZF blocks raw like samtools; the new header and the rest of the current block are
   recompressed as bam_hdr_write and bgzf_write + bgzf_flush do on a file opened "w" (out.rs `bgzf_blocks`):
@@ -295,11 +376,33 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
 - A plain FASTA (faidx, and the reference of mpileup and CRAM) is read region by region through a window of up to
   1 MiB, as htslib reads it through its buffer. One pread a line, as before, cost a whole-genome gVCF tens of seconds
   of system time a piece: mpileup fetches the whole chromosome, and 16 processes reading one FASTA so contend in the
-  kernel (16 fetches of hs37d5's X: 516 s of system time, now 5.6 s). A BGZF FASTA is decompressed whole into memory
-  by the faidx command, and from the block its `.gzi` names by the others; `.gzi` entries come from the noodles-bgzf
-  block positions.
+  kernel (16 fetches of hs37d5's X: 516 s of system time, now 5.6 s). A BGZF FASTA is decompressed from the block its
+  `.gzi` names, by every command (up to 0.2.4 the faidx command decompressed all of it for any region); `.gzi` entries
+  come from the noodles-bgzf block positions.
+- Building a `.fai` (faidx on a FASTA or FASTQ, and wherever a missing one is built: mpileup, a CRAM's reference, view -T)
+  reads 128 KiB at a time, or a BGZF block, and a line at a time within that (`Text` in faidx.rs: memchr for the
+  newline, then a count of the isgraph() bytes), where up to 0.2.4 it held the whole file, 3 GB for a human genome. The
+  index keeps each name once. `faidx REF REGION` of a plain FASTA writes a region longer than 256 KiB in pieces, also
+  with -i (read from its end): the C holds the whole sequence and writes none of it when the file ends too early, so
+  whether the last base is in the file is looked at first. A region of a BGZF FASTA is held whole, as in the C, because
+  a damaged block shows only when it is unpacked.
+- With 16 regions or more of a BGZF FASTA (`faidx -r`), those of up to 256 KiB are read ahead, up to 64 MiB at a time,
+  in the order of the file, and written in the order asked for (`Ahead` in faidx.rs): in any other order the C unpacks a
+  block for each, 35 times the work for 20,000 small regions of 20 Mb. Where the regions are so many and so scattered
+  that the batches would unpack the file more than 1.25 times, it is unpacked once and held, as up to 0.2.4 it always
+  was. What fails in the reading ahead is not reported: the region is read again in its turn, and reported as the C does.
 - The BAI is built by the ported htslib algorithm with an emulated khash, written uncompressed like htslib's
-  ("wu"); `-c`/`-m` (CSI) are refused.
+  ("wu"). `-c` and `-m INT` (since 0.2.5) write a CSI with the code `--write-index` and `bcftools index` already used:
+  levels from the longest reference in the header, each bin's loff, the metadata bin, BGZF blocks at the default level.
+  The file is samtools' byte for byte. As in samtools the last of `-b`, `-c` and `-m` decides, a min_shift of 0 or less
+  gives a BAI (named .bai), and a CRAM gets its .crai whatever these options say.
+- `samtools index A B` takes B for the index to write only if B cannot be opened or is an index (textin.rs
+  `is_index_file`, hts_detect_format2's index_file: BAI, CSI, TBI, a gzip CRAI, and .gzi, .fai and .fqi by extension);
+  otherwise it asks for `-M`. Up to 0.2.4 the port took any BGZF or gzip file for an index, so `index a.bam b.bam`
+  without `-M` wrote a.bam's index over b.bam.
+- What `samtools index` prints after "failed to create index" is the errno it finds. A read past the index's range sets
+  ERANGE, a missing second operand leaves ENOENT, `-m` and `-@` clear it (parse_int_value), and otherwise it is what the
+  process started with: ENOENT on macOS, nothing on Linux.
 - The index's final offset is the offset after the last record, not noodles' position after the EOF read.
 - A BGZF stream cut inside a block fails as htslib's bgzf_read_block does, with its message: "Failed to read BGZF
   header at offset N" (noodles takes a cut header for a clean EOF) or "Failed to read BGZF block data at offset N
@@ -387,6 +490,10 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   | `mpileup -B`, `coverage` | 5 | 6 | |
 
   The last row is the whole cost elsewhere: a megabyte where a command has little else. Linux keeps its own malloc.
+- The pileup engine (vcf/plp.rs; samtools coverage and mpileup, bcftools mpileup) keeps what it asks of every read at
+  every position, its place and its CIGAR state, side by side in a Vec, where htslib walks a linked list of its records.
+  In an M/=/X operation before its last base an entry is filled in without resolve_cigar2. Gcycles on an M4 Pro,
+  samtools / 0.2.4 / now: `coverage` 4.02 / 4.63 / 3.49 (1.28M reads), `mpileup -B -f` 1.88 / 1.66 / 1.42.
 - CRAM decoding with threads is htslib's thread pool on the input. Each command gives its CRAM input threads where
   samtools does, with htslib's results-queue size: view, collate, fixmate, markdup (a pool of `-@ N`, qsize N*1.3+1),
   sort (only past `-@ 1`), fastq (qsize 2N), flagstat, idxstats and index (`hts_set_threads`, 2N); quickcheck and
@@ -487,6 +594,10 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   record: on a single-sample VCF (1.5M records, 43 MB .vcf.gz, Apple M4 Pro, Gcycles) `view -Ou` took 6.3 against
   bcftools' 3.0, now 3.2; `index -t` 2.0 against 1.2, now 1.1. `view -s` also kept two spare INFO fields for every
   record it wrote (71 MB after 500,000 records, now 4).
+- `--regions-overlap` and `--targets-overlap` (since 0.2.5 in bcftools view, query and filter, `--regions-overlap` in
+  call): which records a region takes, by POS (0), by the record's length (1) or by the variant's (2). Until 0.2.4 view
+  and call took the options and ignored them (regions as 1, targets as 0, the defaults), and query and filter refused
+  them. `convert --gvcf2vcf` and `consensus` had them right.
 - SIMD: htscodecs' NEON rANS decoders for 32 states (order 0, and order 1's vector loop at shifts 10 and 12) are
   ported through `std::arch` with the C's shuffles and its table layout (a row per context, kept per thread), and
   picked on arm64 as `rans_dec_func` picks them; like the C, the order-0 one reads zeros past a cut input. Elsewhere
@@ -494,8 +605,39 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   both shifts, 0 to 1 MiB) and on every rANS Nx16 and name-tokeniser block of the corpus CRAMs. SSE4.1/AVX2 versions
   are not ported: the release is arm64 only (on x86-64 the scalar code gives the same bytes). The quality blocks of the
   10M-read CRAM decode at 1.33 GB/s against 0.81 with the scalar code.
+- SAM text (seqtext.rs, used by everything that reads or writes it, minibwa's `--rs-fixmate` included): bases are
+  unpacked 32 at a time through a table lookup, as htslib's nibble2base_neon does, and packed 32 at a time (a lookup in
+  two 64-byte tables, seq_nt16_table for codes below 128), for which htslib has no vector code. The bases left after the
+  whole blocks are done by taking a block that ends with the last one. Elsewhere than on arm64 a table of pairs gives two
+  bases at a time; tests check both against the C's loops. The qualities are plain loops, which the compiler makes
+  vectors of; line ends and the tabs after the longer fields are found with memchr, as in the C; numbers are written two
+  digits at a time, as kputuw does. A record read from text keeps its buffer for the next line, as a bam1_t does (each
+  line allocated one). Reference names are still looked up in the header one after another, where the C has a hash: with
+  3,366 contigs `view -h` of SAM takes nine times samtools' cycles. Billions of cycles, medians of 5 (Apple M4 Pro; 1.28M
+  reads of 100 to 150 bases, a 126 MB BAM or 410 MB of SAM; the long reads are 600 of up to 500,000 bases; the same
+  memory on one thread):
+
+  | command | before | after | samtools 1.25 |
+  |---|---|---|---|
+  | view -h, BAM to SAM | 2.07 | 1.64 | 1.85 |
+  | view -h, SAM to SAM | 2.55 | 1.07 | 2.07 |
+  | view -u, SAM to BAM | 2.43 | 1.32 | 2.01 |
+  | view -b -1, SAM to BAM | 6.63 | 5.62 | 6.42 |
+  | view -c, SAM | 1.87 | 0.80 | 1.35 |
+  | view -h, SAM to SAM, long reads | 1.61 | 0.43 | 0.85 |
 - Single-thread work besides: the name tokeniser no longer allocates per name, MD5 has its 64 steps written out,
   `cram_to_bam` writes in place.
+- The rANS Nx16 encoder's 32-state loops have NEON too (rans_enc_neon.rs), one loop for orders 0 and 1, which differ
+  only in where a symbol's table entry is. The states' product with the reciprocal is taken from the upper halves of the
+  64-bit products, since its shift is never below 32; the C shifts all 64 bits. Tests check it against the scalar steps,
+  for streams of 0 to 200,000 bytes and for every frequency at both table sizes. 32 states are for blocks of 50,000
+  bytes or more in CRAM 3.1: of a 1.28M-read BAM written with default options, 77% of the bytes this coder gets and 62%
+  of its time (order 0: 53%, order 1: 9%); the rest goes to its 4-state coders, and CRAM 3.0's rANS 4x8 has 4 states as
+  well (htscodecs has no NEON for those). With the counting and the tables order 0 takes 0.67 to 0.74 ns a byte against
+  1.02 to 1.11 with the scalar steps, order 1 1.05 to 1.26 against 1.35 to 1.52 (made-up qualities, 40 and 4 values, in
+  blocks of 500,000). In billions of cycles (Apple M4 Pro, medians of 5; the same files and memory) `view -C` of those
+  reads takes 8.73 against 9.21, samtools 9.28, and `sort -O cram -@4` 10.02 against 10.47, samtools 11.41. CRAM 3.0
+  gains nothing.
 - CRAM 3.0's rANS 4x8 (rANS_static.c) is decoded with the C's layout and steps: per context a byte per slot and a
   (start, freq) per symbol (the port had a 6-byte slot per entry, 24 KB a context against 4 KB, behind a
   map-then-Vec lookup and a byte loop for the renormalisation), the tables kept per thread with the rows the last
@@ -503,7 +645,7 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   RansDecRenorm2/RansDecRenormSafe, and the C's quirks kept (the 4095-total fill goes to the unmapped context's
   row, the first step reads start and frequency from row 0, the order-0 tail is each state's next symbol with no
   step). The decoder's searches for a stop byte, a NUL or an N in the reference go through libc's memchr
-  (`cram::find_byte`), as htslib's do; an iterator's `position` went byte by byte.
+  (`seqtext::find_byte`), as htslib's do; an iterator's `position` went byte by byte.
   `view -u -T ref.fa x.cram chr2 | flagstat -` on the 10M-read corpus as CRAM 3.1 and 3.0 (chr2: 2.65M reads; Apple
   M-series, shared machine at load 16-20, C, the port before and after interleaved, medians of 5; pipe wall s / view
   CPU s / view peak RSS MB). The time is view's: flagstat runs on another core (on a 6M-read uncompressed BAM from a
@@ -534,7 +676,17 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   first pass is done. On mp_synth_M.v31.cram (207k reads, medians of 5) `bcftools mpileup -f` takes 1.31 s against
   1.39.
 - CRAM input: view, index, idxstats, flagstat, quickcheck, sort, collate, fastq/fasta, fixmate, markdup, cat (since
-  0.2.0) and bcftools mpileup/mpileup-call; merge and reheader still take BAM only.
+  0.2.0), merge and bcftools mpileup/mpileup-call; reheader still takes BAM only.
+- merge on CRAM (any mix of CRAM, BAM and SAM inputs, `--reference` for all of them and for a CRAM output): each CRAM is
+  decoded on the merging thread, as in samtools, which gives merge's inputs no threads; `-@` is the output's. As
+  bam_merge_core2 does with CRAM_OPT_SHARED_REF, the CRAM inputs whose @SQ lines give the same targets as the first
+  input's share one set of reference sequences (`Refs::sharing`: the sequences are shared, the M5 and UR they are looked
+  up by are each file's own), so a contig is in memory once and not once per input; and a CRAM output is encoded against
+  that set if every input has those targets, even where `--output-fmt-option reference=` names another file (an @SQ M5
+  that does not match it then fails the output). The CRAM written without `-@` has samtools' bytes. With `-@` samtools'
+  own bytes vary from run to run and it sometimes fails with "Reference id N is outside the header range"; the port
+  writes what it writes without threads. When a CRAM output cannot be written, samtools' message ends in whatever errno
+  was left (`: No such file or directory` for an M5 mismatch), the port's has no such ending.
 - SAM input (plain, gzip, BGZF) everywhere samtools reads it: view (regions too, from a .bai on BGZF SAM), index
   (BAI on BGZF SAM; offsets into the compressed text), idxstats, flagstat, quickcheck (FASTQ/FASTA count as sequence
   data with no targets, as in htslib), sort, merge, bcftools mpileup, and collate/fixmate/fastq/markdup as before. One
@@ -559,6 +711,34 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   indexed file that is the C's set of reads in the C's order: every read overlapping an interval lies in that
   interval's chunks, and the C's skipping of chunks for intervals already passed only saves reading. On CRAM each
   reference's intervals are read as one range, from the first start to the last end, with the same test.
+
+### bcftools sort
+
+- Equal positions are ordered two ways in vcfsort.c: by strcmp of the alleles within a block of `-m` bytes, by
+  strcasecmp between blocks (`a` against `G`). So the order depends on which records share a block, and the port ends
+  its blocks at the same records: it counts the bytes the C's packed records take, 90% of `-m` and the record that did
+  not fit included, and merges its temporary files when the C does (32 of a layer into one of the next). Its own
+  records are smaller, so a block takes less memory than the C's.
+- The C writes every block to a temporary file, the last one too. The port merges the last block from memory; input
+  that fits in `-m` makes no temporary file. The messages are still the C's (`Merging 1 temporary files`).
+- Temporary files are BGZF at level 1, as the C's. Uncompressed they made a sort that spills cost 12% to 27% fewer
+  cycles, but took the disk the C's compression saves.
+- Each temporary file loses its name as soon as it is open, and the directory (`-T`, else `$TMPDIR` or `/tmp`, as the
+  C makes it) is on the disk only while a file is made in it. So a sort stopped by a signal or a closed pipe leaves
+  nothing; the C leaves the directory with its files. `ls` does not show the files while the sort runs, either.
+- 1.5M records of one sample, Apple M4 Pro, medians of 5, the output the same every time (before: every record was kept
+  unpacked, and `-m` and `-T` were ignored):
+
+  | input, `-m` | before | after | bcftools 1.25 |
+  |---|---|---|---|
+  | VCF.gz in order, 768M | 11.5 Gcycles, 2012 MB | 7.9, 121 MB | 8.0, 142 MB |
+  | VCF.gz in order, 50M | 10.6, 2012 MB | 9.2, 44 MB | 8.0, 52 MB |
+  | VCF.gz in order, 2M | 11.2, 2012 MB | 11.8, 12 MB | 10.6, 11 MB |
+  | BCF shuffled, 768M | 13.3, 2017 MB | 3.2, 120 MB | 6.6, 142 MB |
+  | BCF shuffled, 50M | 12.9, 2017 MB | 4.1, 43 MB | 6.8, 52 MB |
+
+  A small `-m` on a VCF in order is where the C stays cheaper: the port spends more on writing and reading the
+  temporary files.
 
 ### bcftools consensus
 
@@ -677,6 +857,15 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
 - Buffers that pass between threads (SAM chunks, decompressed chunks, record batches, a batch's read and hit
   arrays) are handed back and reused rather than freed: macOS's malloc kept freed large blocks resident ("Malloc
   Large (empty)" in vmmap, 0.3 to 0.7 GB in a run on the perf genome).
+- `--mmap[=lite]` maps the index as r429 does (words.rs; `mb_bwt_load_mmap`, `l2b_load_mmap`): the BWT, the sampled
+  suffix array and the packed reference stay in the files, in pages that the page cache shares between processes and
+  that the system can drop and read again. Off by default, since mapping from it takes more CPU, in the C too. On the
+  chr20 index (400,000 pairs, `-t 4`, Apple M4 Pro, medians of 5, the SAM the same): 69.1 Gcycles and a footprint of
+  880 MB without it, 74.7 and 780 with it (the C: 93.1 and 1036, 109.6 and 897). The suffix array is the file's 8
+  bytes per value there, not the packed 5, so with every page touched the resident size is larger than without
+  `--mmap`; what goes down is the memory that belongs to the process. Linux reads the files in at the start
+  (MAP_POPULATE) unless `=lite`; macOS has no such flag and reads pages as they are used, with either. A file shorter
+  than its header says, or an .l2b longer than that, is refused as a missing one, as in the C.
 - Not the C's at `-t` 2 and more, before and after the changes above (found while checking them): kt_pipeline's
   workers (two at `-t 2`, three beyond) each call the read step again after one of them got no batch, so the C reads
   past the end once per worker. On well-formed input that reads nothing; on a FASTQ record that fails to parse, or
@@ -701,7 +890,7 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   --meth`; the subcommands `mem`, `fa2bit`, `genraw`, `raw2bwt`, `genbwt`, `gensa`, `getref`, `bench`, `fastmap`.
   Ported though GenACGT does not use them: `-x` presets, `--hic`, `-5`, `-P`, `-u`, `-y`, `-b cs|ds|MD`, `--eqx`,
   `--outn`, `--outs`, `--xa`, `-I`, `-O`, `-E`, `-k`, `-c`, `-g`, `-w`, `-W`, `-l`, `-m`, `-p`, `-N`, `-A`, `-B`, `-U`,
-  `-s`, `--rescue`, `--pe`, `--long`, `--adap`, `-o`; `--mmap` reads the index into memory (same output);
+  `-s`, `--rescue`, `--pe`, `--long`, `--adap`, `-o`, `--mmap[=lite]`;
   `--kalloc` without `=yes|no` crashes as in the C; the `--dbg-*` options are accepted and print nothing.
 - Error paths as the C's: a missing index aborts (SIGABRT) after "[E::main_map] failed to load the index. ABORT!"; a
   bad `-R` exits 1 before any output; an unreadable read file leaves the header and exits 0; three consecutive reads
@@ -761,7 +950,8 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   quickcheck): an uncompressed input that is neither a known format nor text (hts_detect_format2's unknown_format,
   e.g. "CRAM" with a version byte of 0) fails with EFTYPE, "Exec format error" (ENOEXEC: htslib's fallback, as it is
   built on Linux and macOS); uncompressed text of no known format is text_format, whose header read fails without a
-  BGZF error. `samtools index -` reads a CRAM from stdin as samtools does (the `-.crai` it writes is identical).
+  BGZF error. `samtools index -` reads a CRAM from stdin as samtools does (the `-.crai` it writes is identical), and
+  since 0.2.5 a BAM or BGZF SAM (`-.bai`, `-.csi`).
   collate, fastq, markdup and fixmate report the errno the open returned; samtools mpileup prints hts_open_format's
   line itself only for an I/O error (the open printed it otherwise). fastq's "Error writing to FASTx files." after a
   CRAM read error gives ERANGE, as samtools does with a CRAM input, or the error of syncing stdout when it was

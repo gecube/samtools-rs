@@ -2,12 +2,14 @@
 //! (hash, name, read number) with htslib's ks_introsort and written out; -f pairs primary reads on the fly.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io;
+use std::sync::Arc;
 
 use crate::alnout::{AlnOut, OutOpts, ext_is_bam, global_longs, parse_out_fmt};
 use crate::bam::{Header, Record};
 use crate::getopt::{HasArg::*, getopt_long, lo, parse_int};
-use crate::hts::{Bgzf, open_src};
+use crate::hts::{Bgzf, file_src};
 use crate::samin::AlnIn;
 use crate::out::BgzfOut;
 use crate::view::sam_read1;
@@ -162,8 +164,47 @@ pub fn ks_introsort<T: Clone>(a: &mut [T], lt: &dyn Fn(&T, &T) -> bool) {
     }
 }
 
-struct Bin {
+/// A temporary file, written and then read back through one handle. Its name is removed as soon as it is made, so that
+/// nothing is left of it however the process ends; samtools removes each file after reading it, and leaves them all
+/// when it is killed (samtools#932) or fails.
+struct TempFile {
+    /// Shared with the writer; None once handed to the reader.
+    file: Option<Arc<File>>,
+    /// For the messages.
     path: String,
+    /// It still has its name: where the file system does not remove an open file, this does when it is dropped.
+    named: bool,
+}
+
+impl TempFile {
+    /// sam_open(path, "wx"): an error when there is a file of that name.
+    fn create(path: &str) -> io::Result<(TempFile, Arc<File>)> {
+        let f = Arc::new(std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?);
+        let named = std::fs::remove_file(path).is_err();
+        Ok((TempFile { file: Some(f.clone()), path: path.to_string(), named }, f))
+    }
+
+    /// The whole file, once the writer is done with it. No second handle is opened: collate holds as many files open
+    /// as samtools does at its peak, when it writes them. The space is given back when the reader is dropped.
+    fn read(&mut self) -> io::Result<crate::hts::Src> {
+        use std::io::Seek;
+        let f = self.file.take().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let mut f = Arc::try_unwrap(f).or_else(|f| f.try_clone())?;
+        f.rewind()?;
+        Ok(file_src(f))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if self.named {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct Bin {
+    temp: TempFile,
     out: Option<BgzfOut>,
     buf: Vec<u8>,
     count: usize,
@@ -201,6 +242,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
     let mut oo = OutOpts::default();
     let mut nthreads = 0usize;
     let mut reference: Option<String> = None;
+    let mut filter: Option<Vec<u8>> = None;
     let p = match getopt_long(args, "n:l:uOo:@:fr:T:", &longs) {
         Ok(p) => p,
         Err(_) => return usage(n_files, store),
@@ -234,7 +276,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
                 }
             }
             2004 if oo.output_fmt_option(&a).is_err() => return usage(n_files, store),
-            2002 => match crate::alnout::input_fmt_option("collate", &a, &mut reference) {
+            2002 => match crate::alnout::input_fmt_option("collate", &a, &mut reference, &mut filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => return usage(n_files, store),
                 Err(crate::alnout::InOptErr::Unsupported) => return 1,
@@ -287,7 +329,7 @@ pub fn collate_main(args: &[Vec<u8>]) -> i32 {
         }
     };
     let fn_in = String::from_utf8_lossy(&ops[0]).into_owned();
-    match bamshuf(&fn_in, n_files as usize, &prefix, clevel, is_stdout, output_file.as_deref(), fast, store, out_fmt, &oo, nthreads, no_pg, reference.as_deref()) {
+    match bamshuf(&fn_in, n_files as usize, &prefix, clevel, is_stdout, output_file.as_deref(), fast, store, out_fmt, &oo, nthreads, no_pg, reference.as_deref(), filter.as_deref()) {
         Ok(()) => 0,
         Err(()) => 1,
     }
@@ -308,8 +350,11 @@ fn bamshuf(
     nthreads: usize,
     no_pg: bool,
     reference: Option<&str>,
+    filter: Option<&[u8]>,
 ) -> Result<(), ()> {
     let mut rd = AlnIn::open_ref(fn_in, nthreads, reference).map_err(|e| eprintln!("samtools collate: Cannot open input file \"{fn_in}\": {}", crate::hts::strerror_text(match &e { crate::samin::OpenErr::Io(e) => e.raw_os_error().unwrap_or(2) })))?;
+    // samtools opens its temporary files with the filter too; every record in them has passed it.
+    rd.set_filter(filter);
     if nthreads > 0 {
         rd.set_cram_threads(nthreads, crate::cram::qsize_pool(nthreads));
     }
@@ -352,15 +397,6 @@ fn bamshuf(
     h.write_bam(&mut hdr_bytes).map_err(|_| ())?;
     let mut bins: Vec<Bin> = Vec::with_capacity(n_files);
     let mut counter = 0u32;
-    // On failure samtools closes its temporary files and leaves them in place.
-    let cleanup = |bins: &mut Vec<Bin>| {
-        for b in bins.iter_mut() {
-            if let Some(mut o) = b.out.take() {
-                let _ = o.write_bam_records(&b.buf);
-                let _ = o.finish();
-            }
-        }
-    };
     // With -@ the temporary files share the thread pool (hts_set_opt(fpt[i], HTS_OPT_THREAD_POOL)). Without it they
     // are compressed on one thread beside the reading (the same blocks: only where the work is done differs).
     let pool = Some(crate::out::Deflater::shared(nthreads.max(1), Some(1)));
@@ -368,8 +404,8 @@ fn bamshuf(
         loop {
             let path = format!("{pre}.{counter:04}.bam");
             counter += 1;
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => {
+            match TempFile::create(&path) {
+                Ok((temp, f)) => {
                     let w: Box<dyn io::Write + Send> = Box::new(io::BufWriter::with_capacity(1 << 16, f));
                     let mut out = match &pool {
                         Some(d) => BgzfOut::on(d, w),
@@ -377,16 +413,14 @@ fn bamshuf(
                     };
                     if out.write_all(&hdr_bytes).and_then(|_| out.flush_block()).is_err() {
                         eprintln!("samtools collate: Couldn't write header to intermediate file \"{path}\"");
-                        cleanup(&mut bins);
                         return Err(());
                     }
-                    bins.push(Bin { path, out: Some(out), buf: Vec::new(), count: 0 });
+                    bins.push(Bin { temp, out: Some(out), buf: Vec::new(), count: 0 });
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     eprintln!("samtools collate: Cannot open intermediate file \"{path}\": {e}");
-                    cleanup(&mut bins);
                     return Err(());
                 }
             }
@@ -394,7 +428,7 @@ fn bamshuf(
     }
     let to_bin = |bins: &mut Vec<Bin>, b: &Record| -> Result<(), ()> {
         let x = hash_x31_wang(b.qname()) as usize % n_files;
-        bins[x].write(b).map_err(|_| eprintln!("samtools collate: Couldn't write to intermediate file \"{}\"", bins[x].path))
+        bins[x].write(b).map_err(|_| eprintln!("samtools collate: Couldn't write to intermediate file \"{}\"", bins[x].temp.path))
     };
     let mut read_err = false;
     if fast {
@@ -426,13 +460,11 @@ fn bamshuf(
                         }
                         if !written[index] {
                             if to_bin(&mut bins, &items[index]).is_err() {
-                                cleanup(&mut bins);
                                 return Err(());
                             }
                             written[index] = true;
                             if stored.remove(items[index].qname()).is_none() {
                                 eprintln!("[collate] ERROR: stored value not in hash.");
-                                cleanup(&mut bins);
                                 return Err(());
                             }
                         }
@@ -441,7 +473,6 @@ fn bamshuf(
                         let (r1, r2) = if flag & 0x40 != 0 { (index, si) } else { (si, index) };
                         if fpw.write(&h, &items[r1]).is_err() || fpw.write(&h, &items[r2]).is_err() {
                             eprintln!("[collate] ERROR: could not write r1 alignment.");
-                            cleanup(&mut bins);
                             return Err(());
                         }
                         written[index] = true;
@@ -454,7 +485,6 @@ fn bamshuf(
         for i in 0..size {
             if !written[i] {
                 if to_bin(&mut bins, &items[i]).is_err() {
-                    cleanup(&mut bins);
                     return Err(());
                 }
                 stored.remove(items[i].qname());
@@ -472,14 +502,12 @@ fn bamshuf(
                 }
             }
             if to_bin(&mut bins, &b).is_err() {
-                cleanup(&mut bins);
                 return Err(());
             }
         }
     }
     if read_err {
         eprintln!("Error reading input file");
-        cleanup(&mut bins);
         let _ = fpw.close();
         return Err(());
     }
@@ -488,7 +516,7 @@ fn bamshuf(
         let ok = out.write_bam_records(&bin.buf).is_ok() && out.finish().is_ok();
         bin.buf = Vec::new();
         if !ok {
-            eprintln!("Error on closing '{}'", bin.path);
+            eprintln!("Error on closing '{}'", bin.temp.path);
             return Err(());
         }
     }
@@ -507,10 +535,9 @@ fn bamshuf(
         }
         false
     };
-    for i in 0..bins.len() {
-        let c = bins[i].count;
-        let path = bins[i].path.clone();
-        let src = open_src(&path).map_err(|e| eprintln!("samtools collate: Couldn't open \"{path}\": {e}"))?;
+    for Bin { mut temp, count: c, .. } in bins {
+        let path = temp.path.clone();
+        let src = temp.read().map_err(|e| eprintln!("samtools collate: Couldn't open \"{path}\": {e}"))?;
         let mut r = Bgzf::new(src, nthreads);
         let th = Header::read(&mut r).map_err(|_| eprintln!("Error reading '{path}'"))?;
         let mut recs: Vec<Record> = Vec::with_capacity(c);
@@ -524,8 +551,7 @@ fn bamshuf(
                 }
             }
         }
-        drop(r);
-        let _ = std::fs::remove_file(&path);
+        drop((r, temp));
         let mut a: Vec<(u32, usize)> = recs.iter().enumerate().map(|(j, b)| (hash_x31_wang(b.qname()), j)).collect();
         ks_introsort(&mut a, &|x, y| lt(x, y, &recs));
         for &(_, j) in &a {
@@ -533,4 +559,130 @@ fn bamshuf(
         }
     }
     fpw.close().map_err(|_| eprintln!("Error on closing output"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    fn dir(what: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("samtools-rs-collate-{what}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn names(d: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> =
+            std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    /// The process the tests below kill: collate of stdin to stdout, its temporary files in COLLATE_TEST_DIR.
+    #[test]
+    fn child() {
+        let Some(d) = std::env::var_os("COLLATE_TEST_DIR") else { return };
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        // SAFETY: as main() does, SIGPIPE gets its default action back, which the test harness took away.
+        unsafe { signal(13, 0) };
+        let prefix = format!("{}/t", d.to_string_lossy());
+        let args = ["collate", "-O", "-u", "-n", "20", "-", &prefix].map(|a| a.as_bytes().to_vec());
+        std::process::exit(collate_main(&args));
+    }
+
+    /// Runs `child` with a SAM of n reads put into it; `stop` gets the process once the reads are in and before its
+    /// input ends, so after it made its temporary files. The signal that ended it, and the names left.
+    fn killed(what: &str, n: usize, stop: impl FnOnce(&mut std::process::Child)) -> (Option<i32>, Vec<String>) {
+        use std::os::unix::process::ExitStatusExt;
+        let d = dir(what);
+        let mut p = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "collate::tests::child", "--nocapture"])
+            .env("COLLATE_TEST_DIR", &d)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut sam = b"@SQ\tSN:c\tLN:1000\n".to_vec();
+        for i in 0..n {
+            write!(sam, "r{}\t4\t*\t0\t0\t*\t*\t0\t0\t{}\t*\n", i * 7919 % n, "ACGT".repeat(25)).unwrap();
+        }
+        // far more than the pipe and the reader's buffer hold: once it is written, records have been read
+        p.stdin.as_mut().unwrap().write_all(&sam).unwrap();
+        stop(&mut p);
+        let st = p.wait().unwrap();
+        let left = names(&d);
+        std::fs::remove_dir_all(&d).unwrap();
+        (st.signal(), left)
+    }
+
+    /// Killed while it writes its temporary files, collate leaves none (samtools leaves all of them).
+    #[test]
+    fn nothing_is_left_when_killed() {
+        for (name, signal) in [("-INT", 2), ("-TERM", 15), ("-KILL", 9)] {
+            let stop = |p: &mut std::process::Child| {
+                assert!(Command::new("kill").args([name, &p.id().to_string()]).status().unwrap().success());
+            };
+            assert_eq!(killed(&name[1..], 20_000, stop), (Some(signal), vec![]), "{name}");
+        }
+    }
+
+    /// The reader of its output gone (`collate -O | head`): killed by SIGPIPE, as samtools is, and nothing left.
+    #[test]
+    fn nothing_is_left_when_the_output_is_closed() {
+        let stop = |p: &mut std::process::Child| {
+            p.stdout.take();
+            p.stdin.take();
+        };
+        assert_eq!(killed("pipe", 50_000, stop), (Some(13), vec![]));
+    }
+
+    /// A run that fails leaves none, and one that ends well has the output alone; a file with a temporary file's name
+    /// is passed over and kept, as samtools does (O_EXCL).
+    #[test]
+    fn nothing_is_left_of_a_run() {
+        let d = dir("run");
+        let at = |n: &str| d.join(n).to_str().unwrap().to_string();
+        let run = |sam: &[u8]| {
+            std::fs::write(at("in.sam"), sam).unwrap();
+            let (o, t, i) = (at("out.sam"), at("t"), at("in.sam"));
+            collate_main(&["collate", "-n", "5", "-o", &o, "-T", &t, "--no-PG", &i].map(|a| a.as_bytes().to_vec()))
+        };
+        std::fs::write(at("t.0001.bam"), b"mine").unwrap();
+        let read = |i: usize| format!("r{}\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\t*\n", i % 20).into_bytes();
+        let good: Vec<u8> = (0..40).flat_map(read).collect();
+        assert_eq!(run(&[b"@HD\tVN:1.6\n", &good[..]].concat()), 0);
+        assert_eq!(names(&d), ["in.sam", "out.sam", "t.0001.bam"]);
+        let out = std::fs::read_to_string(at("out.sam")).unwrap();
+        let qnames: Vec<&str> = out.lines().filter(|l| !l.starts_with('@')).map(|l| l.split('\t').next().unwrap()).collect();
+        assert!(qnames.len() == 40 && qnames.chunks(2).all(|p| p[0] == p[1]), "{out}");
+        assert_eq!(run(&[b"@HD\tVN:1.6\n", &good[..], b"r1\tnot a flag\n"].concat()), 1);
+        assert_eq!(names(&d), ["in.sam", "out.sam", "t.0001.bam"]);
+        assert_eq!(std::fs::read(at("t.0001.bam")).unwrap(), b"mine");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Written through one handle and read back from the start through the same one; a name that exists is refused; and
+    /// where the name could not be removed at once it goes with the file.
+    #[test]
+    fn temp_file_reads_back() {
+        let d = dir("temp");
+        let path = d.join("x").to_str().unwrap().to_string();
+        let (mut t, mut f) = TempFile::create(&path).unwrap();
+        assert!(names(&d).is_empty() && !t.named);
+        f.write_all(b"some bytes").unwrap();
+        drop(f);
+        let mut got = Vec::new();
+        t.read().unwrap().read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"some bytes");
+        std::fs::write(&path, b"mine").unwrap();
+        assert_eq!(TempFile::create(&path).map(|_| ()).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        drop(TempFile { file: None, path, named: true });
+        assert!(names(&d).is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

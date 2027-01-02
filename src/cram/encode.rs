@@ -1342,31 +1342,8 @@ impl Container {
     }
 }
 
-/// The two bases of each packed byte (nibble2base's code2base).
-static BASE_PAIRS: [[u8; 2]; 256] = {
-    let nt = b"=ACMGRSVTWYHKDBN";
-    let mut t = [[0u8; 2]; 256];
-    let mut i = 0;
-    while i < 256 {
-        t[i] = [nt[i >> 4], nt[i & 15]];
-        i += 1;
-    }
-    t
-};
-
-/// nibble2base, two bases at a time
 fn seq_bases(b: &Record, out: &mut Vec<u8>) {
-    let n = b.l_qseq.max(0) as usize;
-    let packed = &b.data[b.seq_off()..][..n.div_ceil(2)];
-    let start = out.len();
-    out.resize(start + n, 0);
-    let mut dst = out[start..].chunks_exact_mut(2);
-    for (d, &c) in (&mut dst).zip(packed) {
-        d.copy_from_slice(&BASE_PAIRS[c as usize]);
-    }
-    if let [d] = dst.into_remainder() {
-        *d = BASE_PAIRS[packed[n / 2] as usize][0];
-    }
+    crate::seqtext::push_bases(&b.data[b.seq_off()..], b.l_qseq.max(0) as usize, out);
 }
 
 fn l2(c: u8) -> u8 {

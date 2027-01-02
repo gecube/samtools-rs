@@ -91,12 +91,45 @@ fn insert_to_l(l: &mut Lidx, beg: i64, end: i64, offset: u64, min_shift: i32) {
     }
 }
 
+/// Why hts_idx_push refuses a record, with what htslib's message names.
 pub enum PushErr {
-    Range,
-    NoCoorNotAtEnd,
+    /// hts_idx_check_range: begin and end.
+    Range(i64, i64),
+    /// The record's reference and the one before it.
+    NoCoorNotAtEnd(i32, i32),
     NotContinuous,
+    /// Reference, the position before it and its own.
     Unsorted(i32, i64, i64),
-    BadEnd,
+    /// Reference, end and begin.
+    BadEnd(i32, i64, i64),
+}
+
+impl PushErr {
+    /// htslib's message for an index of format `fmt` (idx_format_name: "bai", "csi", "tbi").
+    pub fn message(&self, fmt: &str) -> String {
+        match *self {
+            PushErr::Range(beg, end) if fmt == "csi" => format!(
+                "[E::hts_idx_check_range] Region {beg}..{end} cannot be stored in a csi index with these parameters. Please use a larger min_shift or depth"
+            ),
+            PushErr::Range(beg, end) => {
+                format!("[E::hts_idx_check_range] Region {beg}..{end} cannot be stored in a {fmt} index. Try using a csi index")
+            }
+            PushErr::NoCoorNotAtEnd(tid, last) => {
+                format!("[E::hts_idx_push] NO_COOR reads not in a single block at the end {tid} {last}")
+            }
+            PushErr::NotContinuous => "[E::hts_idx_push] Chromosome blocks not continuous".to_string(),
+            PushErr::Unsorted(tid, last, beg) => {
+                format!("[E::hts_idx_push] Unsorted positions on sequence #{}: {} followed by {}", tid + 1, last + 1, beg + 1)
+            }
+            PushErr::BadEnd(tid, end, beg) => {
+                format!("[E::hts_idx_push] Invalid record on sequence #{}: end {end} < begin {}", tid + 1, beg + 1)
+            }
+        }
+    }
+
+    pub fn log(&self, fmt: &str) {
+        hts_err!("{}", self.message(fmt));
+    }
 }
 
 impl IdxBuilder {
@@ -140,7 +173,7 @@ impl IdxBuilder {
         }
         let maxpos = bin_maxpos();
         if !(tid < 0 || (beg <= maxpos && end <= maxpos)) {
-            return Err(PushErr::Range);
+            return Err(PushErr::Range(beg, end));
         }
         if tid >= 0 && tid as usize >= self.bidx.len() {
             self.bidx.resize_with(tid as usize + 1, || None);
@@ -154,7 +187,7 @@ impl IdxBuilder {
         }
         if self.z.last_tid != tid || (self.z.last_tid >= 0 && tid < 0) {
             if tid >= 0 && self.n_no_coor != 0 {
-                return Err(PushErr::NoCoorNotAtEnd);
+                return Err(PushErr::NoCoorNotAtEnd(tid, self.z.last_tid));
             }
             if tid >= 0 && self.bidx[tid as usize].is_some() {
                 return Err(PushErr::NotContinuous);
@@ -165,7 +198,7 @@ impl IdxBuilder {
             return Err(PushErr::Unsorted(tid, self.z.last_coor, beg));
         }
         if end < beg {
-            return Err(PushErr::BadEnd);
+            return Err(PushErr::BadEnd(tid, end, beg));
         }
         if tid >= 0 {
             self.bidx_mut(tid);

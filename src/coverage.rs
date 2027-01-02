@@ -504,6 +504,7 @@ pub fn coverage_main(args: &[Vec<u8>]) -> i32 {
     let mut plot_coverage = false;
     let mut full_utf = true;
     let mut reference: Option<String> = None;
+    let mut filter: Option<Vec<u8>> = None;
 
     for (c, a) in parsed.opts {
         let a = a.unwrap_or_default();
@@ -563,7 +564,7 @@ pub fn coverage_main(args: &[Vec<u8>]) -> i32 {
             }
             0x48 => print_header = false,
             0x68 => return usage(),
-            2002 => match crate::alnout::input_fmt_option("coverage", &a, &mut reference) {
+            2002 => match crate::alnout::input_fmt_option("coverage", &a, &mut reference, &mut filter) {
                 Ok(()) => {}
                 Err(crate::alnout::InOptErr::Bad) => return usage(),
                 Err(crate::alnout::InOptErr::Unsupported) => return 1,
@@ -642,6 +643,7 @@ pub fn coverage_main(args: &[Vec<u8>]) -> i32 {
                 return 1;
             }
         };
+        rd.set_filter(filter.as_deref());
         if let Rd::Cram(c) = &mut rd {
             let mut rf = crate::cram::SAM_FLAG
                 | crate::cram::SAM_RNAME
