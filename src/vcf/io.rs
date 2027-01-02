@@ -8,6 +8,7 @@ use crate::hts::{open_src, Src};
 use crate::out::{open_out, BgzfOut};
 use crate::textin::Gunzip;
 use crate::tpool::Pool;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 
@@ -297,12 +298,20 @@ pub struct Reader {
     err: Option<io::ErrorKind>,
     pending: Option<Vec<u8>>,
     line: Vec<u8>,
+    known: Known,
 }
 
 fn trim_cr(l: &mut Vec<u8>) {
     if l.last() == Some(&b'\r') {
         l.pop();
     }
+}
+
+/// bgzf_open and bgzf_compression: whether the file starts with a BGZF block.
+pub fn is_bgzf(name: &str) -> io::Result<bool> {
+    let mut s = open_src(name)?;
+    let h = s.peek(18)?;
+    Ok(h.len() >= 18 && h[0] == 0x1f && h[1] == 0x8b && h[3] & 4 != 0 && &h[12..16] == b"BC\x02\x00")
 }
 
 impl Reader {
@@ -360,6 +369,7 @@ impl Reader {
             err: None,
             pending: None,
             line: Vec::new(),
+            known: Known::NONE,
         };
         match comp {
             Comp::Bgzf => {
@@ -702,6 +712,11 @@ impl Reader {
             let r = self.read_bcf(rec);
             if r.is_err() {
                 self.read_err = true;
+            } else if let Some(keep) = &self.header.keep
+                && r == Ok(true)
+                && (self.max_unpack == 0 || self.max_unpack & 8 != 0)
+            {
+                rec.unpack_samples(Some(keep));
             }
             return r;
         }
@@ -752,7 +767,8 @@ impl Reader {
         }
         // a fresh record, but the buffers of the old one (and its unpacked fields' allocations) are reused
         rec.rid = u(8) as i32;
-        rec.pos = u(12) as i32 as i64;
+        // unsigned, but for the telomere's -1
+        rec.pos = if u(12) == u32::MAX { -1 } else { u(12) as i64 };
         rec.rlen = u(16) as i32 as i64;
         rec.qual = u(20);
         let a = u(24);
@@ -760,7 +776,8 @@ impl Reader {
         rec.n_allele = (a >> 16) as usize;
         let b = u(28);
         rec.n_sample = (b & 0xffffff) as usize;
-        rec.n_fmt = (b >> 24) as usize;
+        // no fields without samples: htslib's silent repair of what an early bcf_subset wrote
+        rec.n_fmt = if l_indiv == 0 || rec.n_sample == 0 { 0 } else { (b >> 24) as usize };
         rec.errcode = 0;
         rec.is_64bit = false;
         rec.unpacked = false;
@@ -780,15 +797,8 @@ impl Reader {
                 _ => return Err(()),
             }
         }
-        if rec.rid < 0 || rec.rid as usize >= self.header.ctgs.len() {
-            warn(&format!(
-                "[E::bcf_record_check] Bad BCF record at ?:{}: Invalid CONTIG id {}",
-                rec.pos + 1,
-                rec.rid
-            ));
-            return Err(());
-        }
-        Ok(true)
+        self.known.update(&self.header);
+        rec.check(&self.header, &self.known).map(|()| true)
     }
 
     /// read_full handing the bytes to `f` without a copy when they are in the current block: Ok(false) at EOF.
@@ -944,9 +954,135 @@ pub struct Writer {
     plain: Option<Box<dyn Write + Send>>,
     buf: Vec<u8>,
     discard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    index_fmt: Option<IndexFmt>,
+    index: Option<Box<WIndex>>,
+}
+
+/// -W: the index written beside the output, as `write_index_parse` reads the option's argument.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum IndexFmt {
+    Csi,
+    Tbi,
+}
+
+impl IndexFmt {
+    /// The argument of -W or --write-index, "" when there is none; an error is the C's message.
+    pub fn parse(a: &str) -> Result<IndexFmt, String> {
+        match a.strip_prefix('=').unwrap_or(a) {
+            "csi" => Ok(IndexFmt::Csi),
+            "tbi" => Ok(IndexFmt::Tbi),
+            "" if a.is_empty() => Ok(IndexFmt::Csi),
+            _ => Err(format!("Unsupported index format '{a}'\n")),
+        }
+    }
+}
+
+/// The index being built, and its file. Records are pushed at their place in the uncompressed data; where that is in
+/// the file is known once the blocks are written.
+struct WIndex {
+    w: super::csi::Writing,
+    path: String,
+}
+
+const IDX_DELIM: &str = "##idx##";
+
+/// bcf_strerror: what each bit of a record's errcode says.
+fn bcf_strerror(code: u32) -> String {
+    const WHAT: [&str; 7] = [
+        "Contig not defined in header",
+        "Tag not defined in header",
+        "Incorrect number of columns",
+        "Limits reached",
+        "Invalid character",
+        "Invalid contig",
+        "Invalid tag",
+    ];
+    let mut s: Vec<&str> = (0..7).filter(|&i| code >> i & 1 != 0).map(|i| WHAT[i]).collect();
+    if code >> 7 != 0 {
+        s.push("Unknown error");
+    }
+    s.join(",")
+}
+
+/// A contig's name for a message.
+fn ctg(h: &Header, rid: i32) -> Cow<'_, str> {
+    String::from_utf8_lossy(h.ctg_name(rid))
 }
 
 impl Writer {
+    /// -W, or None without it, called before the header is written: where the blocks end is kept from here on.
+    pub fn will_index(&mut self, fmt: Option<IndexFmt>) {
+        self.index_fmt = fmt;
+        if let (Some(_), Some(bg)) = (fmt, &mut self.bg) {
+            bg.track_blocks();
+        }
+    }
+
+    /// init_index2, after the header: an index of what follows when `will_index` asked for one, `name`.csi or .tbi (a
+    /// TBI only for a VCF), or the file `name` gives after ##idx##. The error is the C's message, which prints an
+    /// output that was not named as `unnamed`.
+    pub fn init_index(&mut self, h: &Header, name: &str, unnamed: &str) -> Result<(), String> {
+        let Some(fmt) = self.index_fmt else { return Ok(()) };
+        self.start_index(h, name, fmt).map_err(|()| {
+            let name = if name.is_empty() { unnamed } else { name };
+            format!("Error: failed to initialise index for {name}\n")
+        })
+    }
+
+    fn start_index(&mut self, h: &Header, name: &str, fmt: IndexFmt) -> Result<(), ()> {
+        if name.is_empty() || name == "-" {
+            return Err(());
+        }
+        let mut tbi = fmt == IndexFmt::Tbi && !self.is_bcf;
+        let path = match name.split_once(IDX_DELIM) {
+            Some((_, p)) => {
+                tbi |= p.ends_with(".tbi");
+                p.to_string()
+            }
+            None => format!("{name}.{}", if tbi { "tbi" } else { "csi" }),
+        };
+        let Some(bg) = &mut self.bg else {
+            hts_err!("[E::bcf_idx_init] Indexing is only supported on BGZF-compressed files");
+            return Err(());
+        };
+        let w = super::csi::Writing::new(h, !self.is_bcf, tbi, bg.upos());
+        self.index = Some(Box::new(WIndex { w, path }));
+        Ok(())
+    }
+
+    /// bcf_idx_save after the last record, for the output to be closed next. When the index cannot be written, the C
+    /// closes the output and names the index in its message, or prints `not_closed` if that fails too.
+    pub fn index_done(mut self, not_closed: &str) -> Result<Writer, String> {
+        match self.save_index() {
+            Ok(()) => Ok(self),
+            Err(name) => Err(match self.close() {
+                Ok(()) => format!("Error: cannot write to index {name}\n"),
+                Err(_) => not_closed.to_string(),
+            }),
+        }
+    }
+
+    fn save_index(&mut self) -> Result<(), String> {
+        let (Some(x), Some(bg)) = (self.index.take(), &mut self.bg) else { return Ok(()) };
+        let WIndex { w, path } = *x;
+        let end = bg.upos();
+        if bgzf_flushed(bg.flush_block().and_then(|()| bg.wait_blocks())).is_err() {
+            return Err(path);
+        }
+        // where each block starts, uncompressed and in the file; the last is where the next one would
+        let mut blocks = vec![(0, 0)];
+        bg.written_blocks(&mut |u, c| {
+            let &(a, b) = blocks.last().unwrap();
+            blocks.push((a + u as u64, b + c as u64));
+        });
+        // the block the offset is in; one that ends a block is the start of the next, as a reader tells it
+        let data = w.bytes(end, |u| {
+            let (a, b) = blocks[blocks.partition_point(|b| b.0 <= u) - 1];
+            b << 16 | (u - a)
+        });
+        super::csi::write_index_file(&path, &data).map_err(|_| path)
+    }
+
     /// The output as error()'s exit leaves it: what htslib had written stays, what it still held (the hFILE buffer,
     /// the BGZF block being filled) is lost.
     pub fn abandon(self) {
@@ -956,9 +1092,13 @@ impl Writer {
     /// mode is one of "v", "z", "b", "u" (bcftools -O); level -1 is the default; BGZF blocks are compressed on
     /// `threads` threads (--threads), 0 or less for none.
     pub fn create(name: &str, mode: char, level: i32, threads: i32) -> io::Result<Writer> {
-        let n = threads.max(0) as usize;
+        let name = name.split_once(IDX_DELIM).map_or(name, |n| n.0);
         let path = if name.is_empty() || name == "-" { None } else { Some(name) };
-        let hf = HFile::new(open_out(path)?, path);
+        Ok(Writer::on(HFile::new(open_out(path)?, path), mode, level, threads))
+    }
+
+    fn on(hf: HFile, mode: char, level: i32, threads: i32) -> Writer {
+        let n = threads.max(0) as usize;
         let discard = hf.discard.clone();
         let out: Box<dyn Write + Send> = Box::new(hf);
         let lvl = |l: i32| if l < 0 { None } else { Some(l.min(9) as u8) };
@@ -968,7 +1108,7 @@ impl Writer {
             'u' => (true, Some(BgzfOut::new(out, Some(0), n)), None),
             _ => (false, None, Some(out)),
         };
-        Ok(Writer { is_bcf, bg, plain, buf: Vec::new(), discard })
+        Writer { is_bcf, bg, plain, buf: Vec::new(), discard, index_fmt: None, index: None }
     }
 
     fn out(&mut self, b: &[u8]) -> io::Result<()> {
@@ -999,15 +1139,15 @@ impl Writer {
 
     /// Writes one record formatted with `h` (the reader's header as it is now: parsing may have added lines).
     pub fn write(&mut self, h: &Header, r: &mut Record) -> Result<(), ()> {
-        let ctg = String::from_utf8_lossy(h.ctg_name(r.rid)).into_owned();
         if self.is_bcf && r.errcode & !ERR_LIMITS != 0 {
-            warn(&format!("[E::bcf_write] Unchecked error ({}) at {}:{}", r.errcode, ctg, r.pos + 1));
+            let (code, what) = (r.errcode, bcf_strerror(r.errcode as u32));
+            warn(&format!("[E::bcf_write] Unchecked error ({code} {what}) at {}:{}", ctg(h, r.rid), r.pos + 1));
             return Err(());
         }
         if r.n_sample != h.n_samples() {
             warn(&format!(
                 "[E::bcf_write] Broken VCF record, the number of columns at {}:{} does not match the number of samples ({} vs {})",
-                ctg,
+                ctg(h, r.rid),
                 r.pos + 1,
                 r.n_sample,
                 h.n_samples()
@@ -1017,7 +1157,7 @@ impl Writer {
         if self.is_bcf && r.is_64bit {
             warn(&format!(
                 "[E::bcf_write] Data at {}:{} contains 64-bit values not representable in BCF. Please use VCF instead",
-                ctg,
+                ctg(h, r.rid),
                 r.pos + 1
             ));
             return Err(());
@@ -1036,7 +1176,11 @@ impl Writer {
         }
         .map_err(|_| ());
         self.buf = buf;
-        res
+        res?;
+        if let (Some(x), Some(bg)) = (&mut self.index, &mut self.bg) {
+            x.w.push(h, r.rid, r.pos, r.pos + r.rlen, bg.upos())?;
+        }
+        Ok(())
     }
 
     pub fn write_raw(&mut self, b: &[u8]) -> io::Result<()> {
@@ -1055,12 +1199,17 @@ impl Writer {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
     /// A file that takes `.0` bytes, as on a full disk.
-    struct Full(usize, Arc<Mutex<Vec<u8>>>);
+    pub struct Full(pub usize, pub Arc<Mutex<Vec<u8>>>);
+
+    /// An output on such a disk.
+    pub fn full_disk(room: usize, mode: char) -> Writer {
+        Writer::on(HFile::new(Box::new(Full(room, Arc::default())), None), mode, -1, 0)
+    }
 
     impl Write for Full {
         fn write(&mut self, b: &[u8]) -> io::Result<usize> {

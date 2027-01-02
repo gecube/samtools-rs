@@ -5,7 +5,7 @@ use super::bcfupd::*;
 use super::cmd::{append_version, fail, getopt, o, read_list, Opt, Source};
 use super::gvcf::Gvcf;
 use super::hdr::*;
-use super::io::Writer;
+use super::io::{IndexFmt, Writer};
 use super::mcall::*;
 use super::ploidy::Ploidy;
 use super::rec::*;
@@ -195,6 +195,7 @@ struct Args {
     output_type: char,
     clevel: i32,
     output_fname: String,
+    index: Option<IndexFmt>,
     samples_fname: Option<String>,
     samples_is_file: bool,
     regions: String,
@@ -565,6 +566,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
         output_type: 'v',
         clevel: -1,
         output_fname: "-".into(),
+        index: None,
         samples_fname: None,
         samples_is_file: false,
         regions: String::new(),
@@ -689,7 +691,7 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
             "threads" => a.n_threads = crate::getopt::strtol(v.as_bytes(), 0).0 as i32,
             "no-version" => a.record_cmd_line = false,
             "regions-overlap" => a.regions_overlap = super::cmd::parse_overlap(&n, &v)?,
-            "W" => return Err("Error: --write-index is not supported by this port\n".into()),
+            "W" => a.index = Some(IndexFmt::parse(&v)?),
             "verbosity" => super::cmd::apply_verbosity(&v)?,
             _ => return usage(),
         }
@@ -959,9 +961,11 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
     if a.record_cmd_line {
         append_version(&mut hdr, argv, "call");
     }
+    w.will_index(a.index);
     if w.write_header(&hdr).is_err() {
         return Err(format!("[init_data] Error: cannot write the header to {}\n", a.output_fname));
     }
+    w.init_index(&hdr, &a.output_fname, "-")?;
 
     let mut targets = targets;
     let mut rec = Record::default();
@@ -1081,7 +1085,8 @@ pub fn run(argv: &[String], fused: Option<&mut super::fuse::CallLink>) -> Result
     if let Some(g) = gvcf.as_mut() {
         g.write(&mut w, &hdr, None, false)?;
     }
-    if std::mem::ManuallyDrop::into_inner(w).close().is_err() {
+    let w = std::mem::ManuallyDrop::into_inner(w).index_done(&format!("Error: close failed .. {}\n", a.output_fname))?;
+    if w.close().is_err() {
         return Err(format!("[destroy_data] Error: close failed .. {}\n", a.output_fname));
     }
     Ok(0)

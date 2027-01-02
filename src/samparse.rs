@@ -73,6 +73,42 @@ fn field<'a>(s: &'a [u8], p: &mut usize, len: usize) -> &'a [u8] {
     &s[st..st + len]
 }
 
+/// hts_strprint: `s` between `quote`s as it fits a C buffer of `size` bytes, what is not printable escaped, "..." after
+/// the closing quote when it was cut.
+fn strprint(size: usize, quote: u8, s: &[u8]) -> String {
+    let mut t = String::from(quote as char);
+    for &c in s {
+        let (c, n) = match c {
+            b'\n' => (b'n', 2),
+            b'\r' => (b'r', 2),
+            b'\t' => (b't', 2),
+            0 => (b'0', 2),
+            b'\\' => (c, 2),
+            _ if c == quote => (c, 2),
+            b' '..=b'~' => (c, 1),
+            _ => (c, 4),
+        };
+        if t.len() + n + 1 >= size {
+            while t.len() + 3 + 1 >= size {
+                t.pop();
+            }
+            t.push(quote as char);
+            t.push_str("...");
+            return t;
+        }
+        if n == 4 {
+            t.push_str(&format!("\\x{c:02X}"));
+        } else {
+            if n == 2 {
+                t.push('\\');
+            }
+            t.push(c as char);
+        }
+    }
+    t.push(quote as char);
+    t
+}
+
 const CIGAR_OPS: &[u8] = b"MIDNSHP=XB";
 
 fn parse_flag(s: &[u8], p: &mut usize, overflow: &mut bool) -> u16 {
@@ -105,6 +141,8 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
     };
     let mut ov = false;
     let mut p = 0usize;
+    // The references of the record before, likely those of this one.
+    let last = (b.tid, b.mtid);
     // The record's buffer is used again, as bam1_t's is.
     let mut data = std::mem::take(&mut b.data);
     data.clear();
@@ -135,9 +173,9 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
             err("no SQ lines present in the header");
             return Err(());
         }
-        b.tid = h.names.iter().position(|n| n.as_slice() == rname).map_or(-1, |x| x as i32);
+        b.tid = h.parsed_name2tid(rname, last.0);
         if b.tid < 0 {
-            hts_warn!("[W::sam_parse1] unrecognized reference name \"{}\"; treated as unmapped", String::from_utf8_lossy(rname));
+            hts_warn!("[W::sam_parse1] unrecognized reference name {}; treated as unmapped", strprint(40, b'"', rname));
         }
     } else {
         b.tid = -1;
@@ -208,9 +246,9 @@ pub fn sam_parse1(s: &[u8], h: &Header, b: &mut Record) -> Result<(), ()> {
     } else if rnext == b"*" {
         b.mtid = -1;
     } else {
-        b.mtid = h.names.iter().position(|n| n.as_slice() == rnext).map_or(-1, |x| x as i32);
+        b.mtid = h.parsed_name2tid(rnext, last.1);
         if b.mtid < 0 {
-            hts_warn!("[W::sam_parse1] unrecognized mate reference name \"{}\"; treated as unmapped", String::from_utf8_lossy(rnext));
+            hts_warn!("[W::sam_parse1] unrecognized mate reference name {}; treated as unmapped", strprint(40, b'"', rnext));
         }
     }
     b.mpos = str2uint(s, &mut p, 62, &mut ov) as i64 - 1;
@@ -394,7 +432,7 @@ pub fn aux_parse(s: &[u8], b: &mut Record, lenient: bool, whitelist: Option<&std
                 parse_b_vals(sub, s, &mut q, b, &mut overflow)?;
             }
             _ => {
-                perr!(true, format!("unrecognized type '{}'", ty as char));
+                perr!(true, format!("unrecognized type {}", strprint(40, b'\'', &[ty])));
             }
         }
         while q < p && s[q] > b'\t' {
@@ -509,5 +547,40 @@ mod tests {
         }
         assert!(sam_parse1(lines[0].as_bytes(), &h, &mut used).is_ok());
         assert_eq!((used.l_qseq, used.data[used.qual_off()]), (500, 0));
+    }
+
+    /// RNAME and RNEXT as `samtools view` 1.25 resolves them: an SN: name before an AN: one, of two AN: the first.
+    #[test]
+    fn alternative_reference_names() {
+        let h = b"@SQ\tSN:chr1\tLN:5000\tAN:1,x,,m\n@SQ\tSN:x\tLN:5000\n@SQ\tSN:chr2\tLN:5000\tAN:1,chr1,2,chr3\n@SQ\tAN:late,x\tSN:chr3\tLN:5000\n";
+        let h = crate::hrecs::sam_text_header(h).ok().unwrap();
+        let want = [("chr1", 0), ("1", 0), ("x", 1), ("m", 0), ("chr2", 2), ("2", 2), ("chr3", 3), ("late", 3), ("", -1), ("none", -1)];
+        let mut used = Record::default();
+        // the tid of the read before, which each name is tried against first
+        for last in -1..5 {
+            for (name, tid) in want {
+                (used.tid, used.mtid) = (last, 3 - last);
+                let l = format!("r\t0\t{name}\t5\t9\t4M\t{name}\t7\t0\tACGT\tIIII");
+                assert!(sam_parse1(l.as_bytes(), &h, &mut used).is_ok());
+                assert_eq!((used.tid, used.mtid, used.flag), (tid, tid, if tid < 0 { 4 } else { 0 }), "{name} after {last}");
+            }
+        }
+    }
+
+    /// The names of samtools' warnings (hts_strprint with a buffer of 40 bytes).
+    #[test]
+    fn strprint_is_hts_strprint() {
+        let n = |k: usize, rest: &str| "n".repeat(k) + rest;
+        let t = |s: &[u8]| strprint(40, b'"', s);
+        assert_eq!(t(b""), "\"\"");
+        assert_eq!(t(b"a b\"c\\d'"), r#""a b\"c\\d'""#);
+        assert_eq!(t(b"t\x01\xff"), r#""t\x01\xFF""#);
+        assert_eq!(t(n(37, "").as_bytes()), format!("\"{}\"", n(37, "")));
+        assert_eq!(t(n(33, "\x01").as_bytes()), format!("\"{}\"", n(33, "\\x01")));
+        for long in [n(38, ""), n(34, "\x01\x02"), n(36, "\""), n(37, "\"")] {
+            assert_eq!(t(long.as_bytes()), format!("\"{}\"...", n(34, "")));
+        }
+        assert_eq!(strprint(40, b'\'', b"'"), r"'\''");
+        assert_eq!(strprint(40, b'\'', b"\0"), r"'\0'");
     }
 }

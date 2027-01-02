@@ -203,6 +203,29 @@ impl Index {
         Ok(())
     }
 
+    /// Every file offset the index holds replaced by `f` of it, before `finish`: for records pushed at their place in the
+    /// uncompressed data, when where their block lies in the file was not known yet.
+    pub fn map_offsets(&mut self, f: impl Fn(u64) -> u64) {
+        let meta = self.meta_bin();
+        for b in self.bidx.iter_mut().flatten() {
+            for k in 0..b.n_buckets {
+                if b.exists(k) {
+                    // the second pair of the last bin is two counts of records
+                    let n = if b.keys[k as usize] == meta { 1 } else { usize::MAX };
+                    for p in b.vals[k as usize].list.iter_mut().take(n) {
+                        *p = (f(p.0), f(p.1));
+                    }
+                }
+            }
+        }
+        for o in self.lidx.iter_mut().flat_map(|l| l.offset.iter_mut()).filter(|o| **o != u64::MAX) {
+            *o = f(*o);
+        }
+        for o in [&mut self.save_off, &mut self.last_off, &mut self.off_beg, &mut self.off_end] {
+            *o = f(*o);
+        }
+    }
+
     /// hts_idx_finish
     pub fn finish(&mut self, final_offset: u64) {
         if self.finished {
@@ -435,9 +458,74 @@ fn tbx_meta(names: &[Vec<u8>]) -> Vec<u8> {
     m
 }
 
+/// idx_calc_n_lvls_ids: a CSI's min_shift and levels for the header's longest contig, and how many contigs there are.
+fn levels(h: &Header, min_shift: i32, n_lvls: i32) -> (i32, i32, usize) {
+    let (mut max_len, mut nids) = (0, 0);
+    for i in (0..h.ctgs.len()).filter(|&i| !h.ctgs[i].is_empty()) {
+        max_len = h.ctg_len(i as i32).max(max_len);
+        nids += 1;
+    }
+    let (ms, nl) = adjust_csi(if max_len == 0 { (1 << 31) - 1 } else { max_len }, min_shift, n_lvls);
+    (ms, nl, nids)
+}
+
+/// The index of a file being written (-W, htslib's bcf_idx_init and bcf_idx_save), its records given as they are written.
+pub struct Writing {
+    idx: Index,
+    /// tabix' metadata goes in and its numbers, given to the sequences as they come, are used: a VCF
+    vcf: bool,
+    tbi: bool,
+    /// hts_idx_tbi_name: a new number and name whenever the contig changes
+    last: i32,
+    names: Vec<Vec<u8>>,
+}
+
+impl Writing {
+    /// bcf_idx_init: `at` is the header's end; a TBI (of a VCF) or a CSI. For a VCF whose contigs have no length the
+    /// CSI has 6 levels here and 8 when it is built from the file (`build_index`), as in htslib.
+    pub fn new(h: &Header, vcf: bool, tbi: bool, at: u64) -> Writing {
+        let tbi = tbi && vcf;
+        let (ms, nl, n) = match (vcf, tbi) {
+            (_, true) => (14, 5, 0),
+            (true, false) => levels(h, 14, (31 - 14 + 2) / 3),
+            (false, false) => levels(h, 14, 0),
+        };
+        Writing { idx: Index::new(if vcf { 0 } else { n }, at, ms, nl), vcf, tbi, last: -1, names: Vec::new() }
+    }
+
+    /// A record of contig `rid` that ends at `at`; a refusal is logged.
+    pub fn push(&mut self, h: &Header, rid: i32, beg: i64, end: i64, at: u64) -> Result<(), ()> {
+        let mut tid = rid;
+        if self.vcf {
+            if rid != self.last && rid >= 0 {
+                self.last = rid;
+                self.names.push(h.ctg_name(rid).to_vec());
+            }
+            tid = self.names.len() as i32 - 1;
+            if tid < 0 {
+                return Err(());
+            }
+        }
+        self.idx.push(tid, beg, end, at, true).map_err(|e| e.log(if self.tbi { "tbi" } else { "csi" }))
+    }
+
+    /// hts_idx_finish at the end of the records, and the index's bytes, uncompressed. `f` makes the offsets given
+    /// until now the file's.
+    pub fn bytes(mut self, end: u64, f: impl Fn(u64) -> u64) -> Vec<u8> {
+        self.idx.map_offsets(&f);
+        self.idx.finish(f(end));
+        let meta = if self.vcf { tbx_meta(&self.names) } else { Vec::new() };
+        if self.tbi { self.idx.tbi_bytes(&meta) } else { self.idx.csi_bytes(&meta) }
+    }
+}
+
 /// bcf_index_build3: a CSI (min_shift > 0) or TBI (0) for a BGZF VCF or BCF; the uncompressed index bytes,
 /// or the error code (-2 open, -3 not BGZF, -1 other). `n_threads` as hts_set_threads on the input.
 pub fn build_index(path: &str, min_shift: i32, n_threads: i32) -> Result<Vec<u8>, i32> {
+    // refused before the header is read, with what its lines would be reported for
+    if path != "-" && !super::io::is_bgzf(path).map_err(|_| -2)? {
+        return Err(-3);
+    }
     let mut r = match Reader::open(path) {
         Ok(mut r) => {
             r.set_threads(n_threads);
@@ -456,20 +544,7 @@ pub fn build_index(path: &str, min_shift: i32, n_threads: i32) -> Result<Vec<u8>
             warn("[E::bcf_index_build3] TBI indices for BCF files are not supported");
             return Err(-1);
         }
-        let h = &r.header;
-        let mut max_len = 0i64;
-        let mut nids = 0;
-        for i in 0..h.ctgs.len() {
-            if h.ctgs[i].is_empty() {
-                continue;
-            }
-            max_len = max_len.max(h.ctg_len(i as i32));
-            nids += 1;
-        }
-        if max_len == 0 {
-            max_len = (1i64 << 31) - 1;
-        }
-        let (ms, nl) = adjust_csi(max_len, min_shift, 0);
+        let (ms, nl, nids) = levels(&r.header, min_shift, 0);
         let mut idx = Index::new(nids, r.tell(), ms, nl);
         let mut rec = Record::default();
         loop {

@@ -671,7 +671,19 @@ impl Header {
         // max3
         let mut rr = q + 1;
         r.n_sample = 0;
+        let tab = |t: usize| line.get(t..).unwrap_or(&[]).iter().position(|&c| c == b'\t').map_or(line.len(), |n| t + n);
+        // the samples left out (set_samples)
+        let keep = self.keep.as_deref();
+        let skip = |col: &mut usize| {
+            *col += 1;
+            keep.is_some_and(|k| !k.get(*col - 1).copied().unwrap_or(false))
+        };
+        let mut col = 0;
         while rr <= line.len() {
+            if skip(&mut col) {
+                rr = tab(rr) + 1;
+                continue;
+            }
             let mut j = 0;
             let mut start = rr;
             let (mut m, mut g) = (1usize, 1usize);
@@ -767,7 +779,12 @@ impl Header {
         let mut t = q + 1;
         let ver = self.version;
         let mut m = 0;
+        let mut col = 0;
         while t < line.len() && m < nsamp {
+            if skip(&mut col) {
+                t = tab(t) + 1;
+                continue;
+            }
             let mut j = 0;
             while t < line.len() || j == 0 {
                 let zi = j;
@@ -1304,7 +1321,11 @@ impl Header {
                         first = false;
                         let sz = f.size();
                         if gt_i == Some(i) {
-                            format_gt(s, Some(self), f, j);
+                            if !format_gt(s, Some(self), f, j) {
+                                // the C names the field's place among the FORMAT fields as the sample
+                                warn(&format!("[E::vcf_format] Failed to format GT value for sample {i}, returned -2"));
+                                return Err(());
+                            }
                         } else if f.n == 1 {
                             fmt_array1(s, f.typ, &f.data[j * sz..]);
                         } else {
@@ -1434,8 +1455,20 @@ fn raw_missing(t: u8) -> i64 {
     }
 }
 
-/// bcf_format_gt_v2.
-pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usize) {
+/// bcf_format_gt_v2. False for a type no genotype has, which is reported.
+pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usize) -> bool {
+    if h.is_none()
+        && f.typ == BT_INT8
+        && f.n == 2
+        && let &[a, b] = &f.data[isample * 2..isample * 2 + 2]
+        && a < 22
+        && b < 22
+    {
+        // the usual one: two alleles of one digit, or missing
+        let digit = |v: u8| b".0123456789"[(v >> 1) as usize];
+        s.extend_from_slice(&[digit(a), b"/|"[(b & 1) as usize], digit(b)]);
+        return true;
+    }
     let pos = s.len();
     let mut ploidy = 1usize;
     let mut any_unphased = false;
@@ -1472,7 +1505,7 @@ pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usi
         BT_NULL => s.push(b'.'),
         _ => {
             warn(&format!("[E::bcf_format_gt_v2] Unexpected type {}", f.typ));
-            return;
+            return false;
         }
     }
     if let Some(h) = h {
@@ -1487,6 +1520,7 @@ pub fn format_gt(s: &mut Vec<u8>, h: Option<&Header>, f: &FmtField, isample: usi
             }
         }
     }
+    true
 }
 
 #[cfg(test)]

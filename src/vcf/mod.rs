@@ -22,6 +22,7 @@ pub mod mcall;
 pub mod mpileup;
 pub mod ploidy;
 pub mod plp;
+pub mod query;
 pub mod rec;
 pub mod regidx;
 pub mod regions;

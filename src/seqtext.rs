@@ -34,6 +34,12 @@ pub static NT16: [u8; 256] = {
     // U is T
     t[b'U' as usize] = 8;
     t[b'u' as usize] = 8;
+    // the digits 0 to 3 are A, C, G and T
+    let mut i = 0;
+    while i < 4 {
+        t[b'0' as usize + i] = 1 << i;
+        i += 1;
+    }
     t
 };
 
@@ -199,6 +205,24 @@ mod tests {
     /// Bytes that repeat only after 251 of them, so that a block put in a wrong place shows.
     fn bytes(n: usize, from: usize) -> Vec<u8> {
         (0..n).map(|i| ((i * 7 + from * 13) % 251) as u8).collect()
+    }
+
+    /// hts.c's seq_nt16_table, as it is written there.
+    #[test]
+    fn nt16_is_seq_nt16_table() {
+        #[rustfmt::skip]
+        let c: [u8; 128] = [
+            15,15,15,15, 15,15,15,15, 15,15,15,15, 15,15,15,15,
+            15,15,15,15, 15,15,15,15, 15,15,15,15, 15,15,15,15,
+            15,15,15,15, 15,15,15,15, 15,15,15,15, 15,15,15,15,
+             1, 2, 4, 8, 15,15,15,15, 15,15,15,15, 15, 0 /*=*/,15,15,
+            15, 1,14, 2, 13,15,15, 4, 11,15,15,12, 15, 3,15,15,
+            15,15, 5, 6,  8, 8, 7, 9, 15,10,15,15, 15,15,15,15,
+            15, 1,14, 2, 13,15,15, 4, 11,15,15,12, 15, 3,15,15,
+            15,15, 5, 6,  8, 8, 7, 9, 15,10,15,15, 15,15,15,15,
+        ];
+        assert_eq!(NT16[..128], c);
+        assert_eq!(NT16[128..], [15; 128]);
     }
 
     #[test]
