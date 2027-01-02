@@ -13,7 +13,7 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `bam.rs` | sam.c `bam_hdr_read` + `sam_hdr_sanitise`, `bam_hdr_write`, `bam_read1` (qname NUL fix-up, `bam_tag2cigar`, bin recompute, CIGAR/SEQ check), `bam_write1` (long CIGAR to `CG:B,I`), `bam_endpos`, `bam_aux_get`, `skip_aux`, `hts_reg2bin`; `sam_hdr_write` for SAM (text as is incl. NUL padding, `@SQ` from targets when the text has none; rebuilt from hrecs once parsed); `sam_hdr_fill_hrecs`, target-array rebuild |
 | `hrecs.rs` | header.c `sam_hrecs_*` (parse, `update_hashes`, `vadd`/`vupdate`, global/type line order, @SQ stubs from targets, `rebuild_text`), `sam_hdr_link_pg`, `sam_hdr_pg_id`, `sam_hdr_add_pg`; samtools `samtools_add_pg_line`, `stringify_argv` |
 | `samfmt.rs` | sam.c `sam_format1_append`, sam.h `sam_format_aux1` |
-| `numfmt.rs` | kstring.c `kputd` (B:f elements); `%g` / `%.2f` through libc `snprintf` |
+| `numfmt.rs` | kstring.h `kputuw`/`kputll` (two digits at a time); kstring.c `kputd` (B:f elements); `%g` / `%.2f` through libc `snprintf` |
 | `index.rs` | hts.c `hts_idx_init/push/finish`, `insert_to_b/l`, `update_loff`, `compress_binning`, `idx_save_core`, the messages of `hts_idx_push` and `hts_idx_check_range`; `hts_idx_check_local` (the index file lookup, BAM/SAM and VCF/BCF) and `hts_idx_load3`'s check of the index's age |
 | `idxload.rs` | hts.c `idx_read`, `idx_read_core` (BAI and CSI), `hts_idx_load3`, `hts_idx_get_stat`, `hts_itr_query`, `reg2bins`, `hts_itr_off` |
 | `khash.rs` | klib khash.h (int keys), needed for the BAI bin order |
@@ -30,7 +30,8 @@ blocks written are the port's own, out.rs). Everything whose bytes the contract 
 | `cmds.rs` | bam_stat.c (flagstat default/json/tsv), bam_index.c (`bam_index`, `bam_idxstats`, `slow_idxstats`), sam.c `sam_index`/`sam_index_build3`, bam_quickcheck.c |
 | `hts.rs` | `hts_detect_format2` (BAM subset), `bgzf_check_EOF`, `bgzf_read_block`'s report of a missing EOF block, `bgzf_tell` |
 | `htslog.rs` | hts_log's level (`hts_verbose`), `hts_log_warning`, `perror`: apart from hts.rs so that minibwa's BAM output can take bam.rs and hrecs.rs without the input plumbing (bam.rs reads through a `BamRead` trait, hts.rs's `Bgzf` its implementation) |
-| `samparse.rs` | sam.c `sam_parse1`, `aux_parse`, `sam_parse_B_vals`, `seq_nt16_table`; hts.c `hts_str2uint`/`hts_str2int` (from samin.rs, for the same reason) |
+| `samparse.rs` | sam.c `sam_parse1`, `aux_parse`, `sam_parse_B_vals`; hts.c `hts_str2uint`/`hts_str2int` (from samin.rs, for the same reason) |
+| `seqtext.rs` | sam_internal.h `nibble2base_default`, simd.c `nibble2base_neon`, sam.c `add33` and sam_parse1's `COPY_MINUS_N` and base packing, hts.c `seq_nt16_table`/`seq_nt16_str` |
 | `fixmate_core.rs` | bam_mate.c's record work (`sync_mate`, `sync_mq_mc`, `add_mate_score`, `template_coordinate`'s ct, the sanitizer `bam_sanitize`, a template's fixing) and `Mating`, bam_mating_core's grouping for records handed over one by one (fixmate.rs keeps the command) |
 | `out.rs` | bgzf.c writing: `bgzf_write` (BGZF_BLOCK_SIZE blocks), `bgzf_flush_try` (a record starts a new block when it does not fit), `bgzf_compress` (libdeflate at htslib's level map), `bgzf_close` (EOF block); with threads `bgzf_mt` / `bgzf_thread_pool` (blocks deflated on a pool, written in order; several files on one pool) |
 | `tpool.rs` | thread_pool.c, a pool with one process queue: `hts_tpool_init`, `hts_tpool_process_init`, `hts_tpool_dispatch2`, `hts_tpool_next_result_wait` (results in dispatch order), the `n_input` / `n_processing` / `n_output` counters (`hts_tpool_process_len`, `_sz`, `_empty`) |
@@ -563,6 +564,26 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   both shifts, 0 to 1 MiB) and on every rANS Nx16 and name-tokeniser block of the corpus CRAMs. SSE4.1/AVX2 versions
   are not ported: the release is arm64 only (on x86-64 the scalar code gives the same bytes). The quality blocks of the
   10M-read CRAM decode at 1.33 GB/s against 0.81 with the scalar code.
+- SAM text (seqtext.rs, used by everything that reads or writes it, minibwa's `--rs-fixmate` included): bases are
+  unpacked 32 at a time through a table lookup, as htslib's nibble2base_neon does, and packed 32 at a time (a lookup in
+  two 64-byte tables, seq_nt16_table for codes below 128), for which htslib has no vector code. The bases left after the
+  whole blocks are done by taking a block that ends with the last one. Elsewhere than on arm64 a table of pairs gives two
+  bases at a time; tests check both against the C's loops. The qualities are plain loops, which the compiler makes
+  vectors of; line ends and the tabs after the longer fields are found with memchr, as in the C; numbers are written two
+  digits at a time, as kputuw does. A record read from text keeps its buffer for the next line, as a bam1_t does (each
+  line allocated one). Reference names are still looked up in the header one after another, where the C has a hash: with
+  3,366 contigs `view -h` of SAM takes nine times samtools' cycles. Billions of cycles, medians of 5 (Apple M4 Pro; 1.28M
+  reads of 100 to 150 bases, a 126 MB BAM or 410 MB of SAM; the long reads are 600 of up to 500,000 bases; the same
+  memory on one thread):
+
+  | command | before | after | samtools 1.25 |
+  |---|---|---|---|
+  | view -h, BAM to SAM | 2.07 | 1.64 | 1.85 |
+  | view -h, SAM to SAM | 2.55 | 1.07 | 2.07 |
+  | view -u, SAM to BAM | 2.43 | 1.32 | 2.01 |
+  | view -b -1, SAM to BAM | 6.63 | 5.62 | 6.42 |
+  | view -c, SAM | 1.87 | 0.80 | 1.35 |
+  | view -h, SAM to SAM, long reads | 1.61 | 0.43 | 0.85 |
 - Single-thread work besides: the name tokeniser no longer allocates per name, MD5 has its 64 steps written out,
   `cram_to_bam` writes in place.
 - The rANS Nx16 encoder's 32-state loops have NEON too (rans_enc_neon.rs), one loop for orders 0 and 1, which differ
@@ -583,7 +604,7 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   RansDecRenorm2/RansDecRenormSafe, and the C's quirks kept (the 4095-total fill goes to the unmapped context's
   row, the first step reads start and frequency from row 0, the order-0 tail is each state's next symbol with no
   step). The decoder's searches for a stop byte, a NUL or an N in the reference go through libc's memchr
-  (`cram::find_byte`), as htslib's do; an iterator's `position` went byte by byte.
+  (`seqtext::find_byte`), as htslib's do; an iterator's `position` went byte by byte.
   `view -u -T ref.fa x.cram chr2 | flagstat -` on the 10M-read corpus as CRAM 3.1 and 3.0 (chr2: 2.65M reads; Apple
   M-series, shared machine at load 16-20, C, the port before and after interleaved, medians of 5; pipe wall s / view
   CPU s / view peak RSS MB). The time is view's: flagstat runs on another core (on a 6M-read uncompressed BAM from a

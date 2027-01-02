@@ -84,7 +84,8 @@ Limits for now: input is BAM, CRAM (2.1, 3.0, 3.1; not for merge and reheader), 
 output only from `view`, `import`, `markdup` and `sort`. BAM indexes are read and written as BAI or CSI (`index -c`,
 `index -m INT` since 0.2.5). minibwa: no `--meth`, PAF (`-f`), `--chain-only` or the subcommands
 besides `index`, `map` and `version`. Speed matches samtools on the slice 1–2 commands measured, with the same `-@`
-(`STATUS.md` in hts-conformance).
+(`STATUS.md` in hts-conformance); `view` from or to SAM text takes 11 to 48% fewer cycles (NOTES.md), but SAM input
+with thousands of contigs in its header several times more.
 
 `markdup` keeps every read at a position in memory until it has passed it, as samtools does: 40 million reads at one
 position take tens of GB ([samtools#2296](https://github.com/samtools/samtools/issues/2296)).

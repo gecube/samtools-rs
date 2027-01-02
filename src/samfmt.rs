@@ -5,9 +5,9 @@
 
 use crate::bam::{Header, Record};
 use crate::numfmt::{put_g, put_i64, put_kputd, put_u64};
+use crate::seqtext::{push_bases, push_quals};
 
 const CIGAR_CHR: &[u8; 16] = b"MIDNSHP=XB??????";
-const SEQ_NT16: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
 
 #[inline]
 fn le16(d: &[u8], o: usize) -> u16 {
@@ -64,17 +64,13 @@ pub fn format1(h: &Header, b: &Record, out: &mut Vec<u8>) -> Result<(), ()> {
         let n = b.l_qseq as usize;
         let so = b.seq_off();
         out.reserve(2 * n + 2);
-        for i in 0..n {
-            let byte = d[so + (i >> 1)];
-            let v = if i & 1 == 0 { byte >> 4 } else { byte & 0xf };
-            out.push(SEQ_NT16[v as usize]);
-        }
+        push_bases(&d[so..], n, out);
         out.push(b'\t');
         let qo = b.qual_off();
         if d[qo] == 0xff {
             out.push(b'*');
         } else {
-            out.extend(d[qo..qo + n].iter().map(|&q| q.wrapping_add(33)));
+            push_quals(&d[qo..qo + n], out);
         }
     } else {
         out.extend_from_slice(b"*\t*");

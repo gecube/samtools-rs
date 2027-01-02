@@ -14,6 +14,7 @@ import sys
 PORTED = {
     "htslib 1.25": ("htslib-1.25", [
         "sam.c", "hts.c", "bgzf.c", "hfile.c", "faidx.c", "header.c", "hts_expr.c", "textutils.c", "kstring.c",
+        "htslib/kstring.h", "sam_internal.h", "simd.c",
         "htslib/khash.h", "htslib/ksort.h", "vcf.c", "vcfutils.c", "tbx.c", "synced_bcf_reader.c", "bcf_sr_sort.c", "regidx.c",
         "realn.c", "probaln.c", "errmod.c", "kfunc.c", "cram/cram_io.c", "cram/cram_decode.c", "cram/cram_codecs.c",
         "cram/cram_index.c", "cram/open_trace_file.c"]),
