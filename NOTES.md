@@ -418,8 +418,9 @@ these changes applied (`spec/known.tsv` rows marked "expect", KNOWN_DISCREPANCIE
   that is not compared. bcftools' synced reader (view, query,
   filter, call) hands records on a position at a time, once the next position's first record is read; a read or
   parse error drops what it holds. filter's error() leaves the output as htslib had flushed it (Writer::abandon).
-  fastq's "Error writing to FASTx files." gives errno ENOENT, as htslib leaves it on macOS (SAM with `-@` too: the
-  port reads it as without threads). cat reads stdin (`-`).
+  fastq's "Error writing to FASTx files." gives the errno it finds: ENOENT once a tag was looked for in a record that
+  does not have it, and before that what the process started with, ENOENT on macOS and nothing on Linux (SAM with `-@`
+  too: the port reads it as without threads). cat reads stdin (`-`).
 - `-@ N` switches noodles-bgzf to its multithreaded reader, compresses the BGZF blocks written on N threads, and, for
   SAM output, formats in batches on N threads with htslib's batch rule: identical output, and on a corrupt record the
   same truncation as samtools (the whole batch holding it is dropped, unlike without `-@`).

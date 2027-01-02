@@ -1,5 +1,6 @@
 //! samtools fastq / fasta (bam_fastq.c) with htslib's FASTQ writer (sam.c fastq_format1).
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::Write;
 
@@ -10,6 +11,31 @@ use crate::samin::AlnIn;
 
 const SEQ_NT16: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
 const SEQ_NT16_COMP: &[u8; 16] = b"!TGKCYSBAWRDMHVN";
+
+thread_local! {
+    /// A tag was looked for in a record that does not have it: bam_aux_get leaves ENOENT in errno then.
+    static NO_TAG: Cell<bool> = const { Cell::new(false) };
+}
+
+/// bam_aux_get, with a note of a tag that is not there (see NO_TAG).
+fn find_tag(b: &Record, tag: [u8; 2]) -> Option<usize> {
+    let s = b.aux_find(tag);
+    if s.is_none() {
+        NO_TAG.set(true);
+    }
+    s
+}
+
+/// The errno samtools has when its main loop ends early: ERANGE (`range`), or ENOENT, or none.
+fn left_errno(range: bool) -> i32 {
+    if range {
+        34
+    } else if cfg!(target_os = "macos") || NO_TAG.get() {
+        2
+    } else {
+        0
+    }
+}
 
 /// One output file and htslib's FASTQ state for it.
 pub struct FqOut {
@@ -134,7 +160,7 @@ impl FqOut {
             }
             let mut bc = None;
             for t in &self.umi {
-                bc = b.aux_find(*t);
+                bc = find_tag(b, *t);
                 if bc.is_some() {
                     break;
                 }
@@ -168,7 +194,7 @@ impl FqOut {
                 0
             };
             let filtered = if flag & 0x200 != 0 { b'Y' } else { b'N' };
-            let bc = b.aux_find(self.bc);
+            let bc = find_tag(b, self.bc);
             s.extend_from_slice(format!(" {rnum}:{}:0:", filtered as char).as_bytes());
             match bc {
                 Some(o) => {
@@ -694,7 +720,7 @@ pub fn fastq_main(args: &[Vec<u8>]) -> i32 {
 
 fn filter_it_out(b: &Record, o: &Opts) -> bool {
     if let Some(t) = o.filter_tag {
-        let Some(s) = b.aux_find(t) else { return true };
+        let Some(s) = find_tag(b, t) else { return true };
         if let Some(vals) = &o.filter_vals {
             let d = &b.data;
             let val: Vec<u8> = match d[s] {
@@ -785,9 +811,9 @@ fn output_index(st: &mut State, o: &Opts, b1: Option<&Record>, b2: Option<&Recor
     let ifmt: &[u8] = o.index_format.as_deref().unwrap_or(b"i*i*");
     let btag = [o.barcode_tag.first().copied().unwrap_or(0), o.barcode_tag.get(1).copied().unwrap_or(0)];
     let qtag = [o.quality_tag.first().copied().unwrap_or(0), o.quality_tag.get(1).copied().unwrap_or(0)];
-    let mut bc_rec = b1.and_then(|r| r.aux_find(btag).map(|s| (r, s)));
+    let mut bc_rec = b1.and_then(|r| find_tag(r, btag).map(|s| (r, s)));
     if bc_rec.is_none() {
-        bc_rec = b2.and_then(|r| r.aux_find(btag).map(|s| (r, s)));
+        bc_rec = b2.and_then(|r| find_tag(r, btag).map(|s| (r, s)));
     }
     let Some((br, bs)) = bc_rec else { return Ok(()) };
     if br.data[bs] != b'Z' {
@@ -797,9 +823,9 @@ fn output_index(st: &mut State, o: &Opts, b1: Option<&Record>, b2: Option<&Recor
     // it (the next tags), as the C code does.
     let bc: Vec<u8> = br.data[bs + 1..].to_vec();
     let bc_len = z_value(br, bs).len();
-    let mut qt_rec = b1.and_then(|r| r.aux_find(qtag).map(|s| (r, s)));
+    let mut qt_rec = b1.and_then(|r| find_tag(r, qtag).map(|s| (r, s)));
     if qt_rec.is_none() {
-        qt_rec = b2.and_then(|r| r.aux_find(qtag).map(|s| (r, s)));
+        qt_rec = b2.and_then(|r| find_tag(r, qtag).map(|s| (r, s)));
     }
     let qt: Option<Vec<u8>> = match qt_rec {
         Some((qr, qs)) if qr.data[qs] == b'Z' && z_value(qr, qs).len() == bc_len => Some(qr.data[qs + 1..].to_vec()),
@@ -870,7 +896,7 @@ fn flush_rec(st: &mut State, o: &Opts, b: &mut [Record; 4], score: &[i32; 3], be
         let (b1, b2) = (best[1] as usize, best[2] as usize);
         if o.illumina_tag {
             for tag in [btag, qtag] {
-                if let Some(s) = b[b1].aux_find(tag) {
+                if let Some(s) = find_tag(&b[b1], tag) {
                     // strlen(tag) bytes from tag+1: the value up to its NUL (the type byte counted as the NUL's place).
                     let d = &b[b1].data;
                     let e = d[s..].iter().position(|&c| c == 0).map_or(d.len(), |x| s + x);
@@ -942,6 +968,7 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
     let mut valid = false;
     let mut read_err = None;
     let mut clipbuf = Vec::new();
+    NO_TAG.set(false);
     'main: loop {
         let res = rd.read(h, &mut b[n]);
         let at_eof = match res {
@@ -969,7 +996,7 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
         }
         if !at_eof {
             if o.use_oq
-                && let Some(s) = b[n].aux_find(*b"OQ")
+                && let Some(s) = find_tag(&b[n], *b"OQ")
                 && b[n].data[s] == b'Z'
             {
                 let oq = z_value(&b[n], s);
@@ -1035,21 +1062,27 @@ fn mainloop(o: &Opts, st: &mut State, rd: &mut AlnIn, h: &Header) -> bool {
         }
     }
     if !valid {
-        // print_error_errno with the errno samtools has here: ENOENT, left by htslib on the main thread before the
-        // first record (for SAM with -@ too: the port reads SAM text as without threads, NOTES.md); ERANGE for CRAM
+        // print_error_errno with the errno samtools has here: ENOENT once a tag was looked for in a record without it,
+        // and before that what the process started with, ENOENT on macOS and nothing on Linux (for SAM with -@ too:
+        // the port reads SAM text as without threads, NOTES.md); ERANGE for CRAM
         // (CHECK_RANGE in cram_set_voption refuses one of the options bam2fq sets on the input) and for a BAM record
         // whose tid or mtid is out of range (sam_read1_bam sets it); unless the "Failed to read bam record" before it
         // flushed a stdout that cannot be synced: print_error's hts_flush of samtools' stdout (opened unless -0, -1
         // and -2 are all given) ends in hflush's fdatasync (fsync on macOS), whose failure on a pipe (and /dev/null on
         // Linux) is ignored but leaves its errno, EINVAL.
         let range = matches!(read_err, Some(crate::bam::ReadErr::Range)) || matches!(rd, AlnIn::Cram(_));
-        let mut errno = if range { 34 } else { 2 };
+        let mut errno = left_errno(range);
         if o.fnr.iter().any(|f| f.is_none())
             && let Err(e) = sync_stdout()
         {
             errno = e;
         }
-        crate::hts::perror("samtools bam2fq: Error writing to FASTx files.", errno);
+        let msg = "samtools bam2fq: Error writing to FASTx files.";
+        if errno == 0 {
+            eprintln!("{msg}");
+        } else {
+            crate::hts::perror(msg, errno);
+        }
     }
     eprintln!("[M::bam2fq_mainloop] discarded {n_single} singletons");
     eprintln!("[M::bam2fq_mainloop] processed {n_reads} reads");
@@ -1094,7 +1127,7 @@ pub fn remove_soft_clips(b: &mut Record, clipbuf: Option<&mut Vec<u8>>, tag: Opt
     let base = |d: &[u8], i: usize| (d[seq_off + (i >> 1)] >> ((!i & 1) << 2)) & 0xf;
     let mut tagval: Option<Vec<u8>> = None;
     if clipbuf.is_some() {
-        if let Some(t) = b.aux_find(tag) {
+        if let Some(t) = find_tag(b, tag) {
             b.aux_del(t);
         }
         let mut s = Vec::new();
@@ -1192,4 +1225,24 @@ pub fn remove_soft_clips(b: &mut Record, clipbuf: Option<&mut Vec<u8>>, tag: Opt
         b.aux_append(tag, b'Z', &v);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The errno in "Error writing to FASTx files.": a tag that is there does not change it, a missing one does.
+    #[test]
+    fn errno_after_a_missing_tag() {
+        let start = if cfg!(target_os = "macos") { 2 } else { 0 };
+        let mut b = Record::default();
+        b.aux_append(*b"BC", b'Z', b"AC\0");
+        NO_TAG.set(false);
+        assert_eq!(left_errno(false), start);
+        assert!(find_tag(&b, *b"BC").is_some());
+        assert_eq!((NO_TAG.get(), left_errno(false)), (false, start));
+        assert!(find_tag(&b, *b"QT").is_none());
+        assert_eq!((NO_TAG.get(), left_errno(false), left_errno(true)), (true, 2, 34));
+        NO_TAG.set(false);
+    }
 }
