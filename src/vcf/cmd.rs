@@ -26,7 +26,7 @@ pub fn main(args: Vec<String>) -> i32 {
     CMD.with(|c| *c.borrow_mut() = args[0].clone());
     match args[0].as_str() {
         "view" => main_view(&args),
-        "query" => super::cmd2::main_query(&args),
+        "query" => super::query::main_query(&args),
         "index" => super::cmd2::main_index(&args),
         "sort" => super::sort::main_sort(&args),
         "concat" => super::cmd2::main_concat(&args),
@@ -200,7 +200,12 @@ pub fn getopt(args: &[String], opts: &[Opt]) -> Result<(Vec<(String, String)>, V
                     out.push(((found.short as char).to_string(), val));
                     break;
                 }
-                out.push(((found.short as char).to_string(), String::new()));
+                // -W[=FMT]: what follows in the same argument is its value
+                let val = if found.long == "write-index" { &a[j + 1..] } else { "" };
+                out.push(((found.short as char).to_string(), val.to_string()));
+                if !val.is_empty() {
+                    break;
+                }
                 j += 1;
             }
             i += 1;
@@ -379,11 +384,11 @@ impl Source {
             Err((_, OpenErr::Empty)) | Err((_, OpenErr::Format)) => {
                 return Err(format!("Failed to read from {}: unknown file type", shown));
             }
-            Err((_, OpenErr::Io(e))) => {
-                let m = match e.kind() {
-                    std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
-                    _ => e.to_string(),
-                };
+            Err((r, OpenErr::Io(e))) => {
+                let m = super::convert::strerror(&e);
+                if r.is_none() {
+                    warn(&format!("[E::hts_open_format] Failed to open file \"{fname}\" : {m}"));
+                }
                 return Err(format!("Failed to read from {}: {}", shown, m));
             }
         };
@@ -1550,7 +1555,7 @@ fn subset_header(h: &Header, keep: &[Vec<u8>]) -> (Header, Vec<usize>) {
     (n, imap)
 }
 
-fn main_view(args: &[String]) -> i32 {
+pub fn main_view(args: &[String]) -> i32 {
     const OPTS: &[Opt] = &[
         o(b'O', "output-type", true),
         o(b'o', "output", true),
@@ -1582,6 +1587,7 @@ fn main_view(args: &[String]) -> i32 {
         o(b'@', "", true),
         o(0, "regions-overlap", true),
         o(0, "targets-overlap", true),
+        o(b'W', "write-index", false),
         o(0, "verbosity", true),
     ];
     let (ps, rest) = match getopt(&args[1..], OPTS) {
@@ -1590,7 +1596,7 @@ fn main_view(args: &[String]) -> i32 {
     };
     let (mut out, mut regions, mut targets, mut samples) = (String::new(), String::new(), String::new(), String::new());
     // -O and -l in the order given, as vcfview.c takes them: -l sets the level and makes the type compressed.
-    let (mut otc, mut clevel) = ('v', -1i32);
+    let (mut otc, mut clevel, mut index) = ('v', -1i32, None);
     let (mut types, mut xtypes, mut apply_f, mut incl, mut excl) = (String::new(), String::new(), String::new(), String::new(), String::new());
     let (mut reg_file, mut tgt_file, mut smpl_file, mut header_only, mut no_header, mut no_version, mut drop_gt, mut trim, mut force) =
         (false, false, false, false, false, false, false, false, false);
@@ -1642,6 +1648,10 @@ fn main_view(args: &[String]) -> i32 {
                 Err(e) => return fail(&e),
             },
             "force-samples" => force = true,
+            "W" => match IndexFmt::parse(&a) {
+                Ok(f) => index = Some(f),
+                Err(e) => return fail(&e),
+            },
             "I" | "n" => return fail(&format!("bcftools view: -{n} is not supported by this port\n")),
             "threads" => n_threads = crate::getopt::strtol(a.as_bytes(), 10).0 as i32,
             "verbosity" => {
@@ -1747,13 +1757,27 @@ fn main_view(args: &[String]) -> i32 {
         Ok(w) => w,
         Err(e) => return fail(&format!("{}: {}\n", out, e)),
     };
+    w.will_index(index);
+    let hh = out_h.as_ref().unwrap_or(&src.r.header);
     if !no_header {
-        let hh = out_h.as_ref().unwrap_or(&src.r.header);
         let _ = w.write_header(hh);
+    } else if matches!(mode, 'b' | 'u') {
+        w.abandon();
+        return fail("BCF output requires header, cannot proceed with -H\n");
     }
+    if let Err(e) = w.init_index(hh, &out, "(null)") {
+        w.abandon();
+        return fail(&e);
+    }
+    let not_closed = format!("Error: close failed {}\n", if out.is_empty() { "stdout" } else { &out });
     if header_only {
-        let _ = w.close();
-        return 0;
+        return match w.index_done(&not_closed) {
+            Ok(w) => {
+                let _ = w.close();
+                0
+            }
+            Err(e) => fail(&e),
+        };
     }
     let mut flt_set: Option<HashSet<i32>> = None;
     let mut flt_dot = false;
@@ -1838,10 +1862,14 @@ fn main_view(args: &[String]) -> i32 {
         if w.write(oh, &mut rec).is_err() {
             // error() exits without hts_close: what htslib still had buffered never reaches the output.
             std::mem::forget(w);
-            eprintln!("[main_vcfview] Error: cannot write to (null)");
+            eprintln!("[main_vcfview] Error: cannot write to {}", if out.is_empty() { "(null)" } else { &out });
             return 255;
         }
     }
+    let w = match w.index_done(&not_closed) {
+        Ok(w) => w,
+        Err(e) => return fail(&e),
+    };
     let cerr = w.close();
     let c = src.finish(true);
     if c != 0 {
@@ -1899,5 +1927,52 @@ c\t30\te\tG\tT\t.\t.\t.\nc\t38\tf\tGAC\tG,GA\t.\t.\t.\n";
         std::fs::remove_file(tbi).unwrap();
         assert_eq!(parse_overlap("x", "Variant"), Ok(2));
         assert_eq!(parse_overlap("regions-overlap", "3"), Err("Could not parse: --regions-overlap 3\n".into()));
+    }
+
+    /// A VCF of two contigs without lengths that `call` takes too.
+    fn two_contigs() -> String {
+        let mut t = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=a>\n##contig=<ID=b>\n##INFO=<ID=DP,Number=1,Type=Integer,Description=\"d\">\n\
+##INFO=<ID=QS,Number=R,Type=Float,Description=\"q\">\n##INFO=<ID=I16,Number=16,Type=Float,Description=\"i\">\n\
+##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"p\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts\n",
+        );
+        for i in 0..6000 {
+            let (c, pos) = (if i < 4000 { 'a' } else { 'b' }, 1 + i % 4000 * 97);
+            t += &format!("{c}\t{pos}\t.\tA\tC\t{}\t.\tDP=9;QS=0.5,0.5;I16=2,2,2,2,99,999,99,999,99,999,99,999,9,99,9,99\tPL\t{},0,90\n", i % 50, i * 7919 % 255);
+        }
+        t
+    }
+
+    /// -W of every command that writes through `Writer` (mpileup is checked by the conformance cases): the files are
+    /// bcftools 1.25's by their hashes, whether one thread writes or three.
+    #[test]
+    fn write_index_is_the_c_one() {
+        use super::super::{call, cmd2, convert};
+        let dir = std::env::temp_dir().join(format!("samtools-rs-windex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |f: &str| dir.join(f).to_str().unwrap().to_string();
+        std::fs::write(p("in.vcf"), two_contigs()).unwrap();
+        let hash = |f: &str| std::fs::read(f).unwrap().iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        type Main = fn(&[String]) -> i32;
+        let cmds: [(&str, Main, u64, u64); 5] = [
+            ("view", main_view, 0xacc3524600015d05, 0xd2d1820f1a8ae976),
+            ("filter -i QUAL>25", cmd2::main_filter, 0x66b4bc72b67e5d78, 0x3e3364e739602ac2),
+            ("concat", cmd2::main_concat, 0xacc3524600015d05, 0xd2d1820f1a8ae976),
+            ("convert", convert::main_convert, 0xacc3524600015d05, 0xd2d1820f1a8ae976),
+            ("call -mv", call::main_call, 0x576230fee6538e22, 0x2685edab28787472),
+        ];
+        for (cmd, main, csi, tbi) in cmds {
+            for (o, threads, ext, want) in [("b", "0", "csi", csi), ("b", "3", "csi", csi), ("z", "0", "tbi", tbi), ("z", "3", "tbi", tbi)] {
+                let mut a: Vec<String> = cmd.split(' ').map(String::from).collect();
+                a.extend(["--no-version", "--threads", threads, &format!("-O{o}"), &format!("-W={ext}"), "-o", &p("o"), &p("in.vcf")].map(String::from));
+                assert_eq!(main(&a), 0, "{a:?}");
+                let idx = p(&format!("o.{ext}"));
+                assert_eq!((cmd, o, threads, hash(&idx)), (cmd, o, threads, want));
+                std::fs::remove_file(idx).unwrap();
+            }
+        }
+        let no_header = ["view", "-H", "-Ob", "-o", &p("o"), &p("in.vcf")].map(String::from);
+        assert_eq!(main_view(&no_header), 255);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -75,7 +75,7 @@ TSV conversion:\n       \
 \n";
 
 /// An io::Error as strerror words it (Rust adds " (os error N)").
-fn strerror(e: &std::io::Error) -> String {
+pub fn strerror(e: &std::io::Error) -> String {
     let s = e.to_string();
     match s.rfind(" (os error ") {
         Some(i) => s[..i].to_string(),
@@ -105,6 +105,7 @@ struct Args {
     fasta: Option<String>,
     no_version: bool,
     n_threads: i32,
+    index: Option<IndexFmt>,
 }
 
 pub fn main_convert(args: &[String]) -> i32 {
@@ -164,11 +165,11 @@ pub fn main_convert(args: &[String]) -> i32 {
         fasta: None,
         no_version: false,
         n_threads: 0,
+        index: None,
     };
     let mut mode = Mode::Copy;
     let mut infname: Option<String> = None;
     let mut samples = false;
-    let mut write_index = false;
     let mut have_filter = false;
     for (n, v) in ps {
         match n.as_str() {
@@ -198,11 +199,10 @@ pub fn main_convert(args: &[String]) -> i32 {
             "gvcf2vcf" => mode = Mode::Gvcf,
             "chrom" => return fail("The --chrom option has been deprecated, please use --3N6 instead\n"),
             "W" => {
-                // write_index_parse: none (csi), "csi" or "tbi"
-                if !(v.is_empty() || v == "csi" || v == "tbi") {
-                    return fail(&format!("Unsupported index format '{}'\n", v));
+                a.index = match IndexFmt::parse(&v) {
+                    Ok(f) => Some(f),
+                    Err(e) => return fail(&e),
                 }
-                write_index = true;
             }
             "H" => (mode, infname) = (Mode::Other("--haplegendsample2vcf"), Some(v)),
             "h" => (mode, a.out) = (Mode::Other("--haplegendsample"), v),
@@ -244,9 +244,6 @@ pub fn main_convert(args: &[String]) -> i32 {
     if samples {
         return fail("bcftools convert: -s/-S (--samples, --samples-file) are not supported by this port\n");
     }
-    if write_index {
-        return fail("bcftools convert: -W (--write-index) is not supported by this port\n");
-    }
     if mode == Mode::Gvcf { gvcf_to_vcf(args, &a, &infname) } else { vcf_to_vcf(&a, &infname) }
 }
 
@@ -282,11 +279,15 @@ fn create_writer(a: &Args) -> Result<Writer, String> {
 }
 
 /// The end of the input: the synced reader's errnum is an error() (the output is never closed).
-fn finish(src: &Source, w: Writer) -> i32 {
+fn finish(src: &Source, w: Writer, out: &str) -> i32 {
     if src.err || src.r.no_eof {
         std::mem::forget(w);
         return src.finish(false);
     }
+    let w = match w.index_done(&format!("Close failed: {out}\n")) {
+        Ok(w) => w,
+        Err(e) => return fail(&e),
+    };
     if w.close().is_err() {
         return 255;
     }
@@ -303,9 +304,14 @@ fn vcf_to_vcf(a: &Args, infname: &str) -> i32 {
         Ok(w) => w,
         Err(e) => return fail(&e),
     };
+    w.will_index(a.index);
     if w.write_header(&src.r.header).is_err() {
         std::mem::forget(w);
         return fail(&format!("[vcf_to_vcf] Error: cannot write to {}\n", a.out));
+    }
+    if let Err(e) = w.init_index(&src.r.header, &a.out, "-") {
+        std::mem::forget(w);
+        return fail(&e);
     }
     let mut rec = Record::default();
     while src.next(&mut rec) {
@@ -320,7 +326,7 @@ fn vcf_to_vcf(a: &Args, infname: &str) -> i32 {
             return fail(&format!("[vcf_to_vcf] Error: cannot write to {}\n", a.out));
         }
     }
-    finish(&src, w)
+    finish(&src, w, &a.out)
 }
 
 /// bcf_get_info_int32(hdr, rec, "END", ...): the number of values (-1 no such INFO in the header, -2 not an
@@ -427,9 +433,14 @@ fn gvcf_to_vcf(args: &[String], a: &Args, infname: &str) -> i32 {
     if !a.no_version {
         append_version(&mut src.r.header, args, "convert");
     }
+    w.will_index(a.index);
     if w.write_header(&src.r.header).is_err() {
         std::mem::forget(w);
         return fail(&format!("[gvcf_to_vcf] Error: cannot write to {}\n", a.out));
+    }
+    if let Err(e) = w.init_index(&src.r.header, &a.out, "-") {
+        std::mem::forget(w);
+        return fail(&e);
     }
     let werr = |w: Writer| {
         std::mem::forget(w);
@@ -553,5 +564,5 @@ fn gvcf_to_vcf(args: &[String], a: &Args, infname: &str) -> i32 {
             pos += 1;
         }
     }
-    finish(&src, w)
+    finish(&src, w, &a.out)
 }

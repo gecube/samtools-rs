@@ -491,8 +491,18 @@ impl BgzfOut {
         self.emit()
     }
 
+    /// Waits until the threads have compressed, and the writer has been given, every block so far.
+    pub fn wait_blocks(&mut self) -> io::Result<()> {
+        let Inner::Mt(d, sink, _) = &self.inner else { return Ok(()) };
+        let mut d = lock(d);
+        while d.inflight > 0 {
+            d.write_one();
+        }
+        d.take_err(*sink)
+    }
+
     /// Keeps each block's lengths from here on (`written_blocks`), for an on-the-fly index.
-    fn track_blocks(&mut self) {
+    pub fn track_blocks(&mut self) {
         if let Inner::Mt(d, sink, _) = &self.inner {
             lock(d).clens[*sink] = Some(VecDeque::new());
         }
@@ -500,12 +510,12 @@ impl BgzfOut {
     }
 
     /// The uncompressed position of the next byte written (since `track_blocks`).
-    fn upos(&self) -> u64 {
+    pub fn upos(&self) -> u64 {
         self.log.as_ref().map_or(0, |l| l.uemitted + self.stage.len() as u64)
     }
 
     /// Hands each block written since the last call, in order, as (uncompressed, compressed) lengths.
-    fn written_blocks(&mut self, f: &mut dyn FnMut(u32, u32)) {
+    pub fn written_blocks(&mut self, f: &mut dyn FnMut(u32, u32)) {
         let Some(l) = self.log.as_mut() else { return };
         if let Inner::Mt(d, sink, _) = &self.inner
             && let Some(c) = lock(d).clens[*sink].as_mut()
